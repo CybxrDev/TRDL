@@ -18,3 +18,4 @@ refer to these numbers. Missing numbers are retired entries.
 - D-014 — No LLM sentiment on filings; structured fields only.
 - D-015 — SEC requests carry the User-Agent from `SEC_USER_AGENT` (name + contact e-mail, as the SEC asks). The client refuses to start without one and never logs the value.
 - D-016 — Verified: Massive `/v3/quotes` → 403 (no quotes on tier); `/v3/reference/tickers` and `/v3/reference/splits` → 200; sec.gov reachable. Local raw day+minute flat files span 2016-12-08..2026-12-07.
+- D-017 — The rule language must support cross-sectional ranking (rank/percentile across the universe per day), events, and portfolio constraints, so research is not limited by the DSL.
