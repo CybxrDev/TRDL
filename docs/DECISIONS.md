@@ -1,0 +1,20 @@
+# Decisions log
+
+Append-only. Format: `D-NNN — decision. Why.` Decisions are superseded, not edited. Code and specs
+refer to these numbers. Missing numbers are retired entries.
+
+- D-001 — Python 3.12 via uv; Polars (primary dataframe), DuckDB (ad-hoc SQL + run log), pyarrow/Parquet; pytest; ruff. Package `trdl` under `src/`. Why: Polars lazy/streaming fits 8 GB RAM.
+- D-002 — Raw data is read in place from `$TRDL_RAW_ROOT` (read-only). Derived data under `data/` (gitignored): `data/raw_api/` (new REST/SEC downloads, stored verbatim + sha256), `data/parquet/` (normalized), `data/runs/` (run log). Why: raw files stay untouched and every number can be re-checked.
+- D-003 — Memory budget: every ingest step processes one file / one year at a time; never load full minute history. Why: 8 GB RAM.
+- D-004 — Security identity: primary key `sid` = composite FIGI when available; else `CIK:<cik>:<ticker>`; else `TKR:<ticker>:<first_seen_date>` flagged `identity_uncertain=true`. Ticker→sid mapping is date-ranged (point-in-time). Why: tickers get renamed and reused.
+- D-005 — Period split (fixed in code, config-overridable only with a logged reason): development 2016-12-08..2022-12-31 (~6y), validation 2023-01-01..2024-12-31 (2y), holdout 2025-01-01..latest (~2y, LOCKED). Indicator warm-up may read earlier bars but never later ones.
+- D-006 — Holdout unlock = explicit CLI/API call naming one frozen strategy (hash of rule text + params); appended to `holdout_unlocks` log; a strategy hash may be unlocked once. Any engine call touching holdout dates without a valid unlock raises.
+- D-007 — Every run is logged (append-only) with rule hash, params, period, data snapshot hash, code git sha, metrics. Trial count per "research family" drives a deflated-Sharpe / Bonferroni-style hurdle (M3).
+- D-008 — Fills: signal at close of day t → fill at open of t+1. Costs default: half-spread estimated from liquidity tier (by 20d median dollar volume and price), plus slippage, commission $0.005/sh min $1 equivalent bps. Tiered, conservative. Exact numbers set in the M1 spec.
+- D-009 — Stops/targets on daily bars: if both inside bar range → stop first. Open beyond stop → fill at open. Same for target gap (fill at open, which is favorable — allowed since it's real).
+- D-010 — Position cap: order ≤ 1% of the 20-day average daily share volume (config). Excess is not filled.
+- D-011 — Delisting: if a held security has no further bars and reference data shows it delisted, exit at last close with a pessimistic haircut unless classified as a cash buyout (evidence: reference data / later SEC 8-K, M4). Default haircut configurable (e.g. −30% for unknown, 0% for confirmed merger). Count affected trades in every report.
+- D-012 — Splits/dividends: engine builds a per-security adjustment factor series from splits (and optionally dividends for total return). Indicators on adjusted series; universe filters on raw. Total return includes dividends on ex-date.
+- D-014 — No LLM sentiment on filings; structured fields only.
+- D-015 — SEC requests carry the User-Agent from `SEC_USER_AGENT` (name + contact e-mail, as the SEC asks). The client refuses to start without one and never logs the value.
+- D-016 — Verified: Massive `/v3/quotes` → 403 (no quotes on tier); `/v3/reference/tickers` and `/v3/reference/splits` → 200; sec.gov reachable. Local raw day+minute flat files span 2016-12-08..2026-12-07.
