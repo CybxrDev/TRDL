@@ -1,0 +1,478 @@
+"""Portfolio: cash, positions, corporate actions, delisting/stale exits, marking (§8.1/§10/§12).
+
+Invariants:
+- Long only, no leverage: `cash` is never negative. Every cash debit is checked and raises
+  `AssertionError` (explicit check, survives `python -O`) instead of going below zero.
+- All prices held here are RAW (unadjusted) prices in the *current* raw basis of the security.
+  On a split ex-date `apply_split` multiplies shares by `ratio` and divides `entry_ref`, stop,
+  target and `last_close` by it, so price P&L is continuous across a split and a split can
+  never trigger a fake stop/target (D-019b). Shares are floats: a 3:2 split of an odd lot keeps
+  the fractional share (economically equal to cash in lieu at the split-adjusted price).
+- Dividends are credited to cash on the ex-date on the shares held after any same-day split
+  (§8.1, D-012); they never move exit levels (D-019c) but count in `net_pnl`.
+- No lookahead: the portfolio only sees what the caller passes for session d. Exit costs use
+  the liquidity values the caller supplies (latest known at/before the previous close);
+  delisting/stale exits use the last values recorded by `mark_bar`.
+- Deterministic: positions are kept in a dict but every iteration is over sorted sids.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from trdl.config import EngineConfig
+from trdl.engine import costs
+from trdl.engine.fills import Levels, exit_levels, rescale_for_split
+
+DELIST_CLASSES = ("cash_buyout", "stock_merger", "failure")
+"""Classes allowed in the hand-curated CSV; anything not listed there is `unknown`."""
+
+_CSV_COLUMNS = ("sid", "class", "evidence_url", "note")
+
+
+class CashError(AssertionError):
+    """Raised when an operation would make cash negative."""
+
+
+def load_delisting_classes(path: Path | None) -> dict[str, str]:
+    """Read `delisting_classifications.csv` (`sid, class, evidence_url, note`) → `{sid: class}`.
+
+    The file is optional: `None` or a missing path → `{}` (every delisting is `unknown`).
+    Raises `ValueError` on missing columns, an invalid class, an empty sid or a duplicate sid.
+    """
+    if path is None or not path.exists():
+        return {}
+    out: dict[str, str] = {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        missing = [c for c in _CSV_COLUMNS if c not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(f"{path.name}: missing columns {missing}")
+        for lineno, row in enumerate(reader, start=2):
+            sid = (row["sid"] or "").strip()
+            cls = (row["class"] or "").strip()
+            if not sid:
+                raise ValueError(f"{path.name}:{lineno}: empty sid")
+            if cls not in DELIST_CLASSES:
+                raise ValueError(f"{path.name}:{lineno}: invalid class {cls!r}")
+            if sid in out:
+                raise ValueError(f"{path.name}:{lineno}: duplicate sid {sid!r}")
+            out[sid] = cls
+    return out
+
+
+@dataclass
+class Position:
+    """One open long position. Price fields are raw prices in the current split basis."""
+
+    sid: str
+    ticker_entry: str
+    ticker_last: str
+    signal_session: dt.date
+    signal_close_raw: float
+    signal_sma20_raw_equiv: float | None
+    entry_session: dt.date
+    entry_sidx: int
+    entry_open_raw: float  # as traded on the entry session (never rescaled; for the CSV)
+    entry_fill: float
+    shares_entry: int
+    entry_cost_bps: float
+    entry_commission: float
+    entry_src: str
+    identity_uncertain: bool
+    levels: Levels  # entry_ref / stop / target in the current raw basis
+    shares: float
+    last_close: float  # current raw basis
+    last_bar_session: dt.date
+    last_src: str
+    last_mdv20_usd: float | None = None
+    last_adv_sh_raw: float | None = None
+    split_ratio_during_hold: float = 1.0
+    dividends_cash: float = 0.0
+    missing_streak: int = 0
+    exit_signal_session: dt.date | None = None
+
+    @property
+    def cost_basis(self) -> float:
+        """Dollars paid at entry, commission included."""
+        return self.shares_entry * self.entry_fill + self.entry_commission
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    """One closed round trip: every §12 trade-list field, plus delisting bookkeeping.
+
+    - `gross_pnl` = `shares_exit·exit_ref_raw − shares_entry·entry_open_raw + dividends_cash`
+      (pre-cost; continuous across splits).
+    - `net_pnl` = `shares_exit·exit_fill − exit_commission_and_fees − cost_basis +
+      dividends_cash`, `cost_basis = shares_entry·entry_fill + entry_commission`.
+    - `net_return_pct` = `100 · net_pnl / cost_basis`.
+    - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
+    - `delist_class` is set for `delist_*`/`stale_*` exits; `net_pnl_unknown_full_loss` is
+      `net_pnl` recomputed with the sensitivity haircut for `unknown` delistings (D-019d),
+      equal to `net_pnl` for every other trade.
+    """
+
+    trade_id: int
+    sid: str
+    ticker_entry: str
+    ticker_exit: str
+    signal_session: dt.date
+    signal_close_raw: float
+    signal_sma20_raw_equiv: float | None
+    entry_session: dt.date
+    entry_open_raw: float
+    entry_fill: float
+    shares_entry: int
+    entry_cost_bps: float
+    entry_commission: float
+    entry_src: str
+    stop_level_raw: float | None
+    target_level_raw: float | None
+    exit_signal_session: dt.date | None
+    exit_session: dt.date
+    exit_reason: str
+    exit_ref_raw: float
+    exit_fill: float
+    shares_exit: float
+    exit_cost_bps: float
+    exit_commission_and_fees: float
+    exit_src: str
+    split_ratio_during_hold: float
+    dividends_cash: float
+    holding_sessions: int
+    gross_pnl: float
+    net_pnl: float
+    net_return_pct: float
+    identity_uncertain: bool
+    delist_class: str | None = None
+    net_pnl_unknown_full_loss: float = 0.0
+
+
+@dataclass(frozen=True)
+class PortfolioEvent:
+    """One row of `events.csv`."""
+
+    session: dt.date
+    sid: str
+    ticker: str
+    event: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class EquityRow:
+    """One row of `equity.csv`, marked at raw closes (last available close if no bar)."""
+
+    session: dt.date
+    cash: float
+    positions_value: float
+    equity: float
+    n_positions: int
+
+
+@dataclass
+class Portfolio:
+    """Cash + open positions + closed trades. Mutated in place by the engine loop (§8.1)."""
+
+    cfg: EngineConfig
+    delist_classes: dict[str, str] = field(default_factory=dict)
+    cash: float = field(init=False)
+    positions: dict[str, Position] = field(default_factory=dict, init=False)
+    trades: list[TradeRecord] = field(default_factory=list, init=False)
+    events: list[PortfolioEvent] = field(default_factory=list, init=False)
+    _next_trade_id: int = field(default=1, init=False)
+
+    def __post_init__(self) -> None:
+        if not self.cfg.initial_cash >= 0:
+            raise ValueError(f"initial_cash must be >= 0, got {self.cfg.initial_cash!r}")
+        self.cash = float(self.cfg.initial_cash)
+
+    # --- helpers -----------------------------------------------------------------------------
+
+    def _debit(self, amount: float, what: str) -> None:
+        if amount > self.cash:
+            raise CashError(f"{what}: debit {amount!r} exceeds cash {self.cash!r}")
+        self.cash -= amount
+        if self.cash < 0:  # pragma: no cover - unreachable for amount <= cash in IEEE floats
+            raise CashError(f"{what}: cash went negative ({self.cash!r})")
+
+    def _event(self, session: dt.date, pos: Position, event: str, detail: str) -> None:
+        self.events.append(PortfolioEvent(session, pos.sid, pos.ticker_last, event, detail))
+
+    def held_sids(self) -> list[str]:
+        """Sorted sids of open positions (deterministic iteration order)."""
+        return sorted(self.positions)
+
+    # --- entries -----------------------------------------------------------------------------
+
+    def open_position(
+        self,
+        *,
+        sid: str,
+        ticker: str,
+        signal_session: dt.date,
+        signal_close_raw: float,
+        signal_sma20_raw_equiv: float | None,
+        entry_session: dt.date,
+        entry_sidx: int,
+        entry_open_raw: float,
+        entry_fill: float,
+        shares: int,
+        entry_cost_bps: float,
+        entry_commission: float,
+        entry_src: str,
+        stop_loss: float | None,
+        take_profit: float | None,
+        identity_uncertain: bool = False,
+    ) -> Position:
+        """Book a filled entry: debit `shares·entry_fill + entry_commission` (must be ≤ cash).
+
+        Levels are anchored at `entry_open_raw` (pre-cost raw open, D-019b). The position is
+        marked at `entry_open_raw` until the caller's `mark_bar` for the session.
+        """
+        if sid in self.positions:
+            raise ValueError(f"already holding {sid!r}")
+        if not (isinstance(shares, int) and shares >= 1):
+            raise ValueError(f"shares must be a positive int, got {shares!r}")
+        if not entry_fill > 0:
+            raise ValueError(f"entry_fill must be > 0, got {entry_fill!r}")
+        self._debit(shares * entry_fill + entry_commission, f"open {sid}")
+        pos = Position(
+            sid=sid,
+            ticker_entry=ticker,
+            ticker_last=ticker,
+            signal_session=signal_session,
+            signal_close_raw=signal_close_raw,
+            signal_sma20_raw_equiv=signal_sma20_raw_equiv,
+            entry_session=entry_session,
+            entry_sidx=entry_sidx,
+            entry_open_raw=entry_open_raw,
+            entry_fill=entry_fill,
+            shares_entry=shares,
+            entry_cost_bps=entry_cost_bps,
+            entry_commission=entry_commission,
+            entry_src=entry_src,
+            identity_uncertain=identity_uncertain,
+            levels=exit_levels(entry_open_raw, stop_loss, take_profit),
+            shares=float(shares),
+            last_close=entry_open_raw,
+            last_bar_session=entry_session,
+            last_src=entry_src,
+        )
+        self.positions[sid] = pos
+        return pos
+
+    # --- corporate actions (§8.1 step 1) -----------------------------------------------------
+
+    def apply_split(self, sid: str, ratio: float, session: dt.date) -> None:
+        """Split ex-date for a held sid: shares×r; entry_ref/stop/target/last_close ÷ r."""
+        pos = self.positions.get(sid)
+        if pos is None:
+            return
+        if not ratio > 0:
+            raise ValueError(f"split ratio must be > 0, got {ratio!r}")
+        pos.levels = rescale_for_split(pos.levels, ratio)
+        pos.shares *= ratio
+        pos.last_close /= ratio
+        pos.split_ratio_during_hold *= ratio
+        self._event(session, pos, "split", f"ratio={ratio!r}")
+
+    def apply_dividend(self, sid: str, cash_per_share: float, session: dt.date) -> float:
+        """Ex-date cash dividend for a held sid: `cash += shares · c` (shares after any same-day
+        split — call `apply_split` first). Returns the amount credited (0 if not held)."""
+        pos = self.positions.get(sid)
+        if pos is None:
+            return 0.0
+        if not cash_per_share >= 0:
+            raise ValueError(f"dividend must be >= 0, got {cash_per_share!r}")
+        amount = pos.shares * cash_per_share
+        self.cash += amount
+        pos.dividends_cash += amount
+        self._event(session, pos, "dividend", f"per_share={cash_per_share!r} amount={amount!r}")
+        return amount
+
+    # --- marking -----------------------------------------------------------------------------
+
+    def mark_bar(
+        self,
+        sid: str,
+        session: dt.date,
+        close_raw: float,
+        src: str,
+        *,
+        ticker: str | None = None,
+        mdv20_usd: float | None = None,
+        adv_sh_raw: float | None = None,
+    ) -> None:
+        """Record a bar of `session` for a held sid: last close/src, ticker, liquidity for any
+        later forced exit, and reset the missing-bar streak."""
+        pos = self.positions.get(sid)
+        if pos is None:
+            return
+        if not close_raw > 0:
+            raise ValueError(f"close_raw must be > 0, got {close_raw!r}")
+        pos.last_close = close_raw
+        pos.last_bar_session = session
+        pos.last_src = src
+        pos.missing_streak = 0
+        if ticker is not None:
+            pos.ticker_last = ticker
+        if mdv20_usd is not None:
+            pos.last_mdv20_usd = mdv20_usd
+        if adv_sh_raw is not None:
+            pos.last_adv_sh_raw = adv_sh_raw
+
+    def positions_value(self) -> float:
+        return sum(
+            self.positions[s].shares * self.positions[s].last_close for s in self.held_sids()
+        )
+
+    def equity(self) -> float:
+        return self.cash + self.positions_value()
+
+    def mark_equity(self, session: dt.date) -> EquityRow:
+        pv = self.positions_value()
+        return EquityRow(session, self.cash, pv, self.cash + pv, len(self.positions))
+
+    def set_exit_pending(self, sid: str, signal_session: dt.date) -> None:
+        """Time exit signalled at close of `signal_session`; fills at a later open."""
+        self.positions[sid].exit_signal_session = signal_session
+
+    # --- exits -------------------------------------------------------------------------------
+
+    def close_position(
+        self,
+        sid: str,
+        *,
+        exit_session: dt.date,
+        exit_sidx: int,
+        reason: str,
+        exit_ref_raw: float,
+        exit_src: str,
+        mdv20_usd: float | None,
+        adv_sh_raw: float | None,
+        delist_class: str | None = None,
+    ) -> TradeRecord:
+        """Sell the whole position at raw reference `exit_ref_raw` with sell costs (§7).
+
+        `exit_ref_raw ≤ 0` (a −100 % delisting) → proceeds 0, no costs. Credits net proceeds
+        to cash, removes the position and appends/returns its `TradeRecord`.
+        """
+        pos = self.positions.pop(sid)
+        shares = pos.shares
+        if exit_ref_raw > 0:
+            cb = costs.cost_bps(exit_ref_raw, mdv20_usd, shares, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
+            exit_cost_bps = cb.total
+            exit_fill = costs.fill_price(exit_ref_raw, "sell", exit_cost_bps)
+            proceeds = shares * exit_fill
+            fees = costs.commission(shares, proceeds, "sell", self.cfg).total  # type: ignore[arg-type]
+        else:
+            exit_ref_raw = 0.0
+            exit_cost_bps = exit_fill = proceeds = fees = 0.0
+        self.cash += proceeds - fees
+        if self.cash < 0:
+            raise CashError(f"close {sid}: fees exceed cash ({self.cash!r})")
+
+        gross = shares * exit_ref_raw - pos.shares_entry * pos.entry_open_raw + pos.dividends_cash
+        net = proceeds - fees - pos.cost_basis + pos.dividends_cash
+        net_full_loss = net
+        if delist_class == "unknown":
+            sens = self.cfg.haircut_unknown_sensitivity
+            if sens >= 1.0:
+                net_full_loss = -pos.cost_basis + pos.dividends_cash
+            else:
+                # Same costs model on the sensitivity price (rare: sensitivity < 100 %).
+                ref = pos.last_close * (1.0 - sens)
+                cb = costs.cost_bps(ref, mdv20_usd, shares, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
+                fill = costs.fill_price(ref, "sell", cb.total)
+                fee = costs.commission(shares, shares * fill, "sell", self.cfg).total  # type: ignore[arg-type]
+                net_full_loss = shares * fill - fee - pos.cost_basis + pos.dividends_cash
+
+        rec = TradeRecord(
+            trade_id=self._next_trade_id,
+            sid=pos.sid,
+            ticker_entry=pos.ticker_entry,
+            ticker_exit=pos.ticker_last,
+            signal_session=pos.signal_session,
+            signal_close_raw=pos.signal_close_raw,
+            signal_sma20_raw_equiv=pos.signal_sma20_raw_equiv,
+            entry_session=pos.entry_session,
+            entry_open_raw=pos.entry_open_raw,
+            entry_fill=pos.entry_fill,
+            shares_entry=pos.shares_entry,
+            entry_cost_bps=pos.entry_cost_bps,
+            entry_commission=pos.entry_commission,
+            entry_src=pos.entry_src,
+            stop_level_raw=pos.levels.stop,
+            target_level_raw=pos.levels.target,
+            exit_signal_session=pos.exit_signal_session,
+            exit_session=exit_session,
+            exit_reason=reason,
+            exit_ref_raw=exit_ref_raw,
+            exit_fill=exit_fill,
+            shares_exit=shares,
+            exit_cost_bps=exit_cost_bps,
+            exit_commission_and_fees=fees,
+            exit_src=exit_src,
+            split_ratio_during_hold=pos.split_ratio_during_hold,
+            dividends_cash=pos.dividends_cash,
+            holding_sessions=exit_sidx - pos.entry_sidx,
+            gross_pnl=gross,
+            net_pnl=net,
+            net_return_pct=100.0 * net / pos.cost_basis,
+            identity_uncertain=pos.identity_uncertain,
+            delist_class=delist_class,
+            net_pnl_unknown_full_loss=net_full_loss,
+        )
+        self._next_trade_id += 1
+        self.trades.append(rec)
+        self._event(exit_session, pos, "exit", reason)
+        return rec
+
+    # --- delisting / stale (§10, D-011, D-019d) ----------------------------------------------
+
+    def delist_class(self, sid: str) -> str:
+        return self.delist_classes.get(sid, "unknown")
+
+    def check_missing(
+        self,
+        sid: str,
+        session: dt.date,
+        sidx: int,
+        delisted_date: dt.date | None,
+    ) -> TradeRecord | None:
+        """Call for a held sid with NO bar on `session` (§8.1 step 5).
+
+        Increments `missing_streak`; force-closes on the first session where
+        (a) `delisted_date ≤ session` → `delist_<class>`, or
+        (b) `missing_streak ≥ stale_exit_sessions` → `stale_<class>`.
+        Exit ref = `last_close · (1 − haircut)` (current raw basis), sell costs from the last
+        recorded liquidity, booked on `session`; `exit_src` = src of the last bar.
+        """
+        pos = self.positions.get(sid)
+        if pos is None:
+            return None
+        pos.missing_streak += 1
+        if delisted_date is not None and delisted_date <= session:
+            kind = "delist"
+        elif pos.missing_streak >= self.cfg.stale_exit_sessions:
+            kind = "stale"
+        else:
+            return None
+        cls = self.delist_class(sid)
+        haircut = self.cfg.delist_haircut(cls)
+        return self.close_position(
+            sid,
+            exit_session=session,
+            exit_sidx=sidx,
+            reason=f"{kind}_{cls}",
+            exit_ref_raw=pos.last_close * (1.0 - haircut),
+            exit_src=pos.last_src,
+            mdv20_usd=pos.last_mdv20_usd,
+            adv_sh_raw=pos.last_adv_sh_raw,
+            delist_class=cls,
+        )
