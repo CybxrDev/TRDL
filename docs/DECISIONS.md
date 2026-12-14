@@ -28,3 +28,5 @@ refer to these numbers. Missing numbers are retired entries.
   (f) CIK-only renames unlinked until M4: accepted; flagged in the quality report.
   (g) Default portfolio $100k, 10% per position, max 10 positions: accepted (configurable).
   (h) Cost tiers are assumptions: accepted; labelled as assumptions in every report; M3 adds a 2× cost sensitivity.
+- D-020 — Cost edge cases (missing ADV → max 100 bps impact; 1%-notional cap after $1 min) accepted as implemented.
+- D-021 — Unknown/zero ADV ⇒ volume cap 0 ⇒ entry skipped (conservative). Exits still allowed (costed at max impact per D-020).

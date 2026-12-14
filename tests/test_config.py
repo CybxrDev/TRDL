@@ -162,10 +162,6 @@ def test_cli_config_error_exit_1(capsys: pytest.CaptureFixture) -> None:
         ["quality", "report"],
         ["backtest", "sma-dip", "--period", "dev"],
         ["strategy", "hash", "sma-dip"],
-        ["holdout", "unlock", "--strategy-hash", "abc", "--reason", "r"],
-        ["holdout", "status"],
-        ["runs", "list"],
-        ["runs", "show", "X"],
     ],
 )
 def test_cli_stubs_exit_2(argv: list[str], capsys: pytest.CaptureFixture) -> None:

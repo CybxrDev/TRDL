@@ -7,10 +7,12 @@ Never prints secret values: `config show` uses `Settings.describe()` (set/missin
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 from collections.abc import Callable, Sequence
 
 from trdl.config import ConfigError, load_settings
+from trdl.safeguards.runlog import RunLog
 
 EXIT_OK = 0
 EXIT_OTHER = 1
@@ -39,6 +41,98 @@ def _config_show(args: argparse.Namespace) -> int:
                 print(f"  - {v}")
         else:
             print(f"{key}: {value}")
+    return EXIT_OK
+
+
+def _runlog() -> RunLog | None:
+    try:
+        return RunLog.from_settings(load_settings())
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return None
+
+
+def _runs_list(args: argparse.Namespace) -> int:
+    log = _runlog()
+    if log is None:
+        return EXIT_OTHER
+    runs = log.list_runs(family=args.family)
+    if not runs:
+        print("no runs")
+        return EXIT_OK
+    header = ("run_id", "status", "family", "trial", "strategy", "period", "n_trades")
+    rows = [
+        (
+            r.run_id,
+            r.status,
+            r.research_family,
+            str(r.trial_number),
+            r.strategy_name,
+            r.period_name,
+            "" if r.n_trades is None else str(r.n_trades),
+        )
+        for r in runs
+    ]
+    widths = [max(len(h), *(len(row[i]) for row in rows)) for i, h in enumerate(header)]
+    for row in (header, *rows):
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
+    return EXIT_OK
+
+
+def _runs_show(args: argparse.Namespace) -> int:
+    log = _runlog()
+    if log is None:
+        return EXIT_OTHER
+    run = log.get_run(args.run_id)
+    if run is None:
+        print(f"run not found: {args.run_id}", file=sys.stderr)
+        return EXIT_OTHER
+    for f in dataclasses.fields(run):
+        value = getattr(run, f.name)
+        print(f"{f.name}: {'' if value is None else value}")
+    return EXIT_OK
+
+
+def _holdout_unlock(args: argparse.Namespace) -> int:
+    from trdl.safeguards.holdout import HoldoutError, HoldoutLock
+
+    log = _runlog()
+    if log is None:
+        return EXIT_OTHER
+    try:
+        u = HoldoutLock(log).unlock(args.strategy_hash, args.reason, args.strategy_name)
+    except HoldoutError as e:
+        print(f"holdout: {e}", file=sys.stderr)
+        return EXIT_HOLDOUT
+    print(f"unlocked {u.strategy_hash} ({u.strategy_name}) as {u.unlock_id} at {u.unlocked_at_utc}")
+    return EXIT_OK
+
+
+def _holdout_status(args: argparse.Namespace) -> int:
+    from trdl.data.paths import DataPaths
+    from trdl.safeguards.holdout import HoldoutLock
+    from trdl.safeguards.periods import PeriodError, effective_periods, holdout_lock_start
+    from trdl.safeguards.periods import latest_calendar_session as latest
+
+    try:
+        settings = load_settings()
+        periods, reason = effective_periods()
+    except (ConfigError, PeriodError) as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    try:
+        latest_session: object = latest(DataPaths.from_settings(settings).calendar)
+    except PeriodError as e:
+        latest_session = f"unknown ({e})"
+    for name, (start, end) in periods.items():
+        print(f"{name}: {start} .. {end if end is not None else f'latest ({latest_session})'}")
+    print(f"holdout locked from: {holdout_lock_start(periods)}")
+    print(f"period override reason: {reason if reason is not None else '(none)'}")
+    unlocks = HoldoutLock(RunLog.from_settings(settings)).unlocks()
+    print(f"unlocks: {len(unlocks)}")
+    for u in unlocks:
+        print(f"  {u.unlock_id}  {u.strategy_hash}  {u.strategy_name}  {u.unlocked_at_utc}")
+        print(f"    reason: {u.reason}")
     return EXIT_OK
 
 
@@ -99,15 +193,16 @@ def build_parser() -> argparse.ArgumentParser:
     holdout = top.add_parser("holdout", help="holdout lock").add_subparsers(
         dest="sub", required=True
     )
-    unlock = _add(holdout, "unlock", "holdout unlock")
+    unlock = _add(holdout, "unlock", "holdout unlock", _holdout_unlock, "unlock one strategy hash")
     unlock.add_argument("--strategy-hash", required=True)
     unlock.add_argument("--reason", required=True)
-    _add(holdout, "status", "holdout status")
+    unlock.add_argument("--strategy-name", default="unspecified")
+    _add(holdout, "status", "holdout status", _holdout_status, "periods and unlocks")
 
     runs = top.add_parser("runs", help="run log").add_subparsers(dest="sub", required=True)
-    rlist = _add(runs, "list", "runs list")
+    rlist = _add(runs, "list", "runs list", _runs_list, "list logged runs")
     rlist.add_argument("--family")
-    rshow = _add(runs, "show", "runs show")
+    rshow = _add(runs, "show", "runs show", _runs_show, "show one run")
     rshow.add_argument("run_id")
 
     return parser
