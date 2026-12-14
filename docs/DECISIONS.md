@@ -30,3 +30,6 @@ refer to these numbers. Missing numbers are retired entries.
   (h) Cost tiers are assumptions: accepted; labelled as assumptions in every report; M3 adds a 2× cost sensitivity.
 - D-020 — Cost edge cases (missing ADV → max 100 bps impact; 1%-notional cap after $1 min) accepted as implemented.
 - D-021 — Unknown/zero ADV ⇒ volume cap 0 ⇒ entry skipped (conservative). Exits still allowed (costed at max impact per D-020).
+- D-022 — Holdout hardening: an unlock binds to the strategy hash AND the code git sha; holdout runs are refused if the tree is dirty or the sha differs from the unlock row; at most ONE ok holdout run per unlock. Every data read path (store + engine) derives the lock boundary from `holdout_lock_start(periods)` itself — callers cannot pass it in.
+- D-023 — Multiple-testing hurdle (M3) uses the GLOBAL trial count across all families by default; family counts are informational only. Choosing a new family name must not reset the bar.
+- D-024 — Run log rows carry a hash chain (prev_row_hash) so direct DB edits are detectable; `trdl runs verify` checks it.

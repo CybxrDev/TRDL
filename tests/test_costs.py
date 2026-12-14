@@ -179,3 +179,17 @@ def test_costs_disabled_zero_everything() -> None:
         fee = commission(5_000, 5_000.0, side, OFF)  # type: ignore[arg-type]
         assert (fee.commission, fee.sell_fee, fee.total) == (0.0, 0.0, 0.0)
     assert fill_price(20.0, "buy", c.total) == 20.0
+
+
+def test_review_sub_cent_sell_never_negative() -> None:
+    # at $0.004 the half-tick floor is 12,500 bps; proceeds must floor at 0,
+    # not become a payment (and commission on it must not turn into a credit).
+    cfg = EngineConfig()
+    cb = cost_bps(0.004, None, 1000, None, cfg)
+    assert cb.total > 1e4
+    px = fill_price(0.004, "sell", cb.total)
+    assert px == 0.0
+    c = commission(1000, 1000 * px, "sell", cfg)
+    assert c.total == 0.0
+    with pytest.raises(ValueError):
+        commission(1000, -1.0, "sell", cfg)

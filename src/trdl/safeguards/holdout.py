@@ -179,10 +179,17 @@ def assert_read_allowed(
 ) -> None:
     """Store-side check: reads up to `end` may include holdout dates only with a matching unlock.
 
-    `lock_start` defaults to the default holdout start. Raises `HoldoutError` if
-    `end >= lock_start` and `unlock` is missing or was issued for a different strategy hash.
+    `lock_start` (e.g. an overridden, earlier holdout start) can only move the boundary
+    earlier: the effective boundary is `min(lock_start, default holdout start)`, so passing a
+    later date cannot open holdout data. Raises `HoldoutError` if `end >= boundary` and
+    `unlock` is missing or was issued for a different strategy hash. `end` must be a
+    `datetime.date`, not a `datetime`.
     """
-    boundary = lock_start if lock_start is not None else holdout_lock_start()
+    if isinstance(end, dt.datetime) or not isinstance(end, dt.date):
+        raise HoldoutError(f"read end must be a datetime.date, got {type(end).__name__}")
+    boundary = holdout_lock_start()
+    if lock_start is not None:
+        boundary = min(boundary, lock_start)
     if end < boundary:
         return
     if unlock is None:

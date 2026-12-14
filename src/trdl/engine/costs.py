@@ -98,10 +98,14 @@ def cost_bps(
 
 
 def fill_price(ref: float, side: Side, cost_bps: float) -> float:
-    """Buy: ref · (1 + bps/1e4); sell: ref · (1 − bps/1e4)."""
+    """Buy: ref · (1 + bps/1e4); sell: max(0, ref · (1 − bps/1e4)).
+
+    A sell never yields negative proceeds: on sub-cent prices the half-tick floor alone can
+    exceed 10,000 bps, which would otherwise turn a sale into a payment."""
     _check_side(side)
-    sign = 1.0 if side == "buy" else -1.0
-    return ref * (1.0 + sign * cost_bps / 1e4)
+    if side == "buy":
+        return ref * (1.0 + cost_bps / 1e4)
+    return max(0.0, ref * (1.0 - cost_bps / 1e4))
 
 
 def commission(shares: int, notional: float, side: Side, cfg: EngineConfig) -> Commission:
@@ -110,6 +114,8 @@ def commission(shares: int, notional: float, side: Side, cfg: EngineConfig) -> C
     _check_side(side)
     if shares < 0:
         raise ValueError(f"shares must be >= 0, got {shares}")
+    if not (_known(notional) and notional >= 0):
+        raise ValueError(f"notional must be a non-negative number, got {notional!r}")
     if not cfg.costs_enabled or shares == 0:
         return Commission(0.0, 0.0, 0.0)
     comm = max(cfg.commission_min, cfg.commission_per_share * shares)

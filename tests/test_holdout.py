@@ -424,3 +424,17 @@ def test_holdout_unlock_dataclass_replace_is_frozen() -> None:
     u = HoldoutUnlock("HU-x", shash(), "s", "r", T0, "nogit")
     with pytest.raises(dataclasses.FrozenInstanceError):
         u.reason = "changed"  # type: ignore[misc]
+
+
+def test_review_read_check_lock_start_cannot_move_later() -> None:
+    # a later lock_start must not open holdout dates (bypass route).
+    h = shash()
+    with pytest.raises(HoldoutError):
+        assert_read_allowed(dt.date(2025, 6, 1), None, h, lock_start=dt.date(2026, 1, 1))
+
+
+def test_review_datetimes_rejected_not_truncated() -> None:
+    with pytest.raises(HoldoutError):
+        assert_read_allowed(dt.datetime(2025, 6, 1), None, shash())  # type: ignore[arg-type]
+    with pytest.raises(PeriodError):
+        resolve_period(start="2024-01-01", end=dt.datetime(2025, 6, 1), environ={})

@@ -49,6 +49,8 @@ class PeriodSpec:
 
 
 def _parse_date(value: object, what: str) -> dt.date:
+    if isinstance(value, dt.datetime):  # a datetime is a date subclass; reject, don't truncate
+        raise PeriodError(f"{what}: expected a date, got a datetime")
     if isinstance(value, dt.date):
         return value
     if not isinstance(value, str):
