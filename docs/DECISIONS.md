@@ -19,3 +19,12 @@ refer to these numbers. Missing numbers are retired entries.
 - D-015 — SEC requests carry the User-Agent from `SEC_USER_AGENT` (name + contact e-mail, as the SEC asks). The client refuses to start without one and never logs the value.
 - D-016 — Verified: Massive `/v3/quotes` → 403 (no quotes on tier); `/v3/reference/tickers` and `/v3/reference/splits` → 200; sec.gov reachable. Local raw day+minute flat files span 2016-12-08..2026-12-07.
 - D-017 — The rule language must support cross-sectional ranking (rank/percentile across the universe per day), events, and portfolio constraints, so research is not limited by the DSL.
+- D-019 — Engine conventions for M1:
+  (a) Default universe = common stock with certain identity: accepted for the hardcoded rule, but must be a config/rule parameter (ETFs like SPY are needed for benchmarks).
+  (b) Stop/target thresholds measured from the actual entry fill price before costs, BUT expressed in split-adjusted terms: if a split occurs during the hold, thresholds are rescaled by the split ratio. A split must never trigger a fake stop/target.
+  (c) Exit triggers use price only (dividends don't count toward gain/loss triggers); dividends do count in reported total return.
+  (d) Delisting: confirmed cash buyout → exit at last close; confirmed failure → −100%; unknown → last close −30%; forced exit after 10 sessions with no bars. Every report shows the count of affected trades AND a sensitivity line with unknown=−100%.
+  (e) Trading calendar = dates present in the day flat files (data-driven); `exchange_calendars` may be used only to detect missing days in the quality report.
+  (f) CIK-only renames unlinked until M4: accepted; flagged in the quality report.
+  (g) Default portfolio $100k, 10% per position, max 10 positions: accepted (configurable).
+  (h) Cost tiers are assumptions: accepted; labelled as assumptions in every report; M3 adds a 2× cost sensitivity.
