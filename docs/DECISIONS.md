@@ -44,3 +44,4 @@ refer to these numbers. Missing numbers are retired entries.
 - D-033 — Trade CSV adds columns: delist_class, haircut, last_raw_close, last_raw_close_date, split_basis_note, so delisting exits are hand-checkable.
 - D-034 — Single source of truth for corporate actions: `bars.adjust` returns the table of events it actually applied; the portfolio consumes only that table. Every year-chunk receives the full split table (back-adjust ratios are scale-invariant ⇒ lookahead-safe).
 - D-035 — Flat-file root order (D-027/D-030): data/flatfiles primary, raw archive fallback; quality report gets the vintage-diff section.
+- D-036 — Reference sources: default = `data/raw_api` ONLY. The legacy cache under `$TRDL_RAW_ROOT` is a cross-check in the quality report (counts of legacy-only non-fund splits/dividends), never merged into engine tables — it could resurrect events Massive deleted/corrected.

@@ -155,7 +155,6 @@ def test_cli_config_error_exit_1(capsys: pytest.CaptureFixture) -> None:
 @pytest.mark.parametrize(
     "argv",
     [
-        ["ingest", "reference"],
         ["build", "all"],
         ["build", "identity"],
         ["quality", "report"],
