@@ -160,7 +160,6 @@ def test_cli_config_error_exit_1(capsys: pytest.CaptureFixture) -> None:
         ["build", "identity"],
         ["quality", "report"],
         ["backtest", "sma-dip", "--period", "dev"],
-        ["strategy", "hash", "sma-dip"],
     ],
 )
 def test_cli_stubs_exit_2(argv: list[str], capsys: pytest.CaptureFixture) -> None:

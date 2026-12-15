@@ -157,6 +157,17 @@ def _holdout_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _strategy_hash(args: argparse.Namespace) -> int:
+    from trdl.config import EngineConfig
+    from trdl.strategies import REGISTRY, strategy_hash
+
+    strategy = REGISTRY[args.name]()
+    cfg = EngineConfig()
+    strategy.validate(cfg)
+    print(strategy_hash(strategy, cfg))
+    return EXIT_OK
+
+
 def _add(
     sub: argparse._SubParsersAction,  # type: ignore[type-arg]
     name: str,
@@ -209,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     shash = strategy.add_parser("hash", help="print strategy hash").add_subparsers(
         dest="name", required=True
     )
-    _add(shash, "sma-dip", "strategy hash sma-dip")
+    _add(shash, "sma-dip", "strategy hash sma-dip", _strategy_hash, "hash with default config")
 
     holdout = top.add_parser("holdout", help="holdout lock").add_subparsers(
         dest="sub", required=True
