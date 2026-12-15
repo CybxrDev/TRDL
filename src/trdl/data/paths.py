@@ -8,9 +8,12 @@ guard is applied on every write.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from trdl.config import Settings
 
@@ -31,6 +34,11 @@ class DataPaths:
     @property
     def raw_api(self) -> Path:
         return self.data_dir / "raw_api"
+
+    @property
+    def flatfiles(self) -> Path:
+        """Extra flat-file root written by the download scripts (same layout as raw_root)."""
+        return self.data_dir / "flatfiles"
 
     @property
     def parquet(self) -> Path:
@@ -60,6 +68,11 @@ class DataPaths:
     @property
     def manifest(self) -> Path:
         return self.parquet / "_manifest.json"
+
+    @property
+    def state(self) -> Path:
+        """Builder bookkeeping (input fingerprints, conflict logs); not part of the snapshot."""
+        return self.parquet / "_state"
 
     @property
     def reports_quality(self) -> Path:
@@ -111,3 +124,39 @@ def atomic_write_bytes(path: Path, data: bytes, settings: Settings) -> Path:
         os.fsync(f.fileno())
     os.replace(part, target)
     return target
+
+
+def read_manifest(paths: DataPaths) -> dict[str, Any]:
+    """`_manifest.json` as `{"files": {relpath: sha256}, "build": {builder: info}}`."""
+    if not paths.manifest.is_file():
+        return {"files": {}, "build": {}}
+    m = json.loads(paths.manifest.read_text())
+    m.setdefault("files", {})
+    m.setdefault("build", {})
+    return m
+
+
+def update_manifest(
+    paths: DataPaths,
+    settings: Settings,
+    files: Mapping[str, str | None],
+    builder: str | None = None,
+    build_info: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge `files` (path relative to `paths.parquet` -> sha256; None removes the entry) and
+    optional `build_info` under `build[builder]` into `_manifest.json`, atomically.
+
+    Output is deterministic (sorted keys, no timestamps), so the snapshot hash
+    (`sha256(canonical_json(files))`) depends only on the derived file contents.
+    """
+    m = read_manifest(paths)
+    for rel, sha in files.items():
+        if sha is None:
+            m["files"].pop(rel, None)
+        else:
+            m["files"][rel] = sha
+    if builder is not None and build_info is not None:
+        m["build"][builder] = dict(build_info)
+    data = (json.dumps(m, sort_keys=True, indent=2) + "\n").encode()
+    atomic_write_bytes(paths.manifest, data, settings)
+    return m
