@@ -65,6 +65,23 @@ def _ingest_bars(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ingest_reference(args: argparse.Namespace) -> int:
+    from trdl.data.calendar import IngestIntegrityError
+    from trdl.data.reference import ingest_reference, summarize
+
+    try:
+        res = ingest_reference(load_settings())
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except IngestIntegrityError as e:
+        print(f"integrity error: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    for line in summarize(res):
+        print(line)
+    return EXIT_OK
+
+
 def _runlog() -> RunLog | None:
     try:
         return RunLog.from_settings(load_settings())
@@ -191,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     bars = _add(ingest, "bars", "ingest bars", _ingest_bars, "day flat files -> bars_raw")
     bars.add_argument("--year", type=int, action="append")
     bars.add_argument("--force", action="store_true")
-    _add(ingest, "reference", "ingest reference")
+    _add(ingest, "reference", "ingest reference", _ingest_reference, "API pages -> reference")
 
     build = top.add_parser("build", help="build derived data").add_subparsers(
         dest="sub", required=True
