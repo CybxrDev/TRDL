@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -94,6 +95,7 @@ class Position:
     dividends_cash: float = 0.0
     missing_streak: int = 0
     exit_signal_session: dt.date | None = None
+    signal_src: str | None = None  # day file the signal close was read from (multi-root)
 
     @property
     def cost_basis(self) -> float:
@@ -150,6 +152,9 @@ class TradeRecord:
     identity_uncertain: bool
     delist_class: str | None = None
     net_pnl_unknown_full_loss: float = 0.0
+    signal_src: str | None = None
+    """Day file the signal close came from (`src` of the signal bar). With several flat-file
+    roots / vintages (D-027) it cannot be derived from `signal_session` alone."""
 
 
 @dataclass(frozen=True)
@@ -228,6 +233,7 @@ class Portfolio:
         stop_loss: float | None,
         take_profit: float | None,
         identity_uncertain: bool = False,
+        signal_src: str | None = None,
     ) -> Position:
         """Book a filled entry: debit `shares·entry_fill + entry_commission` (must be ≤ cash).
 
@@ -262,6 +268,7 @@ class Portfolio:
             last_close=entry_open_raw,
             last_bar_session=entry_session,
             last_src=entry_src,
+            signal_src=signal_src,
         )
         self.positions[sid] = pos
         return pos
@@ -360,9 +367,13 @@ class Portfolio:
         """Sell the whole position at raw reference `exit_ref_raw` with sell costs (§7).
 
         `exit_ref_raw ≤ 0` (a −100 % delisting) → proceeds 0, no costs. Credits net proceeds
-        to cash, removes the position and appends/returns its `TradeRecord`.
+        to cash, removes the position and appends/returns its `TradeRecord`. A NaN/inf
+        `exit_ref_raw` raises `ValueError` (never booked as a silent −100 % exit) and the
+        position stays open.
         """
-        pos = self.positions.pop(sid)
+        if not math.isfinite(exit_ref_raw):
+            raise ValueError(f"close {sid}: exit_ref_raw must be finite, got {exit_ref_raw!r}")
+        pos = self.positions[sid]
         shares = pos.shares
         if exit_ref_raw > 0:
             cb = costs.cost_bps(exit_ref_raw, mdv20_usd, shares, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
@@ -373,9 +384,10 @@ class Portfolio:
         else:
             exit_ref_raw = 0.0
             exit_cost_bps = exit_fill = proceeds = fees = 0.0
-        self.cash += proceeds - fees
-        if self.cash < 0:
+        if self.cash + proceeds - fees < 0:
             raise CashError(f"close {sid}: fees exceed cash ({self.cash!r})")
+        del self.positions[sid]
+        self.cash += proceeds - fees
 
         gross = shares * exit_ref_raw - pos.shares_entry * pos.entry_open_raw + pos.dividends_cash
         net = proceeds - fees - pos.cost_basis + pos.dividends_cash
@@ -427,6 +439,7 @@ class Portfolio:
             identity_uncertain=pos.identity_uncertain,
             delist_class=delist_class,
             net_pnl_unknown_full_loss=net_full_loss,
+            signal_src=pos.signal_src,
         )
         self._next_trade_id += 1
         self.trades.append(rec)

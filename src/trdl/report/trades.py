@@ -187,7 +187,9 @@ def _x(level: float | None, ratio: float) -> float | None:
 def _check_card(
     t: TradeRecord, events: Sequence[PortfolioEvent], roots: Sequence[Path]
 ) -> list[str]:
-    signal_src = day_src(t.signal_session)
+    # Prefer the bar's recorded src: with several roots/vintages (D-027) the session date alone
+    # can resolve to a different file than the one the engine read.
+    signal_src = t.signal_src or day_src(t.signal_session)
     exit_bar_day = src_session(t.exit_src) or t.exit_session
     entry_slip = t.shares_entry * (t.entry_fill - t.entry_open_raw)
     exit_slip = t.shares_exit * (t.exit_ref_raw - t.exit_fill)
