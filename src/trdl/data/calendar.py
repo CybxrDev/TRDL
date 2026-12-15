@@ -3,8 +3,9 @@
 Invariants:
 - A session is a date for which a day flat file exists (data-driven calendar); the date comes
   from the file name `YYYY-MM-DD.csv.gz`, which must sit under `YYYY/MM/`.
-- Several source roots may hold the same layout. They are searched in order (raw root first);
-  the first root holding a date wins. A later root's file for the same date is accepted as a
+- Several source roots may hold the same layout. They are searched in order (default, D-035:
+  `data/flatfiles` = current Massive vintage first, raw archive fallback); the first root
+  holding a date wins. A later root's file for the same date is accepted as a
   harmless duplicate only if its bytes are identical; otherwise it is a *conflict*: the earlier
   file is kept, nothing is overwritten, and the conflict is reported.
 - `src` is the path relative to `raw_root` for raw-root files and the absolute POSIX path for
@@ -76,9 +77,11 @@ class DayFileSet:
 
 
 def default_roots(settings: Settings) -> tuple[Path, ...]:
-    """Raw root first, then `data/flatfiles` if it exists."""
+    """`data/flatfiles` (current vintage) first if it exists, then the raw archive (D-027/D-035).
+
+    The raw archive is only used for dates missing from `data/flatfiles` (2016-12-08..16)."""
     extra = DataPaths.from_settings(settings).flatfiles
-    return (settings.raw_root, extra) if extra.is_dir() else (settings.raw_root,)
+    return (extra, settings.raw_root) if extra.is_dir() else (settings.raw_root,)
 
 
 def src_for(path: Path, settings: Settings) -> str:

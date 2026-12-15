@@ -18,12 +18,14 @@ from trdl.data.reference import (
     SCHEMAS,
     SORT_KEYS,
     IntegrityError,
+    cross_check_path,
     decode_cursor,
     ingest_reference,
     iter_pages,
     load_reference,
     report_path,
     strip_secrets,
+    summarize,
     template_endpoint,
 )
 
@@ -380,7 +382,8 @@ def test_ingest_writes_exact_schemas_sorted_and_is_rerunnable(
     write_acquisition_source(settings.data_dir.parent, _real_splits(), {}, {})
     assert raw_api.is_dir()
     before = {p: p.stat().st_mtime_ns for p in settings.raw_root.rglob("*")}
-    res = ingest_reference(settings)
+    srcs = (raw_api, legacy)  # explicit opt-in merge (default is raw_api only, D-036)
+    res = ingest_reference(settings, srcs)
     paths = DataPaths.from_settings(settings)
     for table, schema in SCHEMAS.items():
         df = pl.read_parquet(paths.reference(table))
@@ -404,13 +407,41 @@ def test_ingest_writes_exact_schemas_sorted_and_is_rerunnable(
     man = read_manifest(paths)
     assert "reference/splits.parquet" in man["files"] and "reference" in man["build"]
     snapshot1 = {t: paths.reference(t).read_bytes() for t in SCHEMAS}
-    res2 = ingest_reference(settings)
+    res2 = ingest_reference(settings, srcs)
     assert not any(res2.written.values())
     assert snapshot1 == {t: paths.reference(t).read_bytes() for t in SCHEMAS}
     assert rp.read_text() == json.dumps(report, indent=1, sort_keys=True) + "\n"
     assert before == {p: p.stat().st_mtime_ns for p in settings.raw_root.rglob("*")}
     blob = b"".join(snapshot1.values()) + rp.read_bytes() + paths.manifest.read_bytes()
     assert KEY.encode() not in blob
+
+
+def test_legacy_cache_is_cross_check_only(settings: Settings) -> None:
+    """D-036: the legacy cache is compared, never merged; tables equal the default build."""
+    _market().write_api_source(
+        settings.raw_root / "legacy/massive-api", layout="legacy", api_key=KEY
+    )
+    write_acquisition_source(settings.data_dir.parent, _real_splits(), {}, {})
+    paths = DataPaths.from_settings(settings)
+    ingest_reference(settings)
+    plain = paths.reference("splits").read_bytes()
+    sp = pl.read_parquet(paths.reference("splits"))
+    assert sp["split_id"].to_list() == ["S1", "S3", "S9"]  # legacy-only S2 not merged
+    report = json.loads(report_path(paths).read_text())
+    assert [s["source"] for s in report["sources"]] == ["$TRDL_DATA_DIR/raw_api"]
+    before = {p: p.stat().st_mtime_ns for p in settings.raw_root.rglob("*")}
+    res = ingest_reference(settings, legacy_check=True)
+    assert paths.reference("splits").read_bytes() == plain
+    check = json.loads(cross_check_path(paths).read_text())
+    assert check["available"] is True
+    assert check["legacy_sources"] == ["$TRDL_RAW_ROOT/legacy/massive-api"]
+    # legacy S1 shares the id with raw_api's S1; S2 (BBB) is legacy-only
+    assert check["splits"]["legacy_only"] == 1
+    assert check["splits"]["legacy_only_non_fund"] == 1
+    assert check["splits"]["sample_non_fund"][0]["ticker"] == "BBB"
+    assert res.report["legacy_cross_check"] == check
+    assert any("legacy cross-check splits: 1" in line for line in summarize(res))
+    assert before == {p: p.stat().st_mtime_ns for p in settings.raw_root.rglob("*")}
 
 
 def test_cli_ingest_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:

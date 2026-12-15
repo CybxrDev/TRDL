@@ -276,8 +276,8 @@ def write_trades(
     events: Sequence[PortfolioEvent] = (),
     roots: Sequence[Path] | None = None,
 ) -> tuple[Path, Path]:
-    """Write `trades.csv` and `trades.md` into `run_dir`. `roots` default: raw root, then
-    `data/flatfiles` (used only to resolve absolute paths in the grep hints)."""
+    """Write `trades.csv` and `trades.md` into `run_dir`. `roots` default: `data/flatfiles`,
+    then the raw root (used only to resolve absolute paths in the grep hints)."""
     if roots is None:
         from trdl.data.calendar import default_roots
 

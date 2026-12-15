@@ -203,6 +203,24 @@ def test_default_roots_include_data_flatfiles(
     assert res.n_sessions == len(built.sessions) + 2
 
 
+def test_default_roots_prefer_data_flatfiles(
+    settings: Settings, built: SynthMarket, data_dir: Path, raw_root: Path
+) -> None:
+    """D-035: `data/flatfiles` (current vintage) wins a clash; the raw archive fills gaps."""
+    clash_day = built.session(2)
+    reissue = SynthMarket(clash_day, clash_day)
+    reissue.add_ticker("RE", [7.0])
+    reissue.write_raw_root(data_dir / "flatfiles")
+    ingest_bars(settings)
+    cal = pl.read_parquet(DataPaths.from_settings(settings).calendar)
+    row = cal.filter(pl.col("session") == clash_day).row(0, named=True)
+    assert row["src"].startswith(str((data_dir / "flatfiles").resolve()))
+    other = cal.filter(pl.col("session") == built.session(0)).row(0, named=True)
+    assert not other["src"].startswith("/")  # raw archive fallback
+    b = pl.read_parquet(_year_file(settings, clash_day.year))
+    assert b.filter(pl.col("session") == clash_day)["ticker"].to_list() == ["RE"]
+
+
 def test_sidecar_mismatch_raises(settings: Settings, built: SynthMarket, raw_root: Path) -> None:
     f = next((raw_root / "us_stocks_sip/day_aggs_v1").rglob("*.csv.gz"))
     f.with_name(f.name + ".sha256").write_text("0" * 64 + "  x\n")

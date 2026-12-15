@@ -18,7 +18,14 @@ from typing import Any
 from trdl.config import Settings
 
 REFERENCE_TABLES = ("splits", "dividends", "ticker_snapshots", "ticker_events")
-IDENTITY_TABLES = ("securities", "ticker_map", "splits_sid", "dividends_sid")
+IDENTITY_TABLES = (
+    "securities",
+    "ticker_map",
+    "splits_sid",
+    "dividends_sid",
+    "security_attrs",  # point-in-time attributes (D-031)
+    "successors",  # rename continuation links (D-032)
+)
 
 
 @dataclass(frozen=True)

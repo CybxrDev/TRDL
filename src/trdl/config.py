@@ -107,6 +107,11 @@ class Settings:
     def ensure_writable(self, path: Path) -> Path:
         return ensure_writable(path, self.raw_root)
 
+    @property
+    def legacy_api_source(self) -> Path:
+        """Old cached API pages (read-only; cross-check only, D-036)."""
+        return self.raw_root / LEGACY_API_SUBDIR
+
     def describe(self) -> dict[str, str | list[str]]:
         """Non-secret fields as strings; secrets reported only as 'set' / 'missing'."""
 
@@ -172,7 +177,8 @@ def load_settings(
             Path(p).expanduser().resolve() for p in src_override.split(os.pathsep) if p
         )
     else:
-        api_sources = (data_dir / "raw_api", raw_root / LEGACY_API_SUBDIR)
+        # D-036: data/raw_api only; the legacy cache is an opt-in cross-check, never merged.
+        api_sources = (data_dir / "raw_api",)
 
     return Settings(
         raw_root=raw_root,

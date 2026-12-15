@@ -18,6 +18,8 @@ Invariants:
 - `api_key`/`apiKey` are stripped from every stored URL. Unknown endpoints are counted, not fatal.
 - Ticker listings: per snapshot key `(date, active)` all pages come from ONE source (the first
   with a complete chain, else the first with any pages); sources are never mixed in a snapshot.
+- Default sources (D-036): `data/raw_api` only. The legacy cache is never merged by default;
+  `legacy_cross_check` compares it with the built tables for the quality report.
 - Splits/dividends: union over sources, dedup by `id` (first source wins). In addition a row from
   a later source is dropped when an earlier source already has a row for the same
   `(ticker, date)` (the legacy cache re-issues some events under a different id).
@@ -609,8 +611,11 @@ def _union_events(
     return df, {"rows_in": n_in, "dup_id": n_dup, "secondary_same_ticker_date": n_sec}
 
 
-def load_reference(sources: Sequence[Path]) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
-    """Read and parse every page of `sources` (precedence order). Returns tables + report."""
+def load_reference(
+    sources: Sequence[Path], datasets: frozenset[str] | None = None
+) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
+    """Read and parse every page of `sources` (precedence order). Returns tables + report.
+    `datasets` (e.g. `{"splits", "dividends"}`) skips pages of other datasets."""
     stats: list[SourceStats] = []
     src_index = {s: i for i, s in enumerate(sources)}
     # Only `next_url` is kept per page; splits/dividends are parsed to frames at once and ticker
@@ -622,7 +627,7 @@ def load_reference(sources: Sequence[Path]) -> tuple[dict[str, pl.DataFrame], di
     non_ok: Counter[str] = Counter()
     for page in iter_pages(sources, stats):
         ds = page.dataset
-        if ds is None:
+        if ds is None or (datasets is not None and ds not in datasets):
             continue
         figi_m = _EVENTS_RE.match(urlsplit(page.url).path)
         if page.http_status not in (None, 200):
@@ -765,9 +770,61 @@ def _relabel(obj: Any, mapping: dict[str, str]) -> Any:
     return obj
 
 
-def ingest_reference(settings: Settings, sources: Sequence[Path] | None = None) -> ReferenceResult:
+def is_fund_ticker(col: str = "ticker") -> pl.Expr:
+    """Mutual-fund style symbol (5 letters ending in X); funds have no exchange bars."""
+    return pl.col(col).str.contains(r"^[A-Z]{4}X$")
+
+
+def legacy_cross_check(
+    primary: dict[str, pl.DataFrame], legacy_sources: Sequence[Path]
+) -> dict[str, Any]:
+    """D-036: compare the legacy API cache with the engine tables WITHOUT merging it.
+
+    A legacy row is *legacy-only* if neither its id nor its `(ticker, date)` occurs in the
+    primary table. Counts are split into fund-like tickers (`is_fund_ticker`) and the rest; the
+    non-fund ones are what a reviewer should look at (Massive may have deleted/corrected them).
+    """
+    existing = [s for s in legacy_sources if s.is_dir()]
+    out: dict[str, Any] = {"legacy_sources": [s.as_posix() for s in existing]}
+    if not existing:
+        out["available"] = False
+        return out
+    out["available"] = True
+    legacy, _ = load_reference(existing, datasets=frozenset({"splits", "dividends"}))
+    for ds, id_col, date_col in (
+        ("splits", "split_id", "execution_date"),
+        ("dividends", "dividend_id", "ex_date"),
+    ):
+        prim, leg = primary[ds], legacy[ds]
+        only = leg.join(prim.select(id_col), on=id_col, how="anti").join(
+            prim.select("ticker", date_col).unique(), on=["ticker", date_col], how="anti"
+        )
+        non_fund = only.filter(~is_fund_ticker())
+        out[ds] = {
+            "legacy_rows": leg.height,
+            "legacy_only": only.height,
+            "legacy_only_non_fund": non_fund.height,
+            "sample_non_fund": [
+                {"ticker": r["ticker"], "date": r[date_col].isoformat() if r[date_col] else None}
+                for r in non_fund.sort([date_col, "ticker"]).head(20).iter_rows(named=True)
+            ],
+        }
+    return out
+
+
+def cross_check_path(paths: DataPaths) -> Path:
+    return paths.parquet / "reference" / "legacy_cross_check.json"
+
+
+def ingest_reference(
+    settings: Settings,
+    sources: Sequence[Path] | None = None,
+    legacy_check: bool = False,
+) -> ReferenceResult:
     """Build the four reference tables + `reference_ingest_report.json`. Rerunnable; a table is
-    rewritten only if its bytes change. Sources default to `settings.api_sources`."""
+    rewritten only if its bytes change. Sources default to `settings.api_sources` (D-036:
+    `data/raw_api` only). `legacy_check` additionally writes `legacy_cross_check.json`
+    comparing the legacy cache with the built tables (never merged into them)."""
     paths = DataPaths.from_settings(settings)
     srcs = tuple(sources if sources is not None else settings.api_sources)
     tables, report = load_reference(srcs)
@@ -793,6 +850,16 @@ def ingest_reference(settings: Settings, sources: Sequence[Path] | None = None) 
         "sources": [s["source"] for s in report["sources"]],
     }
     update_manifest(paths, settings, updates, builder="reference", build_info=info)
+    if legacy_check:
+        legacy = settings.legacy_api_source
+        check = _relabel(
+            legacy_cross_check(tables, [legacy]), {legacy.as_posix(): _label(legacy, settings)}
+        )
+        res.report["legacy_cross_check"] = check
+        doc = (json.dumps(check, indent=1, sort_keys=True) + "\n").encode()
+        cp = cross_check_path(paths)
+        if not (cp.is_file() and cp.read_bytes() == doc):
+            atomic_write_bytes(cp, doc, settings)
     return res
 
 
@@ -822,6 +889,16 @@ def summarize(res: ReferenceResult) -> list[str]:
             f"ticker_events: {ev['figis_with_page']} pages + {ev['figis_not_found']} not found of "
             f"{ev['figis_requested']} requested ({ev['figis_missing']} missing)"
         )
+    lc = r.get("legacy_cross_check")
+    if lc is not None and lc.get("available"):
+        for ds in ("splits", "dividends"):
+            c = lc[ds]
+            lines.append(
+                f"legacy cross-check {ds}: {c['legacy_only']} legacy-only rows "
+                f"({c['legacy_only_non_fund']} non-fund), not merged (D-036)"
+            )
+    elif lc is not None:
+        lines.append("legacy cross-check: legacy cache not found")
     inc = r["incomplete_chains"]
     lines.append(f"incomplete chains: {len(inc)}")
     for c in inc[:10]:

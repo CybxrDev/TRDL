@@ -93,10 +93,8 @@ def test_describe_missing_and_defaults(settings: Settings) -> None:
     d = settings.describe()
     assert d["massive_api_key"] == "missing"
     assert d["sec_user_agent"] == DEFAULT_SEC_USER_AGENT
-    assert settings.api_sources == (
-        settings.data_dir / "raw_api",
-        settings.raw_root / "legacy/massive-api",
-    )
+    assert settings.api_sources == (settings.data_dir / "raw_api",)  # D-036
+    assert settings.legacy_api_source == settings.raw_root / "legacy/massive-api"
 
 
 def test_errors_never_contain_secrets(tmp_path: Path) -> None:

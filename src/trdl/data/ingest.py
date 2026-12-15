@@ -157,8 +157,8 @@ def ingest_bars(
     roots: Sequence[Path] | None = None,
 ) -> IngestResult:
     """Build calendar.parquet and bars_raw per year from day flat files under `roots`
-    (default: raw root, then `data/flatfiles`). `years` limits which bar years are considered;
-    the calendar always covers every file found."""
+    (default per D-035: `data/flatfiles`, then the raw root). `years` limits which bar years
+    are considered; the calendar always covers every file found."""
     paths = DataPaths.from_settings(settings)
     found: DayFileSet = discover_day_files(settings, roots)
     res = IngestResult(

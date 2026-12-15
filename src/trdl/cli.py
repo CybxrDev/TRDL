@@ -70,7 +70,7 @@ def _ingest_reference(args: argparse.Namespace) -> int:
     from trdl.data.reference import ingest_reference, summarize
 
     try:
-        res = ingest_reference(load_settings())
+        res = ingest_reference(load_settings(), legacy_check=args.legacy_cross_check)
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return EXIT_OTHER
@@ -197,6 +197,29 @@ def _add(
     return p
 
 
+def _build_identity(args: argparse.Namespace) -> int:
+    import logging
+
+    from trdl.data.identity import IdentityValidationError, build_identity, summarize
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        res = build_identity(load_settings())
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except FileNotFoundError as e:
+        print(f"missing input (run `trdl ingest bars` / `trdl ingest reference`): {e}",
+              file=sys.stderr)  # fmt: skip
+        return EXIT_OTHER
+    except IdentityValidationError as e:
+        print(f"identity validation failed: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    for line in summarize(res):
+        print(line)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -208,12 +231,17 @@ def build_parser() -> argparse.ArgumentParser:
     bars = _add(ingest, "bars", "ingest bars", _ingest_bars, "day flat files -> bars_raw")
     bars.add_argument("--year", type=int, action="append")
     bars.add_argument("--force", action="store_true")
-    _add(ingest, "reference", "ingest reference", _ingest_reference, "API pages -> reference")
+    ref = _add(ingest, "reference", "ingest reference", _ingest_reference, "API pages -> reference")
+    ref.add_argument(
+        "--legacy-cross-check",
+        action="store_true",
+        help="also compare the legacy API cache with the built tables (D-036; never merged)",
+    )
 
     build = top.add_parser("build", help="build derived data").add_subparsers(
         dest="sub", required=True
     )
-    _add(build, "identity", "build identity")
+    _add(build, "identity", "build identity", _build_identity, "reference + bars -> identity")
     _add(build, "all", "build all")
 
     quality = top.add_parser("quality", help="data quality").add_subparsers(
