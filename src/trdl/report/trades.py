@@ -4,7 +4,9 @@ Purpose: every trade must be checkable by hand against the raw day flat files wi
 `zcat < <raw_root>/<src> | grep '^TICKER,'`. All prices are RAW (as traded in the file).
 
 Invariants:
-- `trades.csv` columns are exactly `TRADE_COLUMNS` (spec §12 order). Floats are written with
+- `trades.csv` columns are exactly `TRADE_COLUMNS`: the spec §12 columns in order, then the
+  D-033 extras (`delist_class, haircut, last_raw_close, last_raw_close_date, split_basis_note`)
+  plus `renamed_from` (D-032) and `signal_src`. Floats are written with
   `repr` (shortest round-trip), dates ISO, `None` as empty, bools `true`/`false`; rows keep
   the input order (trade_id order). Output depends only on the input → usable for
   `results_hash`.
@@ -60,7 +62,18 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "net_pnl",
     "net_return_pct",
     "identity_uncertain",
+    # D-033 / extra columns after the §12 set (hand-checking forced
+    # exits, renames and the signal file).
+    "delist_class",
+    "haircut",
+    "last_raw_close",
+    "last_raw_close_date",
+    "split_basis_note",
+    "renamed_from",
+    "signal_src",
 )
+SPEC_COLUMNS: tuple[str, ...] = TRADE_COLUMNS[: TRADE_COLUMNS.index("identity_uncertain") + 1]
+"""The §12 columns, in spec order (a prefix of `TRADE_COLUMNS`)."""
 
 MD_ROW_LIMIT = 200
 RAW_HEADER = "ticker,volume,open,close,high,low,window_start,transactions"
@@ -114,7 +127,10 @@ def exit_basis(reason: str) -> str:
     if reason == "end_of_period":
         return "close of the last session of the period; check column `close`"
     if reason.startswith(("delist_", "stale_")):
-        return "last raw close (exit_src = file of the last bar) x (1 - haircut); check `close`"
+        return (
+            "last_raw_close (column `close` in exit_src, the file of the last bar) x "
+            "(1 - haircut), divided by any split applied after that bar (split_basis_note)"
+        )
     return "see spec §8 for this exit reason"
 
 
@@ -125,10 +141,11 @@ def hold_events(trade: TradeRecord, events: Iterable[PortfolioEvent]) -> list[Po
     session, so an action on the entry session never touches the new position while one on
     the exit session does.
     """
+    sids = {trade.sid, trade.renamed_from} - {None}
     out = [
         e
         for e in events
-        if e.sid == trade.sid
+        if e.sid in sids
         and e.event in CORP_EVENTS
         and trade.entry_session < e.session <= trade.exit_session
     ]
@@ -223,6 +240,16 @@ def _check_card(
         f"cost {fmt(t.exit_cost_bps)} bps (${fmt(exit_slip)}) + commission & fees "
         f"${fmt(t.exit_commission_and_fees)}",
         f"  basis: {exit_basis(t.exit_reason)} — `{t.exit_src}`",
+        *(
+            [
+                f"  last raw close {fmt(t.last_raw_close)} on {fmt(t.last_raw_close_date)}"
+                + (f", haircut {fmt(t.haircut)}" if t.haircut is not None else "")
+                + (f"; {t.split_basis_note}" if t.split_basis_note else "")
+            ]
+            if t.last_raw_close is not None
+            else []
+        ),
+        *([f"  renamed: entered as `{t.renamed_from}`"] if t.renamed_from else []),
         f"  `{grep_hint(t.exit_src, t.ticker_exit, roots)}`",
         f"- **Costs total:** ${fmt(total_costs)}",
         f"- **During hold** ({t.holding_sessions} sessions): split ratio "

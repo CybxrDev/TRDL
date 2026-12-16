@@ -153,14 +153,24 @@ def run(settings: Settings, raw_root: Path):
 
 
 def test_columns_exactly_spec_order():
-    assert list(TRADE_COLUMNS) == SPEC_COLUMNS
+    # §12 columns first, in spec order; then the D-033 / D-032 / F-3 extras.
+    assert list(TRADE_COLUMNS[: len(SPEC_COLUMNS)]) == SPEC_COLUMNS
+    assert TRADE_COLUMNS[len(SPEC_COLUMNS) :] == (
+        "delist_class",
+        "haircut",
+        "last_raw_close",
+        "last_raw_close_date",
+        "split_basis_note",
+        "renamed_from",
+        "signal_src",
+    )
     assert set(TRADE_COLUMNS) <= {f for f in TradeRecord.__dataclass_fields__}
 
 
 def test_t_rpt_1_raw_prices_match_csv_and_src_exists(run, raw_root: Path):
     m, pf, csv_p, _ = run
     rows = list(csv.DictReader(io.StringIO(csv_p.read_text())))
-    assert list(rows[0].keys()) == SPEC_COLUMNS
+    assert list(rows[0].keys()) == list(TRADE_COLUMNS)
     assert len(rows) == 2
     for r in rows:
         entry_path = raw_root / r["entry_src"]
@@ -233,7 +243,7 @@ def test_markdown_limit_200_and_empty():
     assert f"first {MD_ROW_LIMIT} of {MD_ROW_LIMIT + 5}" in md
     assert md.count("\n| 1 | ") == MD_ROW_LIMIT
     assert "No trades." in trades_markdown([])
-    assert trades_csv_bytes([]).decode() == ",".join(SPEC_COLUMNS) + "\n"
+    assert trades_csv_bytes([]).decode() == ",".join(TRADE_COLUMNS) + "\n"
 
 
 def test_grep_hint_quotes_and_prefers_existing_root(tmp_path: Path):

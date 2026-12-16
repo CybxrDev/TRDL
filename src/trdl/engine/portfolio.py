@@ -96,6 +96,9 @@ class Position:
     missing_streak: int = 0
     exit_signal_session: dt.date | None = None
     signal_src: str | None = None  # day file the signal close was read from (multi-root)
+    last_close_file: float | None = None  # close of the last bar exactly as in its day file
+    split_since_last_bar: float = 1.0  # product of split ratios applied after the last bar
+    renamed_from: str | None = None  # entry sid if the position continued under a successor
 
     @property
     def cost_basis(self) -> float:
@@ -155,6 +158,19 @@ class TradeRecord:
     signal_src: str | None = None
     """Day file the signal close came from (`src` of the signal bar). With several flat-file
     roots / vintages (D-027) it cannot be derived from `signal_session` alone."""
+    haircut: float | None = None
+    """D-033: haircut applied to the last close (`delist_*`/`stale_*` exits only)."""
+    last_raw_close: float | None = None
+    """D-033: close of the last bar exactly as printed in `exit_src` (forced exits:
+    `delist_*`/`stale_*`/`end_of_period`); `exit_ref_raw = last_raw_close / split ×
+    (1 − haircut)` where `split` is the ratio in `split_basis_note` (1 if none)."""
+    last_raw_close_date: dt.date | None = None
+    """D-033: session of that last bar (the day file `exit_src`)."""
+    split_basis_note: str | None = None
+    """D-033: set when splits were applied after the last bar, so `exit_ref_raw` is not in the
+    basis of `exit_src`."""
+    renamed_from: str | None = None
+    """D-032: entry sid when the position continued under a successor sid (`sid` = exit sid)."""
 
 
 @dataclass(frozen=True)
@@ -286,6 +302,9 @@ class Portfolio:
         pos.shares *= ratio
         pos.last_close /= ratio
         pos.split_ratio_during_hold *= ratio
+        pos.split_since_last_bar *= ratio
+        if pos.last_adv_sh_raw is not None:  # raw-share ADV moves to the new basis (I-6)
+            pos.last_adv_sh_raw *= ratio
         self._event(session, pos, "split", f"ratio={ratio!r}")
 
     def apply_dividend(self, sid: str, cash_per_share: float, session: dt.date) -> float:
@@ -323,6 +342,8 @@ class Portfolio:
         if not close_raw > 0:
             raise ValueError(f"close_raw must be > 0, got {close_raw!r}")
         pos.last_close = close_raw
+        pos.last_close_file = close_raw
+        pos.split_since_last_bar = 1.0
         pos.last_bar_session = session
         pos.last_src = src
         pos.missing_streak = 0
@@ -345,6 +366,22 @@ class Portfolio:
         pv = self.positions_value()
         return EquityRow(session, self.cash, pv, self.cash + pv, len(self.positions))
 
+    def rename(self, old_sid: str, new_sid: str, session: dt.date, detail: str) -> Position:
+        """D-032: continue the position of `old_sid` under its successor `new_sid` (a rename,
+        not an exit). Keeps every entry field; records `renamed_from` and a
+        `rename_continuation` event. Raises if `new_sid` is already held."""
+        if new_sid in self.positions:
+            raise ValueError(f"rename {old_sid} -> {new_sid}: successor already held")
+        pos = self.positions.pop(old_sid)
+        if pos.renamed_from is None:
+            pos.renamed_from = old_sid
+        pos.sid = new_sid
+        self.positions[new_sid] = pos
+        self.events.append(
+            PortfolioEvent(session, new_sid, pos.ticker_last, "rename_continuation", detail)
+        )
+        return pos
+
     def set_exit_pending(self, sid: str, signal_session: dt.date) -> None:
         """Time exit signalled at close of `signal_session`; fills at a later open."""
         self.positions[sid].exit_signal_session = signal_session
@@ -363,6 +400,7 @@ class Portfolio:
         mdv20_usd: float | None,
         adv_sh_raw: float | None,
         delist_class: str | None = None,
+        haircut: float | None = None,
     ) -> TradeRecord:
         """Sell the whole position at raw reference `exit_ref_raw` with sell costs (§7).
 
@@ -404,6 +442,14 @@ class Portfolio:
                 fee = costs.commission(shares, shares * fill, "sell", self.cfg).total  # type: ignore[arg-type]
                 net_full_loss = shares * fill - fee - pos.cost_basis + pos.dividends_cash
 
+        forced = delist_class is not None or reason == "end_of_period"
+        r_after = pos.split_since_last_bar
+        note = None
+        if forced and r_after != 1.0:
+            note = (
+                f"split ratio {r_after!r} applied after the last bar: exit_ref_raw is in the "
+                f"post-split basis (last_raw_close / {r_after!r})"
+            )
         rec = TradeRecord(
             trade_id=self._next_trade_id,
             sid=pos.sid,
@@ -440,6 +486,11 @@ class Portfolio:
             delist_class=delist_class,
             net_pnl_unknown_full_loss=net_full_loss,
             signal_src=pos.signal_src,
+            haircut=haircut,
+            last_raw_close=pos.last_close_file if forced else None,
+            last_raw_close_date=pos.last_bar_session if forced else None,
+            split_basis_note=note,
+            renamed_from=pos.renamed_from,
         )
         self._next_trade_id += 1
         self.trades.append(rec)
@@ -488,4 +539,5 @@ class Portfolio:
             mdv20_usd=pos.last_mdv20_usd,
             adv_sh_raw=pos.last_adv_sh_raw,
             delist_class=cls,
+            haircut=haircut,
         )
