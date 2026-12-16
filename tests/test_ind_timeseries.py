@@ -197,10 +197,30 @@ def test_days_since_hand() -> None:
     rows = [("A", i, c, c, c, c, 1) for i, c in closes.items()]
     df = _prep(rows, sess)
     cond = ts.adj_close() > 3
-    # window 4 bars, span ≤ ceil(6)=6 sessions. rows: idx 0..4, 6, 7
-    # idx3: bars 0-3, hit at 1 → 2 ; idx4: bars 1-4 → 3 ; idx6: bars 2,3,4,6 no hit → null
-    # idx7: hit at t → 0
-    _approx(_col(df, ts.days_since(cond, 4)), [None, None, None, 2.0, 3.0, None, 0.0])
+    # D-039: last 4 existing bars, only those within ceil(6)=6 sessions. rows: idx 0..4, 6, 7
+    # idx0: no hit → null ; idx1: hit at t → 0 (short history is fine) ; idx2: 1 ; idx3: 2 ;
+    # idx4: bars 1-4 → 3 ; idx6: bars 2,3,4,6 no hit → null ; idx7: hit at t → 0
+    _approx(_col(df, ts.days_since(cond, 4)), [None, 0.0, 1.0, 2.0, 3.0, None, 0.0])
+
+
+def test_days_since_session_cap_after_halt() -> None:
+    """D-039: a hit inside the last `max` bars but older than ceil(1.5·max) sessions is ignored
+    (keeps left-truncation exact); a hit at t is 0 even with a 1-bar history."""
+    sess = _sessions(12)
+    # bars at 0 (hit), then a halt, then 9, 10, 11 (no hits): max=4 → span limit 6 sessions
+    rows = [("A", i, c, c, c, c, 1) for i, c in ((0, 5.0), (9, 1.0), (10, 1.0), (11, 1.0))]
+    df = _prep(rows, sess)
+    _approx(_col(df, ts.days_since(ts.adj_close() > 3, 4)), [0.0, None, None, None])
+    rows = [("B", i, c, c, c, c, 1) for i, c in ((3, 1.0), (5, 5.0), (8, 1.0), (10, 1.0))]
+    df = _prep(rows, sess)
+    # idx8: hit at 5 → 3 (span 3 < 6) ; idx10: 10 − 5 = 5 < 6 → 5
+    _approx(_col(df, ts.days_since(ts.adj_close() > 3, 4)), [None, 0.0, 3.0, 5.0])
+
+
+def test_return_zero_window_is_zero() -> None:
+    df = _prep(_flat([100, 110, 99]), _sessions(3))
+    _approx(_col(df, ts.total_return(0)), [0.0, 0.0, 0.0])
+    _approx(_col(df, ts.log_return(0)), [0.0, 0.0, 0.0])
 
 
 # =========================================================================== staleness (T-IND-2)
@@ -394,16 +414,14 @@ def test_reference_boolean_functions(panel: pl.DataFrame) -> None:
     ]
     _approx(_col(q, ts.crosses_above(a, b)), want_up)
     _approx(_col(q, ts.crosses_below(a, b)), want_dn)
-    # days_since(up, 6) reference: per sid, last true within the last 6 bars (window fresh)
+    # days_since(up, 6) reference (D-039): last true among the sid's last 6 existing bars that
+    # lie within ceil(1.5·6) = 9 sessions of t; a short history is fine.
     want_ds = []
     for _sid, g in p.group_by("sid", maintain_order=True):
         sidx, u = g["_sidx"].to_list(), g["up"].to_list()
         for i in range(len(u)):
-            j = i - 5
-            if j < 0 or sidx[i] - sidx[j] >= 9:
-                want_ds.append(None)
-                continue
-            hits = [sidx[k] for k in range(j, i + 1) if u[k]]
+            j = max(i - 5, 0)
+            hits = [sidx[k] for k in range(j, i + 1) if u[k] and sidx[i] - sidx[k] < 9]
             want_ds.append(float(sidx[i] - hits[-1]) if hits else None)
     _approx(_col(p, ts.days_since(pl.col("up"), 6)), want_ds)
 

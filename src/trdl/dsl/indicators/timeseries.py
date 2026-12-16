@@ -181,13 +181,19 @@ def lowest(x: pl.Expr, n: int) -> pl.Expr:
 
 
 def total_return(n: int) -> pl.Expr:
-    """`return(n)`: `close_tr(t)/close_tr(t−n) − 1`."""
+    """`return(n)`: `close_tr(t)/close_tr(t−n) − 1`; n = 0 → 0 (null where close_tr is null).
+
+    n = 0 is allowed because a swept lookback may reach 0 (e.g. `return(lookback) −
+    return(skip)` with `skip` in 0..42, spec §12).
+    """
+    if n == 0:
+        return _finite(adj_close() / adj_close() - 1.0)
     return _finite(adj_close() / lag(adj_close(), n) - 1.0)
 
 
 def log_return(n: int) -> pl.Expr:
-    """`ln(close_tr(t)/close_tr(t−n))`; non-positive ratio → null."""
-    ratio = adj_close() / lag(adj_close(), n)
+    """`ln(close_tr(t)/close_tr(t−n))`; non-positive ratio → null; n = 0 → 0."""
+    ratio = adj_close() / (adj_close() if n == 0 else lag(adj_close(), n))
     return _finite(pl.when(ratio > 0).then(ratio.log()).otherwise(None))
 
 
@@ -249,14 +255,18 @@ def crosses_below(a: pl.Expr, b: pl.Expr) -> pl.Expr:
 def days_since(cond: pl.Expr, max_bars: int = 252) -> pl.Expr:
     """Sessions (calendar index) since `cond` was last true, incl. t (0 if true at t). Float64.
 
-    Null if `cond` was not true within the sid's last `max_bars` bars, or if that window is
-    stale (P-3, w = max_bars).
+    D-039 (looser rule, replaces the full-window staleness of P-3 for this function): looks at
+    the sid's last `max_bars` bars **that exist** (a short history is fine) and, of those, only
+    bars within `max_span(max_bars)` sessions of t. Null iff no such bar has `cond` true.
+    Left-truncation invariant: every bar it may read lies within `ceil(1.5·max_bars)` sessions
+    of t, which the inferred warmup (`max_bars` bars) always includes.
     """
     _check_window(max_bars)
     sidx = pl.col(SIDX).cast(pl.Float64)
     hit_sidx = pl.when(_per_row(cond).fill_null(False)).then(sidx).otherwise(None)
-    last = windowed(hit_sidx.rolling_max(max_bars, min_samples=1), max_bars)
-    return sidx - last
+    last = hit_sidx.rolling_max(max_bars, min_samples=1).over(SID)
+    recent = last > sidx - float(max_span(max_bars))
+    return pl.when(recent).then(sidx - last).otherwise(None)
 
 
 __all__ = [
