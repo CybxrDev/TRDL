@@ -74,12 +74,26 @@ copy applied), `conflict` (same sid+date, different ratios; none applied). Divid
 `no_prev_bar` (no bar of the sid before X), `factor_le_min` (f_X ≤ min_factor)."""
 
 
+APPLIED_SCHEMA: dict[str, pl.DataType] = {
+    "kind": pl.Utf8(),  # "split" | "dividend"
+    "sid": pl.Utf8(),
+    "date": pl.Date(),  # execution_date / ex_date
+    "value": pl.Float64(),  # split ratio r / total USD cash per share on that ex-date
+    "factor": pl.Float64(),  # 1/r / f_X
+}
+"""D-034: the corporate actions `adjust` actually used (single source of truth for the
+portfolio). One row per (kind, sid, date): duplicate splits appear once, distinct dividends
+on one ex-date are summed. Only sids present in `bars`."""
+
+
 class Adjusted(NamedTuple):
     """`bars`: input bars + `S, D, open_sa, high_sa, low_sa, close_sa, close_tr, volume_sa`,
-    sorted by (sid, session). `flags`: corporate actions NOT applied (schema `FLAG_SCHEMA`)."""
+    sorted by (sid, session). `flags`: corporate actions NOT applied (schema `FLAG_SCHEMA`).
+    `applied`: corporate actions applied (schema `APPLIED_SCHEMA`, D-034)."""
 
     bars: pl.DataFrame
     flags: pl.DataFrame
+    applied: pl.DataFrame
 
 
 # --------------------------------------------------------------------------- helpers
@@ -275,7 +289,27 @@ def adjust(
     tail = ["S", "D", "open_sa", "high_sa", "low_sa", "close_sa", "close_tr", "volume_sa"]
     out = b.select(*lead, *tail).sort(["sid", "session"])
     flags = pl.concat([split_flags, div_flags]).cast(FLAG_SCHEMA)  # type: ignore[arg-type]
-    return Adjusted(out, flags.sort(["kind", "sid", "date", "reason"]))
+    present = b.select(pl.col("sid").unique())
+    applied = pl.concat(
+        [
+            sp.select(
+                pl.lit("split").alias("kind"),
+                "sid",
+                pl.col("execution_date").alias("date"),
+                pl.col("ratio").alias("value"),
+                pl.col("inv").alias("factor"),
+            ),
+            dv.select(
+                pl.lit("dividend").alias("kind"),
+                "sid",
+                pl.col("ex_date").alias("date"),
+                pl.col("cash_amount").alias("value"),
+                pl.col("f").alias("factor"),
+            ),
+        ]  # fmt: skip
+    ).cast(APPLIED_SCHEMA)  # type: ignore[arg-type]
+    applied = applied.join(present, on="sid", how="semi").sort(["kind", "sid", "date"])
+    return Adjusted(out, flags.sort(["kind", "sid", "date", "reason"]), applied)
 
 
 def features(

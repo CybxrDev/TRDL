@@ -246,6 +246,71 @@ def _build_identity(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _build_all(args: argparse.Namespace) -> int:
+    """calendar + bars -> reference -> identity -> manifest check (spec §14)."""
+    import logging
+
+    from trdl.data import identity, ingest, reference
+    from trdl.data.calendar import IngestIntegrityError
+    from trdl.data.identity import IdentityValidationError
+    from trdl.data.paths import DataPaths
+    from trdl.data.store import snapshot_hash, verify_manifest
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        settings = load_settings()
+        print("== calendar + bars")
+        for line in ingest.summarize(ingest.ingest_bars(settings)):
+            print(line)
+        print("== reference")
+        for line in reference.summarize(reference.ingest_reference(settings)):
+            print(line)
+        print("== identity")
+        for line in identity.summarize(identity.build_identity(settings)):
+            print(line)
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except (IngestIntegrityError, IdentityValidationError) as e:
+        print(f"integrity error: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    print("== manifest")
+    paths = DataPaths.from_settings(settings)
+    problems = verify_manifest(paths)
+    for p in problems:
+        print(f"manifest: {p}", file=sys.stderr)
+    if problems:
+        return EXIT_INTEGRITY
+    print(f"snapshot_hash: {snapshot_hash(paths)}")
+    return EXIT_OK
+
+
+def _quality_report(args: argparse.Namespace) -> int:
+    import logging
+    from pathlib import Path
+
+    from trdl.data.quality import build_report
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        settings = load_settings()
+        res = build_report(
+            settings,
+            vintage=not args.no_vintage,
+            docs_out=Path(args.docs_out).resolve() if args.docs_out else None,
+        )
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except FileNotFoundError as e:
+        print(f"missing input (run `trdl build all` first): {e}", file=sys.stderr)
+        return EXIT_OTHER
+    print(f"quality report: {res.out_dir}")
+    for k, v in res.headline.items():
+        print(f"  {k}: {v}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -268,12 +333,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="sub", required=True
     )
     _add(build, "identity", "build identity", _build_identity, "reference + bars -> identity")
-    _add(build, "all", "build all")
+    _add(build, "all", "build all", _build_all, "calendar, bars, reference, identity, manifest")
 
     quality = top.add_parser("quality", help="data quality").add_subparsers(
         dest="sub", required=True
     )
-    _add(quality, "report", "quality report")
+    qrep = _add(quality, "report", "quality report", _quality_report, "data quality report")
+    qrep.add_argument("--no-vintage", action="store_true", help="skip the D-027 vintage diff")
+    qrep.add_argument("--docs-out", help="also copy quality.md here (e.g. reports/data_quality.md)")
 
     backtest = top.add_parser("backtest", help="run a backtest").add_subparsers(
         dest="sub", required=True

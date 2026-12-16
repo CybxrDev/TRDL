@@ -1,0 +1,417 @@
+"""Read API for the engine (spec §3, §11, §12).
+
+The store streams year-chunked bars joined to the permanent security id (`sid`), adjusts them
+with `engine.bars.adjust`, and guards every read range against the holdout.
+
+Invariants:
+- **Holdout (D-006, D-022).** Every guarded read derives the lock boundary itself from
+  `holdout_lock_start(effective_periods())`; no caller can pass or move it. A read whose `end`
+  reaches the boundary needs an unlock for exactly the running strategy hash, AND the current
+  code must be the clean git sha recorded on that unlock. Warm-up reads before `start` are
+  allowed; rows after `end` are never returned (not even in warm-up or adjustment input).
+- **Data end (D-028).** Daily bars after `DAILY_DATA_END` (2026-12-04) are not served: later
+  day-bar opens include the overnight session. `sessions()`/`latest_session()` are capped.
+- **Raw vs adjusted.** `Chunk.bars` keeps raw `open, high, low, close, volume` as traded and
+  adds the back-adjusted columns of `bars.adjust`. Absolute adjusted levels depend on later
+  splits (each chunk gets the full split table, D-034); only ratios of adjusted values dated
+  ≤ t, or raw values, are point-in-time (see `engine/bars.py`).
+- **Corporate actions (D-034).** `Chunk.actions` is the table `bars.adjust` actually applied,
+  restricted to events whose effective session (first session ≥ event date) lies in the
+  chunk's own sessions, so each event is handed to the portfolio exactly once across chunks.
+- **Universe attributes (D-031/D-038c).** `Chunk.securities_asof(day)` serves point-in-time
+  `security_attrs` (`identity.securities_asof`), never the hindsight `securities` table.
+- **Bad rows** (non-positive/null price, `high < low`), **unmapped** rows (no ticker_map
+  interval) and **duplicate (sid, session)** rows are dropped and counted in `ChunkStats`.
+  Duplicates (two tickers mapped to one sid on a day) keep the row whose ticker equals the
+  sid's point-in-time attribute ticker, else all rows of that (sid, session) are dropped.
+- Read-only: the store never writes. Deterministic: every frame is explicitly sorted.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+
+import polars as pl
+
+from trdl.config import EngineConfig, Settings
+from trdl.data.identity import securities_asof
+from trdl.data.paths import DataPaths, read_manifest
+from trdl.engine.bars import APPLIED_SCHEMA, adjust, drop_bad_bars, features
+from trdl.hashing import sha256_file, sha256_json
+from trdl.safeguards.holdout import HoldoutError, HoldoutUnlock, assert_read_allowed
+from trdl.safeguards.periods import effective_periods, holdout_lock_start
+from trdl.safeguards.runlog import CodeVersion, UnlockLike, code_git_sha
+
+DAILY_DATA_END = dt.date(2026, 12, 4)
+"""Last session served for daily backtests (D-028)."""
+
+BAR_COLUMNS: tuple[str, ...] = (
+    "sid", "session", "ticker", "open", "high", "low", "close", "volume", "src",
+)  # fmt: skip
+"""Raw columns of `Chunk.bars` before the adjusted columns added by `bars.adjust`."""
+
+ACTIONS_SCHEMA: dict[str, pl.DataType] = {**APPLIED_SCHEMA, "session": pl.Date()}
+"""`APPLIED_SCHEMA` + `session`: first calendar session ≥ `date` (when the portfolio acts)."""
+
+_DEFAULTS = EngineConfig()
+
+
+class StoreError(Exception):
+    """Invalid read request or missing/corrupt derived data."""
+
+
+@dataclass(frozen=True)
+class ChunkStats:
+    rows_read: int  # bars_raw rows in the loaded window (warm-up included)
+    bad_dropped: int  # non-positive/null price or high < low
+    unmapped_dropped: int  # (ticker, session) in no ticker_map interval
+    duplicate_dropped: int  # rows dropped resolving duplicate (sid, session)
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """One calendar-year slice `[start, end]` of a read plus its warm-up.
+
+    `sessions`: own sessions (the engine simulates only these). `warmup`: up to
+    `warmup_sessions` calendar sessions before `start` (rows present in `bars`).
+    `bars`: `BAR_COLUMNS` + adjusted columns, sorted by (sid, session), warm-up included,
+    nothing after `end`. `actions`: `ACTIONS_SCHEMA`, applied events acted on in `sessions`.
+    `flags`: events NOT applied (`bars.FLAG_SCHEMA`)."""
+
+    year: int
+    start: dt.date
+    end: dt.date
+    sessions: tuple[dt.date, ...]
+    warmup: tuple[dt.date, ...]
+    bars: pl.DataFrame
+    actions: pl.DataFrame
+    flags: pl.DataFrame
+    stats: ChunkStats
+    attrs: pl.DataFrame
+
+    @property
+    def calendar(self) -> tuple[dt.date, ...]:
+        return self.warmup + self.sessions
+
+    def features(
+        self,
+        *,
+        window_bars: int = _DEFAULTS.feature_window_bars,
+        max_span_sessions: int = _DEFAULTS.feature_max_span_sessions,
+    ) -> pl.DataFrame:
+        """`bars.features` over warm-up + own sessions (`FEATURE_COLUMNS`)."""
+        return features(
+            self.bars,
+            self.calendar,
+            window_bars=window_bars,
+            max_span_sessions=max_span_sessions,
+        )
+
+    def securities_asof(self, day: dt.date) -> pl.DataFrame:
+        """Point-in-time `sid, type, identity_uncertain` known on `day` (D-031); `day` must be
+        one of this chunk's own sessions."""
+        if day not in self.sessions:
+            raise StoreError(f"{day} is not a session of chunk {self.year}")
+        return securities_asof(self.attrs, day)
+
+
+def _check_date(d: object, what: str) -> dt.date:
+    if isinstance(d, dt.datetime) or not isinstance(d, dt.date):
+        raise StoreError(f"{what} must be a datetime.date, got {type(d).__name__}")
+    return d
+
+
+def snapshot_hash(paths: DataPaths) -> str:
+    """sha256 of the canonical JSON of `_manifest.json`'s `files` map (spec §3)."""
+    if not paths.manifest.is_file():
+        raise StoreError(f"no data manifest: {paths.manifest}")
+    return sha256_json(read_manifest(paths)["files"])
+
+
+def verify_manifest(paths: DataPaths) -> list[str]:
+    """Re-hash every file listed in `_manifest.json`; return problems (empty = consistent)."""
+    problems = []
+    for rel, sha in sorted(read_manifest(paths)["files"].items()):
+        p = paths.parquet / rel
+        if not p.is_file():
+            problems.append(f"missing: {rel}")
+        elif sha256_file(p) != sha:
+            problems.append(f"sha256 mismatch: {rel}")
+    return problems
+
+
+class Store:
+    """Holdout-guarded, year-chunked read access to `data/parquet` (read-only)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        code_version: Callable[[], CodeVersion] | None = None,
+    ) -> None:
+        self.paths = DataPaths.from_settings(settings)
+        root = settings.project_root
+        self._code_version = code_version or (lambda: code_git_sha(root))
+
+    # ------------------------------------------------------------------ static tables
+
+    def _read(self, path: Path) -> pl.DataFrame:
+        if not path.is_file():
+            raise StoreError(f"derived data missing (run `trdl build all`): {path}")
+        return pl.read_parquet(path)
+
+    @cached_property
+    def _calendar(self) -> tuple[dt.date, ...]:
+        cal = self._read(self.paths.calendar).get_column("session").sort()
+        return tuple(d for d in cal.to_list() if d <= DAILY_DATA_END)
+
+    def sessions(self) -> tuple[dt.date, ...]:
+        """Calendar sessions (dates with a day flat file), capped at `DAILY_DATA_END`."""
+        return self._calendar
+
+    def latest_session(self) -> dt.date:
+        if not self._calendar:
+            raise StoreError("calendar is empty")
+        return self._calendar[-1]
+
+    @cached_property
+    def _ticker_map(self) -> pl.DataFrame:
+        return self._read(self.paths.identity("ticker_map")).select("ticker", "sid", "start", "end")
+
+    @cached_property
+    def _attrs(self) -> pl.DataFrame:
+        return self._read(self.paths.identity("security_attrs")).sort(["sid", "as_of"])
+
+    @cached_property
+    def _splits(self) -> pl.DataFrame:
+        return (
+            self._read(self.paths.identity("splits_sid"))
+            .filter(pl.col("sid").is_not_null())
+            .select(
+                "sid", "execution_date", "split_from", "split_to", "ratio", "split_id", "ticker"
+            )
+            .sort(["execution_date", "sid", "split_id"])
+        )
+
+    @cached_property
+    def _dividends(self) -> pl.DataFrame:
+        cols = ("sid", "ex_date", "cash_amount", "currency", "dividend_type", "dividend_id",
+                "ticker")  # fmt: skip
+        return (
+            self._read(self.paths.identity("dividends_sid"))
+            .filter(pl.col("sid").is_not_null())
+            .select(cols)
+            .sort(["ex_date", "sid", "dividend_id"])
+        )
+
+    def security_attrs(self) -> pl.DataFrame:
+        """All point-in-time attribute rows (D-031); filter with `as_of <= day`."""
+        return self._attrs
+
+    def delist_info(self) -> pl.DataFrame:
+        """`sid, delisted_date` for sids with a reference delisting date (spec §10). The
+        portfolio uses a date only once `delisted_date ≤ session`, so it carries no lookahead."""
+        return (
+            self._read(self.paths.identity("securities"))
+            .filter(pl.col("delisted_date").is_not_null())
+            .select("sid", "delisted_date")
+            .sort("sid")
+        )
+
+    def successors(self) -> pl.DataFrame:
+        """Rename links for continuing held positions (D-032); see `identity.successor_of`."""
+        return self._read(self.paths.identity("successors"))
+
+    def delisting_classes(self) -> dict[str, str]:
+        from trdl.engine.portfolio import load_delisting_classes
+
+        return load_delisting_classes(self.paths.delisting_classifications)
+
+    def snapshot_hash(self) -> str:
+        return snapshot_hash(self.paths)
+
+    # ------------------------------------------------------------------ guard
+
+    @property
+    def lock_start(self) -> dt.date:
+        """First locked date, derived from the (possibly overridden) periods (D-022)."""
+        periods, _ = effective_periods()
+        return holdout_lock_start(periods)
+
+    def _guard(
+        self,
+        start: object,
+        end: object,
+        unlock: HoldoutUnlock | UnlockLike | None,
+        strategy_hash: str | None,
+    ) -> tuple[dt.date, dt.date]:
+        s = _check_date(start, "start")
+        e = _check_date(end, "end")
+        if e < s:
+            raise StoreError(f"empty read: end {e} < start {s}")
+        if e > DAILY_DATA_END:
+            raise StoreError(f"read end {e} is after the daily data end {DAILY_DATA_END} (D-028)")
+        boundary = self.lock_start
+        assert_read_allowed(e, unlock, strategy_hash, lock_start=boundary)
+        if e >= boundary:
+            assert unlock is not None  # assert_read_allowed raised otherwise
+            cv = self._code_version()
+            if cv.dirty:
+                raise HoldoutError("holdout read refused: code tree is dirty (D-022)")
+            if cv.sha != unlock.code_git_sha:
+                raise HoldoutError(
+                    f"holdout read refused: code sha {cv.sha} differs from the unlock's "
+                    f"{unlock.code_git_sha} (D-022)"
+                )
+        return s, e
+
+    # ------------------------------------------------------------------ guarded reads
+
+    def corp_actions(
+        self,
+        start: dt.date,
+        end: dt.date,
+        *,
+        unlock: HoldoutUnlock | UnlockLike | None = None,
+        strategy_hash: str | None = None,
+    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """Reference `(splits, dividends)` mapped to a sid with event date in `[start, end]`.
+
+        These are the *inputs*; the events the portfolio acts on are `Chunk.actions` (D-034).
+        """
+        s, e = self._guard(start, end, unlock, strategy_hash)
+        sp = self._splits.filter(pl.col("execution_date").is_between(s, e))
+        dv = self._dividends.filter(pl.col("ex_date").is_between(s, e))
+        return sp, dv
+
+    def iter_chunks(
+        self,
+        start: dt.date,
+        end: dt.date,
+        warmup_sessions: int,
+        unlock: HoldoutUnlock | UnlockLike | None,
+        strategy_hash: str | None,
+        *,
+        min_factor: float = _DEFAULTS.dividend_min_factor,
+    ) -> Iterator[Chunk]:
+        """Yield one `Chunk` per calendar year overlapping `[start, end]` (holdout-guarded).
+
+        Each chunk loads its own sessions plus the `warmup_sessions` calendar sessions before
+        them (possibly from the previous year's file); nothing after `min(end, Dec 31)`.
+        """
+        s, e = self._guard(start, end, unlock, strategy_hash)
+        if not isinstance(warmup_sessions, int) or warmup_sessions < 0:
+            raise StoreError("warmup_sessions must be a non-negative int")
+        cal = self._calendar
+        for year in range(s.year, e.year + 1):
+            lo, hi = max(s, dt.date(year, 1, 1)), min(e, dt.date(year, 12, 31))
+            idx = [i for i, d in enumerate(cal) if lo <= d <= hi]
+            if not idx:
+                continue
+            own = cal[idx[0] : idx[-1] + 1]
+            warm = cal[max(0, idx[0] - warmup_sessions) : idx[0]]
+            yield self._load_chunk(year, lo, hi, own, warm, min_factor)
+
+    # ------------------------------------------------------------------ loading
+
+    def _scan_bars(self, first: dt.date, last: dt.date) -> pl.DataFrame:
+        files = [self.paths.bars_raw_year(y) for y in range(first.year, last.year + 1)]
+        missing = [f for f in files if not f.is_file()]
+        if missing:
+            raise StoreError(f"bars_raw missing (run `trdl build all`): {missing[0]}")
+        return (
+            pl.scan_parquet(files)
+            .filter(pl.col("session").is_between(first, last))
+            .select("session", "ticker", "open", "high", "low", "close", "volume", "src")
+            .collect()
+        )
+
+    def _map_sids(self, bars: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+        tm = self._ticker_map.sort(["ticker", "start"])
+        j = bars.sort(["ticker", "session"]).join_asof(
+            tm,
+            left_on="session",
+            right_on="start",
+            by="ticker",
+            strategy="backward",
+            check_sortedness=False,
+        )
+        ok = pl.col("sid").is_not_null() & (pl.col("session") <= pl.col("end"))
+        mapped = j.filter(ok).drop("start", "end")
+        return mapped, bars.height - mapped.height
+
+    def _dedupe(self, bars: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+        dup = pl.struct("sid", "session").is_duplicated()
+        d = bars.filter(dup)
+        if d.height == 0:
+            return bars, 0
+        a = self._attrs.select("sid", "as_of", pl.col("ticker").alias("_pit_ticker"))
+        d = d.sort("session").join_asof(
+            a.sort("as_of"),
+            left_on="session",
+            right_on="as_of",
+            by="sid",
+            strategy="backward",
+            check_sortedness=False,
+        )
+        keep = (
+            d.filter(pl.col("ticker") == pl.col("_pit_ticker"))
+            .filter(pl.len().over("sid", "session") == 1)
+            .select(bars.columns)
+        )
+        out = pl.concat([bars.filter(~dup), keep])
+        return out, bars.height - out.height
+
+    def _load_chunk(
+        self,
+        year: int,
+        lo: dt.date,
+        hi: dt.date,
+        own: tuple[dt.date, ...],
+        warm: tuple[dt.date, ...],
+        min_factor: float,
+    ) -> Chunk:
+        first, last = (warm or own)[0], own[-1]
+        raw = self._scan_bars(first, last)
+        rows_read = raw.height
+        raw, n_bad = drop_bad_bars(raw)
+        mapped, n_unmapped = self._map_sids(raw)
+        del raw
+        mapped, n_dup = self._dedupe(mapped)
+        mapped = mapped.select(BAR_COLUMNS).sort(["sid", "session"])
+        # D-034: full split table; dividends only with ex-date inside the loaded window (a
+        # later ex-date has no true previous bar here and must not be read beyond `end`).
+        divs = self._dividends.filter(pl.col("ex_date").is_between(first, hi))
+        adj = adjust(mapped, self._splits, divs, min_factor=min_factor)
+        del mapped
+        cal = pl.DataFrame({"session": pl.Series(self._calendar, dtype=pl.Date())})
+        acts = (
+            adj.applied.sort("date")
+            .join_asof(
+                cal.with_columns(pl.col("session").alias("_s")),
+                left_on="date",
+                right_on="session",
+                strategy="forward",
+            )
+            .drop("session")
+            .rename({"_s": "session"})
+            .filter(pl.col("session").is_between(own[0], own[-1]))
+            .select(list(ACTIONS_SCHEMA))
+            .sort(["session", "sid", "kind"])
+        )
+        return Chunk(
+            year=year,
+            start=lo,
+            end=hi,
+            sessions=own,
+            warmup=warm,
+            bars=adj.bars,
+            actions=acts,
+            flags=adj.flags,
+            stats=ChunkStats(rows_read, n_bad, n_unmapped, n_dup),
+            attrs=self._attrs,
+        )
