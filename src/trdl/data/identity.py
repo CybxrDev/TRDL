@@ -18,6 +18,8 @@ Outputs
   a rename the day it happens); it only affects position continuation, never signals.
 - `sid_merges` (D-038a): same-ticker FIGI re-assignments with contiguous trading and no
   conflicting CIK are merged into the earlier FIGI's sid; one row per absorbed FIGI.
+- D-042: on every session at most one ticker maps to a sid (`_enforce_one_ticker_per_sid`;
+  checked again by `validate_ticker_map`, which fails the build).
 - `splits_sid` / `dividends_sid`: reference rows + `sid` + `map_note`.
 
 Evidence (observations) used to say "ticker T traded as security K on date d":
@@ -60,20 +62,22 @@ WINDOW_BEFORE = 5  # sessions before a segment in which observations count
 WINDOW_AFTER_DAYS = 31  # calendar days after a segment in which observations count
 EXTEND_SESSIONS = 30  # ticker_map interval extends this far past the last bar
 SUCCESSOR_MAX_GAP = 5  # D-032: successor must start printing within this many sessions
+D042_MAX_ROUNDS = 8  # D-042 conflict resolution rounds before giving up (raises)
 
 UNCERTAIN_REASONS = frozenset(
-    {"no_reference", "boundary_uncertain", "event_conflict", "snapshot_conflict"}
+    {"no_reference", "boundary_uncertain", "event_conflict", "snapshot_conflict", "conflict_split"}
 )
 REASONS = (
     "no_reference",
     "figi_backfilled",
     "boundary_uncertain",
     "event_conflict",
-    "figi_multi_ticker",
+    "conflict_split",  # D-042: own sid for bars whose FIGI another ticker held that day
     "snapshot_conflict",
     "delisted_before_last_bar",
     "figi_merged",  # informational (D-038): absorbed a same-ticker FIGI re-assignment
     "ticker_reused",  # informational (hindsight): one of its tickers maps to other sids too
+    "ticker_conflict",  # informational (D-042): kept, or received, bars of a contested FIGI
 )
 
 SECURITIES_SCHEMA: dict[str, pl.DataType] = {
@@ -135,7 +139,8 @@ _KIND_ORDER = {"end": 0, "evt_end": 1, "evt_start": 2, "snap": 3}
 
 
 class IdentityValidationError(Exception):
-    """ticker_map violates its invariants (overlap, or a bar maps to 0 intervals)."""
+    """ticker_map violates its invariants (overlap, a bar maps to 0 intervals, or two tickers
+    map to one sid on one session (D-042))."""
 
 
 # --------------------------------------------------------------------------- bars -> pairs
@@ -631,6 +636,12 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
         kinds.pop(sid, None)
         for rs in reasons.pop(sid, set()):
             reasons[merges.filter(pl.col("merged_sid") == sid)["into_sid"].item()].add(rs)
+    pieces, d042 = _enforce_one_ticker_per_sid(pieces, pairs, bp.tickers, snapshots, sessions)
+    for sid in d042.contested:
+        reasons[sid].add("ticker_conflict")
+    for sid, kind in d042.new_sids.items():
+        kinds[sid] = kind
+        reasons[sid].add("conflict_split")
     pieces = pieces.with_columns((pl.col("_ul") | pl.col("_ur")).alias("boundary_uncertain"))
     for (sid,) in pieces.filter("boundary_uncertain").select("sid").unique().sort("sid").rows():
         reasons[sid].add("boundary_uncertain")
@@ -661,16 +672,10 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
             check_sortedness=False,
         )
     )
-    multi = (
-        mapped.group_by("sid_code", "sidx")
-        .agg(pl.col("tid").n_unique().alias("n"))
-        .filter(pl.col("n") > 1)
-        .select("sid_code")
-        .unique()
-        .join(sid_codes, on="sid_code")
-    )
-    for sid in multi["sid"].to_list():
-        reasons[sid].add("figi_multi_ticker")
+    multi = mapped.group_by("sid_code", "sidx").agg(pl.col("tid").n_unique().alias("n"))
+    if multi.filter(pl.col("n") > 1).height:  # cannot happen after _enforce_one_ticker_per_sid
+        raise IdentityValidationError("D-042: a sid has >1 ticker on a session after resolution")
+    del multi
 
     # event conflicts: F traded as T over [d, next event) but T's bars there map elsewhere
     sid_last = pieces.group_by("sid").agg(pl.col("last_sidx").max())
@@ -722,6 +727,7 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
 
     report = _report(securities, ticker_map, successors, pieces, bp, n_mapped_pairs)
     report["sid_merges"] = merges.height
+    report["ticker_conflicts"] = d042.report()
     return Resolved(securities, ticker_map, attrs, successors, report, pieces, merges)
 
 
@@ -796,6 +802,201 @@ def _merge_figi_reassignments(
         .sort(["ticker", "start_sidx"])
     )
     return p, mdf
+
+
+@dataclass
+class _D042:
+    """What `_enforce_one_ticker_per_sid` changed."""
+
+    sid_sessions: int = 0  # (sid, session) pairs with >1 ticker before resolution
+    conflicting_sids: int = 0  # sids with >1 ticker on some session before resolution
+    rounds: int = 0
+    bars_to_neighbor: int = 0  # bars given to the same ticker's adjacent piece
+    bars_split_off: int = 0  # bars given a new `TKR:` sid
+    contested: set[str] = field(default_factory=set)  # FIGI sids that had >1 ticker / neighbors
+    new_sids: dict[str, str] = field(default_factory=dict)  # sid -> sid_kind
+
+    def report(self) -> dict[str, int]:
+        return {
+            "sid_sessions": self.sid_sessions,
+            "conflicting_sids": self.conflicting_sids,
+            "sids_touched": len(self.contested - set(self.new_sids)),
+            "rounds": self.rounds,
+            "bars_to_neighbor": self.bars_to_neighbor,
+            "bars_split_off": self.bars_split_off,
+            "split_off_sids": len(self.new_sids),
+        }
+
+
+def _conflicting_sids(
+    pairs: pl.DataFrame, pieces: pl.DataFrame, tickers: pl.DataFrame
+) -> tuple[list[str], int]:
+    """Sids that >1 ticker maps to on some session, and the number of such (sid, session)."""
+    pc = pieces.join(tickers, on="ticker").select("tid", "start_sidx", "sid")
+    codes = pc.select("sid").unique().sort("sid").with_row_index("sc")
+    pc = pc.join(codes, on="sid").select("tid", "start_sidx", "sc").sort("start_sidx")
+    m = (
+        pairs.select("tid", "sidx")
+        .sort("sidx")
+        .join_asof(
+            pc,
+            left_on="sidx",
+            right_on="start_sidx",
+            by="tid",
+            strategy="backward",
+            check_sortedness=False,
+        )  # fmt: skip
+        .group_by("sc", "sidx")
+        .agg(pl.col("tid").n_unique().alias("n"))
+        .filter(pl.col("n") > 1)
+    )
+    bad = m.select("sc").unique().join(codes, on="sc")["sid"].sort().to_list()
+    return bad, m.height
+
+
+def _supported(
+    pieces: pl.DataFrame, snapshots: pl.DataFrame, sessions: list[dt.date]
+) -> set[tuple[str, str, int]]:
+    """`(ticker, sid, start_sidx)` of FIGI pieces backed by a dated active snapshot row with the
+    same ticker AND FIGI in the piece's observation window. A piece without one rests on a
+    ticker event or CIK absorption only."""
+    if not pieces.height:
+        return set()
+    p = pieces.select("ticker", "sid", "start_sidx", "last_sidx").with_columns(
+        _session_dates(sessions, pieces["start_sidx"] - WINDOW_BEFORE).alias("lo"),
+        (_session_dates(sessions, pieces["last_sidx"]) + dt.timedelta(days=WINDOW_AFTER_DAYS))
+        .alias("hi"),
+    )  # fmt: skip
+    sn = snapshots.filter(
+        (pl.col("listing_kind") == "dated")
+        & pl.col("active")
+        & pl.col("composite_figi").is_not_null()
+    ).select("ticker", pl.col("composite_figi").alias("sid"), pl.col("snapshot_date").alias("d"))
+    hit = (
+        p.join(sn, on=["ticker", "sid"])
+        .filter((pl.col("d") >= pl.col("lo")) & (pl.col("d") <= pl.col("hi")))
+        .select("ticker", "sid", "start_sidx")
+        .unique()
+    )
+    return {(t, s, int(i)) for t, s, i in hit.rows()}
+
+
+def _enforce_one_ticker_per_sid(
+    pieces: pl.DataFrame,
+    pairs: pl.DataFrame,
+    tickers: pl.DataFrame,
+    snapshots: pl.DataFrame,
+    sessions: list[dt.date],
+) -> tuple[pl.DataFrame, _D042]:
+    """D-042: on every session at most one ticker maps to a sid.
+
+    Root causes seen in real data (all FIGI sids): (1) a ticker-change event on a warrant's or
+    unit's FIGI carrying the common's ticker (NUKKW's FIGI "became NUKK" on the de-SPAC day);
+    (2) when-issued / temporary tickers (HLTw, DISHV, MMM.WD) listed with the parent's FIGI;
+    (3) a rename event dated before the old ticker's last bar (STAR -> SAFE).
+
+    For each contested sid X its pieces are ranked: snapshot-supported (same ticker + FIGI) first,
+    then earlier start (the incumbent), more bars, ticker. In rank order a piece keeps its bars
+    on sessions no better piece has claimed. A losing piece without snapshot support gives up all
+    its bars (its only evidence is contradicted); a supported one only the contested bars. Each
+    run of given-up bars goes to the same ticker's adjacent piece in the same bar segment (start
+    of piece -> previous, end -> next) if that piece's sid is not X, else to a new sid
+    `TKR:<ticker>:<run start>` (reason `conflict_split`). Repeated until no conflict is left
+    (a neighbor may itself be contested); raises after `D042_MAX_ROUNDS`. Deterministic."""
+    info = _D042()
+    kinds = dict(pieces.select("sid", "sid_kind").unique().rows())
+    for rnd in range(D042_MAX_ROUNDS + 1):
+        bad, n_bad = _conflicting_sids(pairs, pieces, tickers)
+        if rnd == 0:
+            info.sid_sessions, info.conflicting_sids = n_bad, len(bad)
+        if not bad:
+            info.rounds = rnd
+            return pieces, info
+        if rnd == D042_MAX_ROUNDS:
+            break
+        info.contested |= set(bad)
+        aff_t = sorted(set(pieces.filter(pl.col("sid").is_in(bad))["ticker"].to_list()))
+        aff = pieces.filter(pl.col("ticker").is_in(aff_t)).sort(["ticker", "start_sidx"])
+        rest = pieces.filter(~pl.col("ticker").is_in(aff_t))
+        tid_of = dict(tickers.filter(pl.col("ticker").is_in(aff_t)).select("ticker", "tid").rows())
+        sub = (
+            pairs.filter(pl.col("tid").is_in(list(tid_of.values())))
+            .group_by("tid")
+            .agg(pl.col("sidx").sort())
+        )
+        bars_by_tid = dict(sub.rows())
+        # per ticker: bar sidx list, per-bar sid label and segment
+        bars: dict[str, list[int]] = {t: bars_by_tid[tid_of[t]] for t in aff_t}
+        label: dict[str, list[str]] = {t: [""] * len(bars[t]) for t in aff_t}
+        segof: dict[str, list[int]] = {t: [-1] * len(bars[t]) for t in aff_t}
+        spans: dict[tuple[str, str, int], tuple[int, int]] = {}  # piece -> bar index range
+        flags: dict[tuple[str, str, int, str], bool] = {}
+        for seg, t, sid, _k, s0, s1, ul, ur in aff.rows():
+            b = bars[t]
+            i0, i1 = bisect.bisect_left(b, s0), bisect.bisect_right(b, s1) - 1
+            for i in range(i0, i1 + 1):
+                label[t][i], segof[t][i] = sid, seg
+            spans[(t, sid, s0)] = (i0, i1)
+            flags[(t, sid, s0, "ul")], flags[(t, sid, b[i1], "ur")] = ul, ur
+        support = _supported(aff.filter(pl.col("sid").is_in(bad)), snapshots, sessions)
+        for x in bad:
+            ps = [(t, s0) for t, sid, s0 in spans if sid == x]
+            nb = {(t, s0): spans[(t, x, s0)][1] - spans[(t, x, s0)][0] + 1 for t, s0 in ps}
+            ps.sort(key=lambda p: ((p[0], x, p[1]) not in support, p[1], -nb[p], p[0]))
+            claimed: set[int] = set()
+            for t, s0 in ps:
+                i0, i1 = spans[(t, x, s0)]
+                idx = [i for i in range(i0, i1 + 1) if label[t][i] == x]
+                lost = [i for i in idx if bars[t][i] in claimed]
+                if lost and (t, x, s0) not in support:
+                    lost = idx
+                lost_set = set(lost)
+                claimed |= {bars[t][i] for i in idx if i not in lost_set}
+                for run in _runs(lost):
+                    a, z = run[0], run[-1]
+                    lab, seg = label[t], segof[t]
+                    if a > 0 and seg[a - 1] == seg[a] and lab[a - 1] not in ("", x):
+                        to = lab[a - 1]
+                        info.bars_to_neighbor += len(run)
+                    elif z + 1 < len(lab) and seg[z + 1] == seg[z] and lab[z + 1] not in ("", x):
+                        to = lab[z + 1]
+                        info.bars_to_neighbor += len(run)
+                    else:
+                        to = f"TKR:{t}:{sessions[bars[t][a]].isoformat()}"
+                        info.new_sids[to] = kinds[to] = "tkr"
+                        info.bars_split_off += len(run)
+                    info.contested.add(to)
+                    for i in run:
+                        lab[i] = to
+        # rebuild the affected tickers' pieces from the bar labels
+        rows = []
+        for t in aff_t:
+            b, lab, seg = bars[t], label[t], segof[t]
+            start = 0
+            for i in range(1, len(b) + 1):
+                if i == len(b) or lab[i] != lab[start] or seg[i] != seg[start]:
+                    if lab[start]:
+                        sid, s0, s1 = lab[start], b[start], b[i - 1]
+                        rows.append((seg[start], t, sid, kinds[sid], s0, s1,
+                                     flags.get((t, sid, s0, "ul"), True),
+                                     flags.get((t, sid, s1, "ur"), True)))  # fmt: skip
+                    start = i
+        new = pl.DataFrame(rows, schema=pieces.schema, orient="row")
+        pieces = pl.concat([rest, new]).sort(["ticker", "start_sidx"])
+    raise IdentityValidationError(
+        f"D-042: sids with >1 ticker per session left after {D042_MAX_ROUNDS} rounds: {bad[:20]}"
+    )
+
+
+def _runs(idx: list[int]) -> list[list[int]]:
+    """Split sorted ints into runs of consecutive values."""
+    out: list[list[int]] = []
+    for i in idx:
+        if out and out[-1][-1] + 1 == i:
+            out[-1].append(i)
+        else:
+            out.append([i])
+    return out
 
 
 def _session_dates(sessions: list[dt.date], idx: pl.Series) -> pl.Series:
@@ -1277,8 +1478,8 @@ def validate_ticker_map(
         (pl.col("ticker") == pl.col("ticker").shift(1))
         & (pl.col("start") <= pl.col("end").shift(1))
     ).height
-    rows = unmapped = nulls = 0
-    m = tm.select("ticker", "start", "end").sort("start")
+    rows = unmapped = nulls = multi = 0
+    m = tm.select("ticker", "start", "end", "sid").sort("start")
     for f in bars:
         lf = f.lazy().select("ticker", "session")
         b = lf.collect()
@@ -1293,7 +1494,15 @@ def validate_ticker_map(
             strategy="backward",
             check_sortedness=False,
         )
-        unmapped += j.filter(pl.col("end").is_null() | (pl.col("session") > pl.col("end"))).height
+        ok = pl.col("end").is_not_null() & (pl.col("session") <= pl.col("end"))
+        unmapped += j.filter(~ok).height
+        multi += (
+            j.filter(ok)
+            .group_by("sid", "session")
+            .agg(pl.col("ticker").n_unique().alias("n"))
+            .filter(pl.col("n") > 1)
+            .height
+        )  # D-042 (a session lies in one year file, so per-file grouping is complete)
         del b, j
     out = {
         "bar_rows": rows,
@@ -1301,8 +1510,9 @@ def validate_ticker_map(
         "bar_rows_unmapped": unmapped,
         "intervals_overlapping": overlaps,
         "intervals_inverted": bad_order,
+        "sid_sessions_multi_ticker": multi,
     }
-    if overlaps or bad_order or unmapped:
+    if overlaps or bad_order or unmapped or multi:
         raise IdentityValidationError(f"ticker_map invalid: {out}")
     return out
 
@@ -1388,11 +1598,13 @@ def summarize(res: IdentityResult) -> list[str]:
         f"ticker_map intervals: {r['ticker_map_intervals']} "
         f"({r['intervals_boundary_uncertain']} boundary_uncertain)",
         f"sid merges (D-038, same-ticker FIGI re-assignments): {r['sid_merges']}",
+        f"ticker conflicts resolved (D-042): {r['ticker_conflicts']}",
         f"rename links (D-032): {r['rename_links']} ({r['rename_links_unambiguous']} unambiguous, "
         f"{r['rename_links_same_ticker_figi_change']} same-ticker FIGI changes) "
         f"{r['rename_links_by_basis']}",
         f"bar rows: {v['bar_rows']}, unmapped: {v['bar_rows_unmapped']}, "
-        f"null ticker: {v['bar_rows_null_ticker']}",
+        f"null ticker: {v['bar_rows_null_ticker']}, "
+        f"(sid, session) with >1 ticker: {v['sid_sessions_multi_ticker']}",
         f"splits: {r['splits']}",
         f"dividends: {r['dividends']}",
     ]

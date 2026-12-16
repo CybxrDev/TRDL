@@ -425,6 +425,94 @@ def test_validate_rejects_unmapped_bar_and_overlap() -> None:
         validate_ticker_map(dup, [bars])
 
 
+# --------------------------------------------------------------------------- D-042
+
+
+def multi_ticker_sid_sessions(res, bars: pl.DataFrame) -> int:
+    """(sid, session) pairs that more than one ticker maps to."""
+    from trdl.data.identity import map_dates
+
+    m = map_dates(res.ticker_map, bars, "session")
+    return (
+        m.group_by("sid", "session")
+        .agg(pl.col("ticker").n_unique().alias("n"))
+        .filter(pl.col("n") > 1)
+        .height
+    )
+
+
+def test_d042_warrant_sharing_cik_with_common_gets_own_sid() -> None:
+    # de-SPAC on S[100]: the warrant COMW starts trading; reference data tags a ticker-change
+    # event "COM" on the WARRANT's FIGI (seen in real data: NUKK/NUKKW), and both share a CIK
+    bars = bars_df({"COM": [(0, 261)], "COMW": [(100, 261)]})
+    cik = "0000000042"
+    snaps = monthly("COM", 1, 12, "BBGCOM", cik)
+    snaps += monthly("COMW", 6, 12, "BBGWAR", cik, type="WARRANT")
+    ev = events_df([("BBGWAR", S[100], "COM")], cik=cik)
+    res = run(bars, snaps, ev)
+    assert multi_ticker_sid_sessions(res, bars) == 0
+    assert {sid_on(res, "COM", i) for i in range(262)} == {"BBGCOM"}
+    assert {sid_on(res, "COMW", i) for i in range(100, 262)} == {"BBGWAR"}
+    assert sec(res, "BBGWAR")["first_ticker"] == sec(res, "BBGWAR")["last_ticker"] == "COMW"
+    assert "ticker_conflict" in sec(res, "BBGWAR")["uncertainty"]
+    assert res.report["ticker_conflicts"]["sid_sessions"] > 0
+
+
+def test_d042_merging_pair_trading_same_day_get_distinct_sids() -> None:
+    # STAR/SAFE: STR (BBGSTR) takes over ticker SFE; the event dates the rename 2 sessions
+    # before STR's last bar, while the old SFE (BBGSFE) still prints
+    bars = bars_df({"STR": [(0, 150)], "SFE": [(0, 261)]})
+    snaps = monthly("STR", 1, 7, "BBGSTR", "0000000001")
+    snaps.append(snap(None, "STR", "BBGSTR", "0000000001", kind="all", active=False,
+                      delisted=S[151]))  # fmt: skip
+    snaps += monthly("SFE", 1, 7, "BBGSFE", "0000000002")
+    snaps += monthly("SFE", 8, 12, "BBGSTR", "0000000001")
+    ev = events_df([("BBGSTR", S[148], "SFE")])
+    res = run(bars, snaps, ev)
+    assert multi_ticker_sid_sessions(res, bars) == 0
+    assert [sid_on(res, "STR", i) for i in (147, 148, 150)] == ["BBGSTR"] * 3
+    assert [sid_on(res, "SFE", i) for i in (147, 148, 150)] == ["BBGSFE"] * 3
+    assert sid_on(res, "SFE", 151) == sid_on(res, "SFE", 261) == "BBGSTR"
+
+
+def test_d042_when_issued_ticker_on_parent_figi_is_split_off() -> None:
+    # "HLTw" (when-issued) is listed with HLT's FIGI while HLT keeps trading
+    bars = bars_df({"HLT": [(0, 261)], "HLTw": [(45, 60)]})
+    snaps = monthly("HLT", 1, 12, "BBGH") + monthly("HLTw", 3, 3, "BBGH")
+    res = run(bars, snaps)
+    assert multi_ticker_sid_sessions(res, bars) == 0
+    assert {sid_on(res, "HLT", i) for i in range(262)} == {"BBGH"}
+    w = sid_on(res, "HLTw", 45)
+    assert w == f"TKR:HLTw:{S[45].isoformat()}" and sid_on(res, "HLTw", 60) == w
+    s = sec(res, w)
+    assert s["sid_kind"] == "tkr" and s["identity_uncertain"]
+    assert "conflict_split" in s["uncertainty"]
+
+
+def test_d042_resolution_is_deterministic() -> None:
+    bars = bars_df({"COM": [(0, 261)], "COMW": [(100, 261)], "COMX": [(100, 261)]})
+    snaps = monthly("COM", 1, 12, "BBGCOM") + monthly("COMW", 6, 12, "BBGWAR", type="WARRANT")
+    snaps += monthly("COMX", 6, 12, "BBGWAR", type="WARRANT")
+    ev = events_df([("BBGWAR", S[100], "COM")])
+    a, b = run(bars, snaps, ev), run(bars, snaps, ev)
+    assert a.ticker_map.equals(b.ticker_map) and a.securities.equals(b.securities)
+    assert multi_ticker_sid_sessions(a, bars) == 0
+
+
+def test_validate_rejects_two_tickers_on_one_sid_same_session() -> None:
+    bars = bars_df({"A": [(0, 20)], "B": [(10, 20)]})
+    tm = pl.DataFrame(
+        [("A", "BBGX", S[0], S[40], "reference", False),
+         ("B", "BBGX", S[10], S[40], "reference", False)],
+        schema=TICKER_MAP_SCHEMA,
+        orient="row",
+    )  # fmt: skip
+    with pytest.raises(IdentityValidationError, match="sid_sessions_multi_ticker"):
+        validate_ticker_map(tm, [bars])
+    ok = tm.with_columns(pl.Series("sid", ["BBGX", "BBGY"]))
+    assert validate_ticker_map(ok, [bars])["sid_sessions_multi_ticker"] == 0
+
+
 # --------------------------------------------------------------------------- build + CLI
 
 
