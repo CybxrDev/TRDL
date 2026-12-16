@@ -130,6 +130,10 @@ def test_t_rl_1_no_update_or_delete_api() -> None:
         "get_unlock",
         "list_unlocks",
         "from_settings",
+        "append_eval",  # run-log chain
+        "get_eval",
+        "list_evals",
+        "verify",
     }
     for n in public:
         assert not n.startswith(("update", "delete", "remove", "set", "clear", "drop"))
@@ -163,10 +167,13 @@ def test_exact_spec_column_names() -> None:
         "engine_config_json", "period_name", "start_date", "end_date",
         "period_override_reason", "holdout_unlock_id", "data_snapshot_hash", "code_git_sha",
         "code_dirty", "results_hash", "n_trades", "metrics_json", "error",
+        # run-log chain (M3 spec §3): appended after the §11 columns
+        "seq", "run_kind", "eval_id", "counts_as_trial", "rule_body_hash",
+        "prev_row_hash", "row_hash",
     ]  # fmt: skip
     assert [c[0] for c in UNLOCK_COLUMNS] == [
         "unlock_id", "strategy_hash", "strategy_name", "reason", "unlocked_at_utc",
-        "code_git_sha",
+        "code_git_sha", "seq", "prev_row_hash", "row_hash",
     ]  # fmt: skip
 
 

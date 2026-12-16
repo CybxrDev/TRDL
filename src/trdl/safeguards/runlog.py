@@ -12,6 +12,17 @@ Invariants:
   aware UTC datetimes.
 - Error text is scrubbed of any known secret value and truncated before it is stored.
 - The log never lives under `raw_root` (checked by `from_settings` / `raw_root=`).
+
+Hash chain (M3 §3, D-024):
+- `runs`, `holdout_unlocks` and `evals` each carry `seq` (1, 2, ... assigned as max+1 inside
+  the lock), `prev_row_hash` and `row_hash = sha256(canonical_json({every column except
+  row_hash}))` (timestamps ISO-8601 UTC, dates ISO). Genesis `prev_row_hash` is `"0"*64`.
+  The latest `(seq, row_hash)` per table is also kept in `meta` so tail deletion is visible.
+- A pre-M3 database is migrated once, idempotently, under the lock: missing columns are added,
+  existing rows are chained in `(timestamp, id)` order and `meta.chain_migrated_at_utc` is set.
+  Content of rows that predate the migration cannot be proven; `verify` reports their count.
+- `counts_as_trial` is derived from `run_kind` here (never supplied by callers): true only for
+  `backtest | sweep | wf_summary` runs that are not bound to a holdout unlock.
 """
 
 from __future__ import annotations
@@ -32,14 +43,33 @@ import duckdb
 
 from trdl.config import Settings, ensure_writable
 from trdl.data.paths import DataPaths, utc_stamp
-from trdl.hashing import canonical_json
+from trdl.hashing import canonical_json, sha256_bytes, sha256_file, sha256_json
 
 RUN_STATUSES = ("ok", "error", "refused_holdout")
+RUN_KINDS = (
+    "backtest",
+    "sweep",
+    "wf_is",
+    "wf_oos",
+    "wf_summary",
+    "variant",
+    "baseline",
+    "holdout",
+    "holdout_baseline",
+)
+TRIAL_RUN_KINDS = frozenset({"backtest", "sweep", "wf_summary"})
+EVAL_KINDS = ("research", "holdout")
+GENESIS_HASH = "0" * 64
+SCHEMA_VERSION = "3"
+CHAINED_TABLES = ("runs", "holdout_unlocks", "evals")
+EVAL_REPORT_FILE = "report.json"  # data/evals/<eval_id>/<this> is what report_sha256 covers
 MAX_ERROR_CHARS = 4000
 _REDACTED = "***"
 
-# Exact §11 schemas (column order is part of the contract).
-RUNS_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+# Exact §11 schemas (column order is part of the contract); M3 columns are appended after them.
+# M3 columns are nullable in the DDL so a freshly created table and a migrated (ALTERed) one
+# have identical schemas; the API always fills them.
+RUNS_BASE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     # (name, duckdb type, nullable)
     ("run_id", "VARCHAR", False),
     ("started_at_utc", "TIMESTAMP", False),
@@ -65,7 +95,20 @@ RUNS_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("metrics_json", "VARCHAR", True),
     ("error", "VARCHAR", True),
 )
-UNLOCK_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+_CHAIN_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("prev_row_hash", "VARCHAR", True),
+    ("row_hash", "VARCHAR", True),
+)
+RUNS_M3_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("seq", "BIGINT", True),
+    ("run_kind", "VARCHAR", True),
+    ("eval_id", "VARCHAR", True),
+    ("counts_as_trial", "BOOLEAN", True),
+    ("rule_body_hash", "VARCHAR", True),
+    *_CHAIN_COLUMNS,
+)
+RUNS_COLUMNS = RUNS_BASE_COLUMNS + RUNS_M3_COLUMNS
+UNLOCK_BASE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("unlock_id", "VARCHAR", False),
     ("strategy_hash", "VARCHAR", False),
     ("strategy_name", "VARCHAR", False),
@@ -73,6 +116,41 @@ UNLOCK_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("unlocked_at_utc", "TIMESTAMP", False),
     ("code_git_sha", "VARCHAR", False),
 )
+UNLOCK_M3_COLUMNS: tuple[tuple[str, str, bool], ...] = (("seq", "BIGINT", True), *_CHAIN_COLUMNS)
+UNLOCK_COLUMNS = UNLOCK_BASE_COLUMNS + UNLOCK_M3_COLUMNS
+EVALS_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("seq", "BIGINT", False),
+    ("eval_id", "VARCHAR", False),
+    ("created_at_utc", "TIMESTAMP", False),
+    ("eval_kind", "VARCHAR", False),
+    ("strategy_hash", "VARCHAR", False),
+    ("rule_body_hash", "VARCHAR", True),
+    ("display_name", "VARCHAR", False),
+    ("verdict", "VARCHAR", False),
+    ("report_sha256", "VARCHAR", True),
+    ("n_trials_raw", "BIGINT", True),
+    ("code_git_sha", "VARCHAR", False),
+    ("code_dirty", "BOOLEAN", False),
+    ("prev_row_hash", "VARCHAR", False),
+    ("row_hash", "VARCHAR", False),
+)
+META_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("key", "VARCHAR", False),
+    ("value", "VARCHAR", False),
+)
+_TABLES: dict[str, tuple[tuple[tuple[str, str, bool], ...], tuple[tuple[str, str, bool], ...]]] = {
+    # table -> (base columns that must already exist, columns appended by the M3 migration)
+    "runs": (RUNS_BASE_COLUMNS, RUNS_M3_COLUMNS),
+    "holdout_unlocks": (UNLOCK_BASE_COLUMNS, UNLOCK_M3_COLUMNS),
+    "evals": (EVALS_COLUMNS, ()),
+    "meta": (META_COLUMNS, ()),
+}
+_CHAIN_ORDER = {  # migration order for rows that predate the chain
+    "runs": "started_at_utc, run_id",
+    "holdout_unlocks": "unlocked_at_utc, unlock_id",
+    "evals": "created_at_utc, eval_id",
+}
+_PK = {"runs": "run_id", "holdout_unlocks": "unlock_id", "evals": "eval_id"}
 
 
 class RunLogError(Exception):
@@ -108,6 +186,9 @@ class RunInput:
     n_trades: int | None = None
     metrics_json: str | None = None
     error: str | None = None
+    run_kind: str = "backtest"
+    eval_id: str | None = None
+    rule_body_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +218,13 @@ class RunRecord:
     n_trades: int | None
     metrics_json: str | None
     error: str | None
+    seq: int
+    run_kind: str
+    eval_id: str | None
+    counts_as_trial: bool
+    rule_body_hash: str | None
+    prev_row_hash: str
+    row_hash: str
 
 
 class UnlockLike(Protocol):
@@ -166,6 +254,98 @@ class UnlockRecord:
     reason: str
     unlocked_at_utc: dt.datetime
     code_git_sha: str
+
+
+@dataclass(frozen=True)
+class EvalInput:
+    """One evaluation summary row (M3 §3); `seq` and the chain hashes are assigned."""
+
+    eval_id: str
+    created_at_utc: dt.datetime
+    eval_kind: str
+    strategy_hash: str
+    display_name: str
+    verdict: str
+    code_git_sha: str
+    code_dirty: bool
+    rule_body_hash: str | None = None
+    report_sha256: str | None = None
+    n_trials_raw: int | None = None
+
+
+@dataclass(frozen=True)
+class EvalRecord:
+    """One stored row of `evals` (field order == column order)."""
+
+    seq: int
+    eval_id: str
+    created_at_utc: dt.datetime
+    eval_kind: str
+    strategy_hash: str
+    rule_body_hash: str | None
+    display_name: str
+    verdict: str
+    report_sha256: str | None
+    n_trials_raw: int | None
+    code_git_sha: str
+    code_dirty: bool
+    prev_row_hash: str
+    row_hash: str
+
+
+@dataclass(frozen=True)
+class ChainStatus:
+    """Verification result for one chained table."""
+
+    table: str
+    n_rows: int
+    n_pre_chain: int  # rows that predate the migration (content before it is unprovable)
+    first_broken_seq: int | None  # None = intact; 0 = a row without a seq
+    problem: str | None
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    chains: tuple[ChainStatus, ...]
+    deep_problems: tuple[str, ...] = ()
+    deep_warnings: tuple[str, ...] = ()
+    chain_migrated_at_utc: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.deep_problems and all(c.problem is None for c in self.chains)
+
+
+def results_hash_of(trades_csv: bytes, equity_csv: bytes) -> str:
+    """Canonical `results_hash` of a run: sha256 over the sha256 of `trades.csv`/`equity.csv`.
+
+    The run pipeline must use this function so `trdl runs verify --deep` can recompute it.
+    """
+    return sha256_json(
+        {
+            "equity_csv_sha256": sha256_bytes(equity_csv),
+            "trades_csv_sha256": sha256_bytes(trades_csv),
+        }
+    )
+
+
+def counts_as_trial(run_kind: str, holdout_unlock_id: str | None) -> bool:
+    """D-023 / M3 §5: only research runs of a distinct strategy count toward N."""
+    return run_kind in TRIAL_RUN_KINDS and holdout_unlock_id is None
+
+
+def _hash_value(value: Any) -> Any:
+    if isinstance(value, dt.datetime):
+        aware = value if value.tzinfo is not None else value.replace(tzinfo=dt.UTC)
+        return aware.astimezone(dt.UTC).isoformat()
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return value
+
+
+def row_hash(values: dict[str, Any]) -> str:
+    """sha256 of the canonical JSON of every column except `row_hash`."""
+    return sha256_json({k: _hash_value(v) for k, v in values.items() if k != "row_hash"})
 
 
 class CodeVersion(NamedTuple):
@@ -288,16 +468,112 @@ class RunLog:
             os.close(fd)
 
     @staticmethod
-    def _ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
-        for table, cols in (("runs", RUNS_COLUMNS), ("holdout_unlocks", UNLOCK_COLUMNS)):
-            con.execute(_ddl(table, cols))
-            actual = con.execute(
-                "SELECT column_name, data_type, is_nullable = 'YES' "
-                "FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
-                [table],
+    def _columns(con: duckdb.DuckDBPyConnection, table: str) -> list[tuple[str, str, bool]]:
+        rows = con.execute(
+            "SELECT column_name, data_type, is_nullable = 'YES' "
+            "FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position",
+            [table],
+        ).fetchall()
+        return [(str(r[0]), str(r[1]), bool(r[2])) for r in rows]
+
+    @classmethod
+    def _ensure_schema(cls, con: duckdb.DuckDBPyConnection) -> None:
+        """Create/validate tables and run the one-time, idempotent M3 chain migration."""
+        con.execute("BEGIN TRANSACTION")
+        try:
+            for table, (base, extra) in _TABLES.items():
+                con.execute(_ddl(table, base + extra))
+                actual = cls._columns(con, table)
+                full = [tuple(c) for c in base + extra]
+                if actual[: len(base)] != [tuple(c) for c in base] or actual != full[: len(actual)]:
+                    raise RunLogError(f"run log table {table!r} does not match the §11/M3 schema")
+                for name, typ, _ in extra[len(actual) - len(base) :]:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {typ}")
+                if cls._columns(con, table) != full:
+                    raise RunLogError(f"run log table {table!r} does not match the §11/M3 schema")
+            if cls._meta(con, "chain_migrated_at_utc") is None:
+                cls._migrate_chain(con)
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def _meta(con: duckdb.DuckDBPyConnection, key: str) -> str | None:
+        row = con.execute("SELECT value FROM meta WHERE key = ?", [key]).fetchone()
+        return None if row is None else str(row[0])
+
+    @staticmethod
+    def _set_meta(con: duckdb.DuckDBPyConnection, key: str, value: str) -> None:
+        con.execute("DELETE FROM meta WHERE key = ?", [key])
+        con.execute("INSERT INTO meta VALUES (?, ?)", [key, value])
+
+    @classmethod
+    def _migrate_chain(cls, con: duckdb.DuckDBPyConnection) -> None:
+        """Chain every pre-M3 row once, in `(timestamp, id)` order (caller holds lock + txn)."""
+        con.execute(
+            "UPDATE runs SET run_kind = CASE WHEN holdout_unlock_id IS NULL "
+            "THEN 'backtest' ELSE 'holdout' END WHERE run_kind IS NULL"
+        )
+        con.execute(
+            "UPDATE runs SET counts_as_trial = (run_kind IN ('backtest', 'sweep', 'wf_summary') "
+            "AND holdout_unlock_id IS NULL) WHERE counts_as_trial IS NULL"
+        )
+        for table in ("runs", "holdout_unlocks"):
+            cols = [c[0] for c in _TABLES[table][0] + _TABLES[table][1]]
+            # Rows that already carry a seq are never rewritten: if any exist here, `meta` was
+            # removed after an earlier migration, which `verify` must flag rather than hide.
+            chained = con.execute(
+                f"SELECT seq, row_hash FROM {table} WHERE seq IS NOT NULL ORDER BY seq DESC"
             ).fetchall()
-            if [tuple(r) for r in actual] != [tuple(c) for c in cols]:
-                raise RunLogError(f"run log table {table!r} does not match the §11 schema")
+            if chained:
+                cls._set_meta(con, f"migration_anomaly.{table}", f"{len(chained)} chained rows")
+            prev, seq = (GENESIS_HASH, 0) if not chained else (chained[0][1], chained[0][0])
+            rows = con.execute(
+                f"SELECT {', '.join(cols)} FROM {table} WHERE seq IS NULL "
+                f"ORDER BY {_CHAIN_ORDER[table]}"
+            ).fetchall()
+            for row in rows:
+                seq += 1
+                values = dict(zip(cols, row, strict=True))
+                values.update(seq=seq, prev_row_hash=prev)
+                values["row_hash"] = prev = row_hash(values)
+                con.execute(
+                    f"UPDATE {table} SET seq = ?, prev_row_hash = ?, row_hash = ? "
+                    f"WHERE {_PK[table]} = ?",
+                    [seq, values["prev_row_hash"], prev, values[_PK[table]]],
+                )
+            cls._set_meta(con, f"pre_chain_rows.{table}", str(len(rows)))
+            if seq:
+                cls._set_meta(con, f"head.{table}", f"{seq}:{prev}")
+        cls._set_meta(con, "pre_chain_rows.evals", "0")
+        cls._set_meta(con, "schema_version", SCHEMA_VERSION)
+        cls._set_meta(con, "chain_migrated_at_utc", dt.datetime.now(dt.UTC).isoformat())
+
+    @classmethod
+    def _chain_insert(
+        cls, con: duckdb.DuckDBPyConnection, table: str, values: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Assign seq/prev_row_hash/row_hash, insert, advance the head (caller holds lock)."""
+        head = cls._meta(con, f"head.{table}")
+        seq, prev = (0, GENESIS_HASH) if head is None else head.split(":", 1)
+        last = con.execute(f"SELECT max(seq) FROM {table}").fetchone()
+        seq = max(int(seq), int(last[0]) if last and last[0] is not None else 0) + 1
+        values.update(seq=seq, prev_row_hash=prev)
+        values["row_hash"] = row_hash(values)
+        cols = [c[0] for c in _TABLES[table][0] + _TABLES[table][1]]
+        con.execute("BEGIN TRANSACTION")
+        try:
+            con.execute(
+                f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                [values[c] for c in cols],
+            )
+            cls._set_meta(con, f"head.{table}", f"{seq}:{values['row_hash']}")
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        return values
 
     # -- runs -------------------------------------------------------------------------------
 
@@ -320,6 +596,8 @@ class RunLog:
         _require_canonical("params_json", run.params_json, nullable=False)
         _require_canonical("engine_config_json", run.engine_config_json, nullable=False)
         _require_canonical("metrics_json", run.metrics_json, nullable=True)
+        if run.run_kind not in RUN_KINDS:
+            raise RunLogError(f"run_kind must be one of {RUN_KINDS}, got {run.run_kind!r}")
         if run.status == "ok" and run.results_hash is None:
             raise RunLogError("ok runs need a results_hash")
         started = _to_naive_utc("started_at_utc", run.started_at_utc)
@@ -327,7 +605,8 @@ class RunLog:
             raise RunLogError("finished_at_utc is before started_at_utc")
 
     def append_run(self, run: RunInput) -> RunRecord:
-        """Append one run; assigns `run_id` and `trial_number` under the file lock."""
+        """Append one run; assigns `run_id`, `trial_number`, `seq`, `counts_as_trial` and the
+        chain hashes under the file lock."""
         self._validate(run)
         started = _to_naive_utc("started_at_utc", run.started_at_utc)
         finished = _to_naive_utc("finished_at_utc", run.finished_at_utc)
@@ -350,13 +629,9 @@ class RunLog:
                 started_at_utc=started,
                 finished_at_utc=finished,
                 error=self._scrub(run.error),
+                counts_as_trial=counts_as_trial(run.run_kind, run.holdout_unlock_id),
             )
-            names = [c[0] for c in RUNS_COLUMNS]
-            con.execute(
-                f"INSERT INTO runs ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
-                [values[n] for n in names],
-            )
-            con.commit()
+            self._chain_insert(con, "runs", values)
         stored = self.get_run(run_id)
         assert stored is not None
         return stored
@@ -416,28 +691,19 @@ class RunLog:
             ).fetchone()
             if dup:
                 raise DuplicateUnlockError("holdout already unlocked for this strategy hash")
-            con.execute(
-                "INSERT INTO holdout_unlocks VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    rec.unlock_id,
-                    rec.strategy_hash,
-                    rec.strategy_name,
-                    rec.reason,
-                    at,
-                    rec.code_git_sha,
-                ],
-            )
-            con.commit()
+            values: dict[str, Any] = {f.name: getattr(rec, f.name) for f in fields(UnlockRecord)}
+            values["unlocked_at_utc"] = at
+            self._chain_insert(con, "holdout_unlocks", values)
         return rec
 
     @staticmethod
     def _unlock_from_row(row: Sequence[Any]) -> UnlockRecord:
-        rec = dict(zip((c[0] for c in UNLOCK_COLUMNS), row, strict=True))
+        rec = dict(zip((c[0] for c in UNLOCK_BASE_COLUMNS), row, strict=True))
         rec["unlocked_at_utc"] = _from_db_ts(rec["unlocked_at_utc"])
         return UnlockRecord(**rec)
 
     def get_unlock(self, strategy_hash: str) -> UnlockRecord | None:
-        cols = ", ".join(c[0] for c in UNLOCK_COLUMNS)
+        cols = ", ".join(c[0] for c in UNLOCK_BASE_COLUMNS)
         with self._locked(create=False) as con:
             if con is None:
                 return None
@@ -447,9 +713,125 @@ class RunLog:
         return self._unlock_from_row(row) if row else None
 
     def list_unlocks(self) -> list[UnlockRecord]:
-        cols = ", ".join(c[0] for c in UNLOCK_COLUMNS)
+        cols = ", ".join(c[0] for c in UNLOCK_BASE_COLUMNS)
         with self._locked(create=False) as con:
             if con is None:
                 return []
             rows = con.execute(f"SELECT {cols} FROM holdout_unlocks ORDER BY rowid").fetchall()
         return [self._unlock_from_row(r) for r in rows]
+
+    # -- evals ------------------------------------------------------------------------------
+
+    def append_eval(self, ev: EvalInput) -> EvalRecord:
+        """Append one evaluation row (append-only; `eval_id` must be new)."""
+        if ev.eval_kind not in EVAL_KINDS:
+            raise RunLogError(f"eval_kind must be one of {EVAL_KINDS}, got {ev.eval_kind!r}")
+        for name in ("eval_id", "strategy_hash", "display_name", "verdict", "code_git_sha"):
+            if not getattr(ev, name):
+                raise RunLogError(f"{name} must be non-empty")
+        values: dict[str, Any] = {f.name: getattr(ev, f.name) for f in fields(EvalInput)}
+        values["created_at_utc"] = _to_naive_utc("created_at_utc", ev.created_at_utc)
+        with self._locked(create=True) as con:
+            assert con is not None
+            if con.execute("SELECT 1 FROM evals WHERE eval_id = ?", [ev.eval_id]).fetchone():
+                raise RunLogError(f"eval_id already logged: {ev.eval_id}")
+            self._chain_insert(con, "evals", values)
+        stored = self.get_eval(ev.eval_id)
+        assert stored is not None
+        return stored
+
+    @staticmethod
+    def _eval_from_row(row: Sequence[Any]) -> EvalRecord:
+        rec = dict(zip((c[0] for c in EVALS_COLUMNS), row, strict=True))
+        rec["created_at_utc"] = _from_db_ts(rec["created_at_utc"])
+        return EvalRecord(**rec)
+
+    def get_eval(self, eval_id: str) -> EvalRecord | None:
+        cols = ", ".join(c[0] for c in EVALS_COLUMNS)
+        with self._locked(create=False) as con:
+            if con is None:
+                return None
+            row = con.execute(f"SELECT {cols} FROM evals WHERE eval_id = ?", [eval_id]).fetchone()
+        return self._eval_from_row(row) if row else None
+
+    def list_evals(self) -> list[EvalRecord]:
+        cols = ", ".join(c[0] for c in EVALS_COLUMNS)
+        with self._locked(create=False) as con:
+            if con is None:
+                return []
+            rows = con.execute(f"SELECT {cols} FROM evals ORDER BY seq").fetchall()
+        return [self._eval_from_row(r) for r in rows]
+
+    # -- verification -----------------------------------------------------------------------
+
+    @classmethod
+    def _verify_table(cls, con: duckdb.DuckDBPyConnection, table: str) -> ChainStatus:
+        cols = [c[0] for c in _TABLES[table][0] + _TABLES[table][1]]
+        rows = con.execute(
+            f"SELECT {', '.join(cols)} FROM {table} ORDER BY seq NULLS LAST, rowid"
+        ).fetchall()
+        pre = int(cls._meta(con, f"pre_chain_rows.{table}") or 0)
+
+        def status(broken: int | None, problem: str | None) -> ChainStatus:
+            return ChainStatus(table, len(rows), pre, broken, problem)
+
+        anomaly = cls._meta(con, f"migration_anomaly.{table}")
+        if anomaly is not None:
+            return status(1, f"chain metadata was rebuilt over existing chained rows ({anomaly})")
+        prev, expected = GENESIS_HASH, 1
+        for row in rows:
+            values = dict(zip(cols, row, strict=True))
+            seq = values["seq"]
+            if seq is None:
+                return status(0, f"row {values[_PK[table]]!r} has no seq (inserted outside API)")
+            if seq != expected:
+                return status(expected, f"seq {expected} missing (found {seq}): row deleted?")
+            if values["prev_row_hash"] != prev:
+                return status(seq, f"seq {seq}: prev_row_hash does not link to seq {seq - 1}")
+            if row_hash(values) != values["row_hash"]:
+                return status(seq, f"seq {seq}: row content does not match row_hash")
+            prev, expected = values["row_hash"], expected + 1
+        head = cls._meta(con, f"head.{table}")
+        last = f"{expected - 1}:{prev}" if rows else None
+        if head != last:
+            return status(expected, f"chain head is {head!r} but rows end at {last!r}: tail edited")
+        return status(None, None)
+
+    def verify(
+        self, *, deep: bool = False, runs_dir: Path | None = None, evals_dir: Path | None = None
+    ) -> VerifyReport:
+        """Recompute every row hash and link; `deep` also re-hashes run dirs and eval reports.
+
+        `runs_dir` defaults to the run log's directory (`data/runs`), `evals_dir` to its
+        sibling `evals` (`data/evals`). Missing artifact files are warnings, not mismatches.
+        """
+        with self._locked(create=False) as con:
+            if con is None:
+                return VerifyReport(chains=())
+            chains = tuple(self._verify_table(con, t) for t in CHAINED_TABLES)
+            migrated = self._meta(con, "chain_migrated_at_utc")
+        if not deep:
+            return VerifyReport(chains, chain_migrated_at_utc=migrated)
+        runs_dir = runs_dir or self.path.parent
+        evals_dir = evals_dir or self.path.parent.parent / "evals"
+        problems: list[str] = []
+        warnings: list[str] = []
+        for run in self.list_runs():
+            if run.status != "ok" or run.results_hash is None:
+                continue
+            d = runs_dir / run.run_id
+            trades, equity = d / "trades.csv", d / "equity.csv"
+            if not (trades.is_file() and equity.is_file()):
+                warnings.append(f"run {run.run_id}: trades.csv/equity.csv missing")
+                continue
+            if results_hash_of(trades.read_bytes(), equity.read_bytes()) != run.results_hash:
+                problems.append(f"run {run.run_id}: results_hash does not match run dir")
+        for ev in self.list_evals():
+            if ev.report_sha256 is None:
+                continue
+            report = evals_dir / ev.eval_id / EVAL_REPORT_FILE
+            if not report.is_file():
+                warnings.append(f"eval {ev.eval_id}: {EVAL_REPORT_FILE} missing")
+            elif sha256_file(report) != ev.report_sha256:
+                problems.append(f"eval {ev.eval_id}: report_sha256 does not match")
+        return VerifyReport(chains, tuple(problems), tuple(warnings), migrated)
