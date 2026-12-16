@@ -12,6 +12,7 @@ dependencies = [
     "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
+    "scipy>=1.18.1",
 ]
 
 [project.scripts]
@@ -36,6 +37,7 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
+markers = ["slow: long-running test (deselect with -m 'not slow')"]
 testpaths = ["tests"]
 addopts = "-q"
 
