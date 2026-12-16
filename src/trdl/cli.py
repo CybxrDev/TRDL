@@ -131,6 +131,32 @@ def _runs_show(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _runs_verify(args: argparse.Namespace) -> int:
+    from trdl.safeguards.runlog import RunLogError
+
+    log = _runlog()
+    if log is None:
+        return EXIT_OTHER
+    try:
+        rep = log.verify(deep=args.deep)
+    except RunLogError as e:
+        print(f"run log integrity error: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    if not rep.chains:
+        print("no run log")
+        return EXIT_OK
+    print(f"chain migrated at: {rep.chain_migrated_at_utc}")
+    for c in rep.chains:
+        state = "ok" if c.problem is None else f"BROKEN at seq {c.first_broken_seq}: {c.problem}"
+        print(f"{c.table}: {c.n_rows} rows ({c.n_pre_chain} predate the chain) {state}")
+    for w in rep.deep_warnings:
+        print(f"warning: {w}")
+    for p in rep.deep_problems:
+        print(f"MISMATCH: {p}")
+    print("verify: ok" if rep.ok else "verify: FAILED")
+    return EXIT_OK if rep.ok else EXIT_INTEGRITY
+
+
 def _holdout_unlock(args: argparse.Namespace) -> int:
     from trdl.safeguards.holdout import HoldoutError, HoldoutLock
 
@@ -281,6 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
     rlist.add_argument("--family")
     rshow = _add(runs, "show", "runs show", _runs_show, "show one run")
     rshow.add_argument("run_id")
+    rverify = _add(runs, "verify", "runs verify", _runs_verify, "check run-log hash chains")
+    rverify.add_argument("--deep", action="store_true", help="also re-hash run dirs and reports")
 
     return parser
 

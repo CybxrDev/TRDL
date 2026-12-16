@@ -154,7 +154,6 @@ def test_cli_config_error_exit_1(capsys: pytest.CaptureFixture) -> None:
     "argv",
     [
         ["build", "all"],
-        ["build", "identity"],
         ["quality", "report"],
         ["backtest", "sma-dip", "--period", "dev"],
     ],

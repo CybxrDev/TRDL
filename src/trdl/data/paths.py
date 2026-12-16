@@ -25,6 +25,7 @@ IDENTITY_TABLES = (
     "dividends_sid",
     "security_attrs",  # point-in-time attributes (D-031)
     "successors",  # rename continuation links (D-032)
+    "sid_merges",  # same-ticker FIGI re-assignments merged into one sid (D-038)
 )
 
 
