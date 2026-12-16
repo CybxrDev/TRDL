@@ -150,17 +150,6 @@ def test_cli_config_error_exit_1(capsys: pytest.CaptureFixture) -> None:
     assert "TRDL_RAW_ROOT" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["backtest", "sma-dip", "--period", "dev"],
-    ],
-)
-def test_cli_stubs_exit_2(argv: list[str], capsys: pytest.CaptureFixture) -> None:
-    assert cli.main(argv) == 2
-    assert "not implemented" in capsys.readouterr().err
-
-
 def test_cli_usage_error_exit_2(capsys: pytest.CaptureFixture) -> None:
     assert cli.main(["nonsense"]) == 2
     assert cli.main([]) == 2

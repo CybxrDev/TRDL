@@ -27,10 +27,13 @@ Hash chain (M3 §3, D-024):
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import fcntl
+import io
 import json
 import os
+import re
 import secrets
 import subprocess
 from collections.abc import Iterator, Sequence
@@ -316,15 +319,42 @@ class VerifyReport:
         return not self.deep_problems and all(c.problem is None for c in self.chains)
 
 
+_FLOAT_CELL = re.compile(r"-?(?:\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)")
+RESULTS_HASH_SIG_DIGITS = 10
+
+
+def _canon_cell(cell: str) -> str:
+    """D-047: a float-looking cell (has `.` or an exponent) is rounded to 10 significant digits;
+    integers, dates, text, `inf`/`nan` and empty cells pass through unchanged. `-0` -> `0`."""
+    if not _FLOAT_CELL.fullmatch(cell):
+        return cell
+    out = f"{float(cell):.{RESULTS_HASH_SIG_DIGITS}g}"
+    return "0" if out == "-0" else out
+
+
+def canonical_results_csv(csv_bytes: bytes) -> bytes:
+    """The layout-invariant form of a results CSV hashed by `results_hash_of` (D-047): parsed
+    as CSV, every float cell rounded to 10 significant digits, re-serialized with `\n`."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    for row in csv.reader(io.StringIO(csv_bytes.decode("utf-8"), newline="")):
+        w.writerow([_canon_cell(c) for c in row])
+    return buf.getvalue().encode("utf-8")
+
+
 def results_hash_of(trades_csv: bytes, equity_csv: bytes) -> str:
-    """Canonical `results_hash` of a run: sha256 over the sha256 of `trades.csv`/`equity.csv`.
+    """Canonical `results_hash` of a run: sha256 over the sha256 of the canonical forms of
+    `trades.csv`/`equity.csv` (`canonical_results_csv`: floats rounded to 10 significant
+    digits, D-047). Chunk layouts that differ only at ULP level give
+    the same hash; a float that straddles a 10th-digit rounding boundary still can differ.
 
     The run pipeline must use this function so `trdl runs verify --deep` can recompute it.
     """
     return sha256_json(
         {
-            "equity_csv_sha256": sha256_bytes(equity_csv),
-            "trades_csv_sha256": sha256_bytes(trades_csv),
+            "equity_csv_sha256": sha256_bytes(canonical_results_csv(equity_csv)),
+            "float_sig_digits": RESULTS_HASH_SIG_DIGITS,
+            "trades_csv_sha256": sha256_bytes(canonical_results_csv(trades_csv)),
         }
     )
 

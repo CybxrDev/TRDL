@@ -311,6 +311,66 @@ def _quality_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _fmt_pct(v: object) -> str:
+    return "n/a" if not isinstance(v, int | float) else f"{v * 100:.2f}%"
+
+
+def _backtest_sma_dip(args: argparse.Namespace) -> int:
+    """Run sma_dip on a named period or a custom range; print run_id, run dir, headline metrics.
+
+    Exit 3 on any holdout refusal (the refused row is logged by `run_backtest`, T-HO-1)."""
+    import logging
+
+    from trdl.config import EngineConfig
+    from trdl.data.store import StoreError
+    from trdl.engine.engine import run_backtest
+    from trdl.safeguards.holdout import HoldoutError
+    from trdl.safeguards.periods import PeriodError
+    from trdl.strategies.sma_dip import SmaDip
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    if (args.period is None) == (args.start is None):
+        print("give either --period or --start [--end]", file=sys.stderr)
+        return EXIT_USAGE
+    if args.period is not None and args.end is not None:
+        print("--end is only valid with --start", file=sys.stderr)
+        return EXIT_USAGE
+    period = args.period if args.period is not None else (args.start, args.end)
+    cfg = EngineConfig(costs_enabled=not args.no_costs)
+    try:
+        settings = load_settings()
+        res = run_backtest(SmaDip(), period, cfg, settings, family=args.family)
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except HoldoutError as e:
+        print(f"holdout refused: {e}", file=sys.stderr)
+        return EXIT_HOLDOUT
+    except PeriodError as e:
+        print(f"period error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except StoreError as e:
+        print(f"data error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    m = res.metrics
+    r = res.run
+    print(f"run_id: {r.run_id}")
+    print(f"run_dir: {res.run_dir}")
+    print(f"period: {r.period_name} {r.start_date}..{r.end_date}  run_kind: {r.run_kind}")
+    print(f"family: {r.research_family}  trial: {r.trial_number}")
+    print(f"results_hash: {res.results_hash}")
+    print(f"trades: {m['n_trades']}  win_rate: {_fmt_pct(m['win_rate'])}")
+    print(f"total_return: {_fmt_pct(m['total_return'])}  cagr: {_fmt_pct(m['cagr'])}")
+    sharpe = m["sharpe_daily_ann"]
+    print(f"sharpe: {'n/a' if sharpe is None else f'{sharpe:.2f}'}  "
+          f"max_drawdown: {_fmt_pct(m['max_drawdown'])}")  # fmt: skip
+    print(f"costs_usd: {m['costs_usd']['total']:.2f}{'' if cfg.costs_enabled else ' (DISABLED)'}")
+    reasons = ", ".join(f"{k}={v['count']}" for k, v in m["exits_by_reason"].items())
+    print(f"exits: {reasons or '-'}")
+    print(f"delist/stale: {m['delist_stale']['count']}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -345,7 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     backtest = top.add_parser("backtest", help="run a backtest").add_subparsers(
         dest="sub", required=True
     )
-    sma = _add(backtest, "sma-dip", "backtest sma-dip")
+    sma = _add(backtest, "sma-dip", "backtest sma-dip", _backtest_sma_dip, "run the M1 rule")
     sma.add_argument("--period", choices=["dev", "val", "holdout"])
     sma.add_argument("--start")
     sma.add_argument("--end")

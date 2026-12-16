@@ -605,6 +605,26 @@ def test_chunk_boundary_year_chunks_equal_one_multi_year_chunk(settings: Setting
     )
 
 
+def test_d047_results_hash_same_for_year_chunks_and_one_multi_year_chunk(
+    settings: Settings,
+) -> None:
+    """D-047: `results_hash` rounds floats to 10 significant digits, so the ULP-level float
+    differences between chunk layouts do not change it."""
+    m = random_mkt(LA_SESS, seed=11)
+    build(settings, m)
+    st = Store(settings, code_version=clean)
+    strat = SmaDip(min_adv_usd=1e6)
+    lo, hi = m.d(START), m.d(-1)
+    yearly, _ = simulate_store(st, strat, CFG, lo, hi)
+    cal = st.sessions()
+    own = tuple(d for d in cal if lo <= d <= hi)
+    warm = tuple(d for d in cal if d < lo)[-40:]
+    big = st._load_chunk(0, lo, hi, own, warm, CFG.dividend_min_factor)
+    single, _ = simulate_store(st, strat, CFG, lo, hi, chunks=[big])
+    assert len({d.year for d in own}) == 2 and len(yearly.trades) >= 10
+    assert results_hash(yearly) == results_hash(single)
+
+
 # --------------------------------------------------------------------------- determinism
 
 
