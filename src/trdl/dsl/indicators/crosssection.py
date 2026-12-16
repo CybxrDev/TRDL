@@ -1,0 +1,166 @@
+"""Per-session cross-sectional primitives and the `of()` broadcast (spec M2 §5, §6).
+
+Frame contract: same as `timeseries` — one row per (sid, session) **for which the sid has a bar**,
+sorted by (`sid`, `session`) (`timeseries.with_session_index`), with raw `close` present.
+
+The *set* of a session is the rows of that session where
+
+* `mask` is true (null ⇒ false). The caller passes the point-in-time set: the rule's universe
+  inside `entry`/`exit`/`size`, the base set inside `universe.where`. The mask itself must be
+  built from data dated ≤ t only (D-031 `securities_asof`, price/liquidity filters at t);
+* the sid has a bar at t (`close` not null) — enforced here as well, so a row of a dense grid for
+  a security that is not yet listed or already delisted can never join the set even if the mask
+  is sloppy.
+
+Invariants.
+
+* **No lookahead / PIT universe.** Every statistic is `.over("session")`: the value at t reads
+  only rows of session t, i.e. only securities that are members at t. Securities that list later
+  or delisted earlier have no member row at t and cannot influence it. Truncating the data after
+  t leaves values at t unchanged (exactly, given the same input values at t).
+* **Nulls.** A member whose `x` is null or non-finite is excluded from the statistic (`m` counts
+  only finite values) and its own per-row result (`rank`, `percentile`, `xs_zscore`) is null.
+  Rows outside the set get null per-row results. Non-finite results → null.
+* **Determinism / ties.** `rank` is the ascending *average* rank (ties share the mean of their
+  ordinal positions), which does not depend on row order, so no arbitrary tie-break exists.
+  Sums (mean, stdev) are taken in frame order, which the contract fixes to sid order; results are
+  therefore bit-reproducible run to run (and equal to any permutation up to float round-off).
+* **Broadcasts** (`xs_mean`, `xs_median`, `universe_count`) put the session's value on every
+  row of the session, members or not (the compiler only reads member rows).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import polars as pl
+
+from trdl.data.identity import map_dates
+
+SESSION = "session"
+SID = "sid"
+
+
+# --------------------------------------------------------------------------- set helpers
+
+
+def _mask(mask: str | pl.Expr) -> pl.Expr:
+    m = pl.col(mask) if isinstance(mask, str) else mask
+    return m.fill_null(False) & pl.col("close").is_not_null()
+
+
+def _member_values(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """`x` (Float64) on members with a finite value, null elsewhere."""
+    xf = x.cast(pl.Float64)
+    return pl.when(_mask(mask) & xf.is_finite()).then(xf).otherwise(None)
+
+
+def _finite(expr: pl.Expr) -> pl.Expr:
+    return pl.when(expr.is_finite()).then(expr).otherwise(None)
+
+
+def _m(v: pl.Expr) -> pl.Expr:
+    """Number of members with a finite value in the session (Float64)."""
+    return v.count().over(SESSION).cast(pl.Float64)
+
+
+# --------------------------------------------------------------------------- functions
+
+
+def rank(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """Ascending average rank among the session's set (1 = smallest; ties share the mean rank)."""
+    return _member_values(x, mask).rank("average").over(SESSION).cast(pl.Float64)
+
+
+def percentile(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """`(rank_avg − 1)/(m − 1)` in [0, 1]; m = finite members in the session; m = 1 → 0.5."""
+    v = _member_values(x, mask)
+    r = v.rank("average").over(SESSION).cast(pl.Float64)
+    m = _m(v)
+    return (
+        pl.when(r.is_null())
+        .then(None)
+        .when(m == 1.0)
+        .then(pl.lit(0.5))
+        .otherwise((r - 1.0) / (m - 1.0))
+    )
+
+
+def xs_mean(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """Mean of `x` over the session's finite members, broadcast to every row of the session."""
+    return _finite(_member_values(x, mask).mean().over(SESSION))
+
+
+def xs_median(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """Median of `x` over the session's finite members, broadcast to every row of the session."""
+    return _finite(_member_values(x, mask).median().over(SESSION))
+
+
+def xs_zscore(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+    """`(x − mean)/stdev` (ddof 1) across the session's finite members; m < 3 or stdev 0 → null."""
+    v = _member_values(x, mask)
+    mean = v.mean().over(SESSION)
+    sd = v.std(ddof=1).over(SESSION)
+    z = pl.when((_m(v) >= 3.0) & (sd > 0.0)).then((v - mean) / sd).otherwise(None)
+    return _finite(z)
+
+
+def universe_count(mask: str | pl.Expr) -> pl.Expr:
+    """Size of the session's set (members with a bar), broadcast to every row. Float64."""
+    return _mask(mask).cast(pl.Float64).sum().over(SESSION)
+
+
+# --------------------------------------------------------------------------- of() broadcast
+
+
+def resolve_ticker(
+    ticker_map: pl.DataFrame, ticker: str, sessions: pl.Series | list[dt.date]
+) -> pl.DataFrame:
+    """(`session`, `sid`) — the sid that carries `ticker` at each session (null if none).
+
+    Uses the date-ranged identity `ticker_map` (D-004): each session gets its own sid, so a
+    ticker that was re-assigned to another security switches sid on the re-assignment date.
+    """
+    s = pl.Series(SESSION, list(sessions), dtype=pl.Date).unique().sort()
+    df = pl.DataFrame({SESSION: s, "ticker": pl.Series([ticker] * s.len(), dtype=pl.String)})
+    return map_dates(ticker_map, df, SESSION, SID).select(SESSION, SID)
+
+
+def broadcast_of(
+    frame: pl.DataFrame,
+    ticker: str,
+    value_col: str,
+    ticker_map: pl.DataFrame,
+    out: str | None = None,
+) -> pl.DataFrame:
+    """`of("TICKER", expr)`: add column `out` (default `of_<ticker>_<value_col>`) holding, on every
+    row of session t, `value_col` of the sid that has PIT ticker `ticker` at t.
+
+    Null when no sid carries the ticker at t or that sid has no row at t. `value_col` must already
+    be computed on `frame` (the inner expression, evaluated per sid with its own staleness), and
+    `frame` must contain the target sid's rows — pass the base frame, not a universe-filtered one.
+    Same-session only: nothing dated ≠ t is read. Row order of `frame` is preserved.
+    """
+    name = out or f"of_{ticker}_{value_col}"
+    target = resolve_ticker(ticker_map, ticker, frame.get_column(SESSION))
+    vals = target.join(frame.select(SID, SESSION, value_col), on=[SID, SESSION], how="left").select(
+        SESSION, pl.col(value_col).alias(name)
+    )
+    return (
+        frame.with_row_index("_row_of")
+        .join(vals, on=SESSION, how="left")
+        .sort("_row_of")
+        .drop("_row_of")
+    )
+
+
+__all__ = [
+    "broadcast_of",
+    "percentile",
+    "rank",
+    "resolve_ticker",
+    "universe_count",
+    "xs_mean",
+    "xs_median",
+    "xs_zscore",
+]
