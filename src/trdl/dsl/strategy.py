@@ -57,9 +57,11 @@ from trdl.strategies.panel import (
 
 SUSPECT_COLUMN = "suspect_ca"
 ENGINE_FRAME_COLUMNS: frozenset[str] = frozenset(
-    (*FEATURE_COLUMNS, "ticker", "type", "identity_uncertain")
-)
-"""Columns the engine's strategy frame provides (`bars.features` + PIT ticker/attributes)."""
+    (*FEATURE_COLUMNS, "ticker", "src", "type", "identity_uncertain",
+     "open_sa", "high_sa", "low_sa", "volume_sa")
+)  # fmt: skip
+"""Columns the engine's strategy frame provides (`SimInputs.from_chunk`: `bars.features` +
+the adjusted bar columns of `bars.adjust` (`*_sa`) + PIT ticker/attributes)."""
 
 _DEFAULT_CFG = EngineConfig()
 

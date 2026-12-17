@@ -437,9 +437,8 @@ def test_t_eng_1_monthly_first_session_and_no_entries_between(settings: Settings
     ("kw", "msg"),
     [
         ({"pf": PortfolioSpec(direction="short")}, "short-selling"),
-        ({"ex": ExitSpec(trail_pct=0.1)}, "exits-and-sizing"),
-        ({"ex": ExitSpec(uses_x=True)}, "exits-and-sizing"),
-        ({"sz": SizingSpec("risk", risk=0.01)}, "exits-and-sizing"),
+        # Implemented trailing / rule exits / risk sizing; risk without a stop is invalid
+        ({"sz": SizingSpec("risk", risk=0.01)}, "needs an exit stop"),
     ],
 )
 def test_unsupported_features_fail_loudly(settings: Settings, kw: dict, msg: str) -> None:

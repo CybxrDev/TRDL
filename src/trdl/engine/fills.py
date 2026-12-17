@@ -8,6 +8,11 @@ Invariants:
   split can never trigger a fake stop/target (D-019b). Prices returned here are pre-cost;
   the caller applies sell/buy costs (`costs.fill_price`).
 - Exit triggers use price only; dividends never move levels (D-019c).
+- Trailing stops (M2 §9.2): the level of session d uses `peak_d = max(entry_ref, highs of
+  sessions entry..d−1)` only (`Trail.peak` is raised at the close, after the bar of d was
+  evaluated), so today's high never raises today's level. Price-form distances are frozen at
+  signal (raw $ at t), divided by the split ratio effective at the fill session, and rescaled
+  with every split during the hold like the levels (D-019b).
 - No lookahead: `evaluate_exit_bar` sees only the bar of session d; `size_entry` sees only
   values known at the fill open (ADV from the signal session, converted to raw shares with
   the fill session's split factor via `adv_raw_shares`).
@@ -22,7 +27,7 @@ from typing import Literal
 
 from trdl.config import EngineConfig
 
-ExitReason = Literal["stop_gap", "target_gap", "stop", "target"]
+ExitReason = Literal["stop_gap", "target_gap", "stop", "target", "trailing_gap", "trailing"]
 SizeEvent = Literal["volume_capped", "cash_limited", "too_small"]
 
 
@@ -71,6 +76,95 @@ def exit_levels(entry_ref: float, stop_loss: float | None, take_profit: float | 
             raise ValueError(f"take_profit must be > 0, got {take_profit!r}")
         target = ref * (1.0 + take_profit)
     return Levels(ref, stop, target)
+
+
+def dist_levels(
+    entry_ref: float,
+    stop_pct: float | None,
+    target_pct: float | None,
+    stop_dist: float | None,
+    target_dist: float | None,
+) -> Levels:
+    """Levels from a pct form (`exit_levels`) or a frozen price distance (raw $ in the basis
+    of the entry session): `stop = entry_ref − stop_dist`, `target = entry_ref + target_dist`.
+    A distance must be > 0; a stop distance ≥ `entry_ref` gives no stop (level ≤ 0 can never
+    be touched)."""
+    lv = exit_levels(entry_ref, stop_pct, target_pct)
+    stop, target = lv.stop, lv.target
+    if stop_dist is not None:
+        d = _positive("stop_dist", stop_dist)
+        stop = lv.entry_ref - d if lv.entry_ref - d > 0 else None
+    if target_dist is not None:
+        target = lv.entry_ref + _positive("target_dist", target_dist)
+    return Levels(lv.entry_ref, stop, target)
+
+
+@dataclass(frozen=True)
+class Trail:
+    """Trailing-stop state of a long position (raw prices, current split basis).
+
+    `peak` = max(entry_ref, highs of the sessions evaluated so far, i.e. entry..d−1 while
+    session d is being evaluated). Exactly one of `pct` (fraction) / `dist` (raw $) is set."""
+
+    peak: float
+    pct: float | None = None
+    dist: float | None = None
+
+    def __post_init__(self) -> None:
+        if (self.pct is None) == (self.dist is None):
+            raise ValueError("Trail needs exactly one of pct / dist")
+        _positive("peak", self.peak)
+        if self.pct is not None and not (0 < self.pct < 1):
+            raise ValueError(f"trail pct must be in (0, 1), got {self.pct!r}")
+        if self.dist is not None:
+            _positive("trail dist", self.dist)
+
+    @property
+    def level(self) -> float:
+        """`peak·(1 − pct)` or `peak − dist` (may be ≤ 0 for a huge distance: never touched)."""
+        if self.pct is not None:
+            return self.peak * (1.0 - self.pct)
+        return self.peak - self.dist  # type: ignore[operator]
+
+    def raised(self, high: float) -> Trail:
+        """State after the close of a session with this `high` (peak never falls)."""
+        return Trail(max(self.peak, high), self.pct, self.dist) if high > self.peak else self
+
+    def rescaled(self, ratio: float) -> Trail:
+        r = _positive("ratio", ratio)
+        return Trail(self.peak / r, self.pct, None if self.dist is None else self.dist / r)
+
+
+def effective_stop(stop: float | None, trail: Trail | None) -> tuple[float | None, bool]:
+    """`max(stop, trail level)` (long) and whether the trailing level is the binding one
+    (strictly above the fixed stop, or no fixed stop). A level ≤ 0 counts as no level."""
+    t = trail.level if trail is not None else None
+    if t is not None and t <= 0:
+        t = None
+    if t is None:
+        return stop, False
+    if stop is None or t > stop:
+        return t, True
+    return stop, False
+
+
+def evaluate_exit_bar_trailing(
+    o: float,
+    h: float,
+    low: float,
+    stop: float | None,
+    target: float | None,
+    trail: Trail | None,
+    is_entry_session: bool,
+) -> ExitHit | None:
+    """`evaluate_exit_bar` with the effective stop `max(stop, trail level)` (M2 §9.2): same
+    order and gap / same-bar rules; reason `trailing` / `trailing_gap` when the trailing level
+    is the binding one. With `trail=None` this is exactly `evaluate_exit_bar`."""
+    eff, trailing = effective_stop(stop, trail)
+    hit = evaluate_exit_bar(o, h, low, eff, target, is_entry_session)
+    if hit is not None and trailing and hit.reason in ("stop", "stop_gap"):
+        return ExitHit("trailing" if hit.reason == "stop" else "trailing_gap", hit.price)
+    return hit
 
 
 def rescale_for_split(levels: Levels, ratio: float) -> Levels:
@@ -144,6 +238,8 @@ def size_entry(
     cash: float,
     commission_fn: Callable[[int, float], float],
     cfg: EngineConfig,
+    *,
+    shares_wanted: int | None = None,
 ) -> tuple[int, tuple[SizeEvent, ...]]:
     """Shares to buy at `fill_price` (post-cost raw price) and the sizing events (§8.3).
 
@@ -154,13 +250,19 @@ def size_entry(
        ≤ cash` → `cash_limited`. `commission_fn(shares, notional) -> dollars` must be
        non-decreasing in shares (true for `costs.commission`).
     4. `shares < 1` → 0 with `too_small`.
-    Events appear in that order; excess is never filled later.
+    Events appear in that order; excess is never filled later. `shares_wanted` (risk sizing,
+    M2 §9.2) replaces step 1 by an explicit share count; `target_notional` is then ignored.
     """
     price = _positive("fill_price", fill_price)
     events: list[SizeEvent] = []
-    if not _known(target_notional) or target_notional <= 0:
+    if shares_wanted is not None:
+        if shares_wanted < 1:
+            return 0, ("too_small",)
+        shares = int(shares_wanted)
+    elif not _known(target_notional) or target_notional <= 0:
         return 0, ("too_small",)
-    shares = math.floor(target_notional / price)
+    else:
+        shares = math.floor(target_notional / price)
 
     if _known(adv_sh_raw) and adv_sh_raw > 0:  # type: ignore[operator]
         cap = math.floor(cfg.max_participation * adv_sh_raw)  # type: ignore[operator]

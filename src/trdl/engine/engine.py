@@ -19,19 +19,29 @@ Timeline per session d (strict order, §8):
    **D-044 suspects.** A held position whose sid has a bar on d with `suspect_ca` (a missed-
    split candidate) and whose entry fill session is < d is marked `suspect_corporate_action`
    (trade column; event of the same name), before any exit on d.
+   **D-050.** A continuation needs the successor's open within ±20 % of the last close
+   (after any split recorded between them); otherwise the position is closed on d via the
+   stale rule (`stale_<class>`, haircut) and flagged `rename_basis_mismatch`.
 1. **Corporate actions** from `SimInputs.actions` only (the events `bars.adjust` applied, D-034):
    splits, then dividends (on post-split shares). A renamed position also takes the old sid's
    actions dated d (identical (kind, value) pairs applied once).
-2. **Pending exits** (`time`, `rebalance_out`) fill at `open(d)` with sell costs; no bar →
-   stay pending.
+2. **Pending exits** (`time`, `rule_exit`, `rebalance_out`) fill at `open(d)` with sell
+   costs; no bar → stay pending.
 3. **Pending entries** fill at `open(d)` in rank order; no bar → `unfilled_no_bar`. Sizing per
    §8.3 (`fills.size_entry`); ADV in raw shares = `adv20_sh_sa·S` at the signal session times
    the split ratio effective on d (never mixes two adjustment bases).
-4. **Stop/target** for every position with a bar on d, incl. today's entries (§8.4).
+4. **Stop/target/trailing** for every position with a bar on d, incl. today's entries (§8.4,
+   M2 §9.2): effective stop = max(stop, trailing level), the trailing peak holds highs of
+   sessions entry..d−1 only; reasons `trailing` / `trailing_gap` when the trailing level
+   binds. Price-form levels come from distances frozen at the signal row, divided by the
+   split ratio effective at the fill session and rescaled by splits during the hold (D-019b).
 5. **Missing bars**: held sids without a bar → `Portfolio.check_missing` (delist/stale, §10),
    deferred while a D-032 successor may still start printing (≤ `SUCCESSOR_MAX_GAP` sessions).
 6. **Close**: `mark_bar` for held sids with a bar, equity row (raw closes; last close if no
-   bar), time-exit flags (`held ≥ max_hold`), then entries decided on the close of d →
+   bar), trailing peak raised by the high of d, time-exit flags (`held ≥ max_hold`, the
+   signal row's `max_hold` override frozen at entry), rule exits (`x` or `state_exit` on
+   the held rows + state columns → pending `rule_exit`), then entries decided on the close
+   of d →
    pending entries for d+1 (`target_notional` fixed from equity at close d):
    - *signal mode* (`rebalance: daily`, §9.1): rows of d with `e`, minus held/pending sids,
      sorted by (`score`, `sid`), capped by `max_new_per_day`, then by free slots
@@ -46,7 +56,11 @@ Timeline per session d (strict order, §8):
      new = `min(top_n, max_positions)` (also capped by `max_new_per_day`). Exits fill before
      entries at d+1 (step 2 before step 3). No entries between rebalances; continuing
      positions are not re-weighted.
-7. `finish`: open positions close at the last session's close (`end_of_period`); pending
+   Sizing (§3.4): fixed/equal fraction, target_vol (`size_frac` of the signal row), risk
+   (shares = floor(risk·equity(d)/stop distance at the fill)), all capped by `max_position`
+   (`position_capped`); a null/non-positive input skips the entry (`size_unavailable`).
+7. `finish`: open positions close at the last session's close (`end_of_period`); D-051: a
+   position with no bar on the last session is closed via the stale rule instead. Pending
    orders are dropped (counted).
 
 No lookahead: on session d the loop reads only the panel rows dated d (features are as of the
@@ -121,7 +135,10 @@ EXIT_REASONS: tuple[str, ...] = (
     "target_gap",
     "stop",
     "target",
+    "trailing_gap",
+    "trailing",
     "time",
+    "rule_exit",
     "rebalance_out",
     "end_of_period",
     "delist_<class>",
@@ -239,6 +256,11 @@ class PendingEntry:
     adv_sh_raw_signal: float | None  # adv20_sh_sa·S(t): raw shares in the basis of t (I-6)
     target_notional: float
     identity_uncertain: bool
+    equity_signal: float = 0.0  # equity at the signal close (risk sizing, max_position cap)
+    stop_dist: float | None = None  # frozen price distances, raw $ at the signal session
+    target_dist: float | None = None
+    trail_dist: float | None = None
+    max_hold: int | None = None  # per-row override at signal, else ExitSpec.max_hold
 
 
 @dataclass
@@ -360,59 +382,118 @@ def engine_strategy(strategy: StrategyLike) -> PanelStrategy:
 
 @dataclass(frozen=True)
 class Plan:
-    """Resolved static rules of a panel strategy that this engine version supports (long only;
-    pct stop/target, max_hold; fixed/equal sizing). Unsupported features raise
-    `EngineError` (exits-and-sizing exits/sizing, short-selling shorts) instead of being silently
-    ignored."""
+    """Resolved static rules of a panel strategy (long only; short-selling shorts raise
+    `EngineError`). Exits: pct or frozen price-distance stop/target/trailing, `max_hold`
+    (per-row override at signal), rule exits from `x` / `state_exit` (§9.2). Sizing: fixed /
+    equal (`fraction`), risk (`risk`), target_vol (per-row `size_frac`), all capped by
+    `max_position` (§3.4)."""
 
     stop_pct: float | None
     target_pct: float | None
     max_hold: int | None
-    fraction: float  # min(sizing fraction, max_position)
+    fraction: float | None  # fixed/equal: min(sizing fraction, max_position); else None
     max_positions: int
     rebalance: str
     top_n: int | None
     hold_rank: int | None
     max_new_per_day: int | None
     max_gross: float | None
+    trail_pct: float | None = None
+    uses_stop_dist: bool = False
+    uses_target_dist: bool = False
+    uses_trail_dist: bool = False
+    uses_x: bool = False
+    has_state_exit: bool = False
+    size_kind: str = "fixed"
+    risk: float | None = None
+    max_position: float = 1.0
+    raw_fraction: float | None = None  # fixed/equal fraction before the max_position cap
+
+    @property
+    def exits_v2(self) -> bool:
+        """Any exits-and-sizing feature in use (then trades carry `exit_levels_kind` /
+        `size_kind`)."""
+        return (
+            self.trail_pct is not None
+            or self.uses_stop_dist
+            or self.uses_target_dist
+            or self.uses_trail_dist
+            or self.uses_x
+            or self.has_state_exit
+            or self.size_kind in ("risk", "target_vol")
+        )
+
+    @property
+    def needs_dist(self) -> tuple[str, ...]:
+        """Panel distance columns read (frozen) from the signal row."""
+        return tuple(
+            c
+            for c, on in (
+                ("stop_dist", self.uses_stop_dist),
+                ("target_dist", self.uses_target_dist),
+                ("trail_dist", self.uses_trail_dist),
+            )
+            if on
+        )
+
+    def levels_kind(self) -> str | None:
+        """`exit_levels_kind` of this plan's trades (None unless `exits_v2`)."""
+        if not self.exits_v2:
+            return None
+        parts = []
+        for leg, pct, dist in (
+            ("stop", self.stop_pct, self.uses_stop_dist),
+            ("target", self.target_pct, self.uses_target_dist),
+            ("trail", self.trail_pct, self.uses_trail_dist),
+        ):
+            if pct is not None:
+                parts.append(f"{leg}=pct")
+            elif dist:
+                parts.append(f"{leg}=dist")
+        if self.max_hold is not None:
+            parts.append("max_hold")
+        if self.uses_x or self.has_state_exit:
+            parts.append("when")
+        return ";".join(parts) or "none"
 
     @classmethod
     def of(cls, strategy: PanelStrategy) -> Plan:
         ex, sz, pf = strategy.exit_spec(), strategy.sizing_spec(), strategy.portfolio_spec()
         if pf.direction != "long":
             raise EngineError("direction 'short' is not supported yet")
-        unsupported = [
-            n
-            for n, on in (
-                ("trail_pct", ex.trail_pct is not None),
-                ("uses_stop_dist", ex.uses_stop_dist),
-                ("uses_target_dist", ex.uses_target_dist),
-                ("uses_trail_dist", ex.uses_trail_dist),
-                ("uses_x", ex.uses_x),
-                ("has_state_exit", ex.has_state_exit),
-            )
-            if on
-        ]
-        if unsupported:
-            raise EngineError(f"exit features not supported yet: {unsupported}")
+        assert pf.max_position is not None
+        frac: float | None = None
         if sz.kind == "fixed":
             frac = sz.fraction
         elif sz.kind == "equal":
             frac = sz.fraction if sz.fraction is not None else 1.0 / pf.max_positions
-        else:
-            raise EngineError(f"sizing {sz.kind!r} not supported yet")
-        assert frac is not None and pf.max_position is not None
+        elif sz.kind == "risk" and ex.stop_pct is None and not ex.uses_stop_dist:
+            raise EngineError("sizing 'risk' needs an exit stop (pct or price distance)")
+        if ex.trail_pct is not None and not ex.trail_pct < 1:
+            raise EngineError(f"trailing pct must be < 1, got {ex.trail_pct!r}")
+        if ex.stop_pct is not None and not ex.stop_pct < 1:
+            raise EngineError(f"stop pct must be < 1, got {ex.stop_pct!r}")
         return cls(
             stop_pct=ex.stop_pct,
             target_pct=ex.target_pct,
             max_hold=ex.max_hold,
-            fraction=min(frac, pf.max_position),
+            fraction=None if frac is None else min(frac, pf.max_position),
             max_positions=pf.max_positions,
             rebalance=pf.rebalance,
             top_n=pf.top_n,
             hold_rank=pf.hold_rank,
             max_new_per_day=pf.max_new_per_day,
             max_gross=pf.max_gross,
+            trail_pct=ex.trail_pct,
+            uses_stop_dist=ex.uses_stop_dist,
+            uses_target_dist=ex.uses_target_dist,
+            uses_trail_dist=ex.uses_trail_dist,
+            uses_x=ex.uses_x,
+            has_state_exit=ex.has_state_exit,
+            size_kind=sz.kind,
+            risk=sz.risk,
+            max_position=pf.max_position,
+            raw_fraction=frac,
         )
 
 
@@ -431,12 +512,33 @@ def is_rebalance_session(prev: dt.date | None, d: dt.date, mode: str) -> bool:
     raise EngineError(f"unknown rebalance mode {mode!r}")
 
 
+SIGNAL_COLUMNS: tuple[str, ...] = (
+    "sid", "session", "c", "e", "score", "x",
+    "stop_dist", "target_dist", "trail_dist", "size_frac", "max_hold",
+)  # fmt: skip
+"""Panel columns kept per session for the loop (entries read the frozen distances,
+`size_frac` and the `max_hold` override from the signal row)."""
+
+STATE_COLUMNS: tuple[str, ...] = (
+    "gain",
+    "held",
+    "entry_price_adj",
+    "peak_close_adj",
+    "trough_close_adj",
+)
+"""Engine-supplied columns of the `held` frame passed to `state_exit` (M2 §8.3)."""
+
+
 def prepare_panel(
-    strategy: PanelStrategy, inputs: SimInputs
+    strategy: PanelStrategy, inputs: SimInputs, plan: Plan | None = None
 ) -> tuple[dict[dt.date, pl.DataFrame], Counter[str]]:
     """Call `prepare` ONCE on the chunk frame (warm-up + own sessions), check the §8.1
-    contract, and return the signalling rows (`c | e | x`) of the own sessions by session,
-    plus the universe exclusion counts of the own sessions."""
+    contract, and return the panel rows of the own sessions by session (`SIGNAL_COLUMNS`),
+    plus the universe exclusion counts of the own sessions.
+
+    Rows kept: `c | e | x` — or, when the plan has a stateful exit, every row (held sids need
+    their row on every session) together with the strategy's `_st_*` state-input columns,
+    obtained from `prepare_with_state` when the strategy has it."""
     if not inputs.sessions:
         return {}, Counter()
     frame = inputs.strategy_frame()
@@ -446,8 +548,19 @@ def prepare_panel(
         sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
         first_signal_session=inputs.sessions[0],
     )
-    panel = strategy.prepare(frame, ctx)
-    validate_panel(panel, frame, ctx)
+    stateful = plan is not None and plan.has_state_exit
+    with_state = getattr(strategy, "prepare_with_state", None) if stateful else None
+    if with_state is not None:
+        full = with_state(frame, ctx)
+        st_cols = [c for c in full.columns if c.startswith("_st_")]
+        panel = full.select(list(PANEL_COLUMNS))
+        validate_panel(panel, frame, ctx)
+        panel = panel.hstack(full.select(st_cols)) if st_cols else panel
+        del full
+    else:
+        st_cols = []
+        panel = strategy.prepare(frame, ctx)
+        validate_panel(panel, frame, ctx)
     del frame
     own = panel.filter(pl.col("session") >= inputs.sessions[0])
     if isinstance(strategy, M1PanelAdapter):
@@ -455,9 +568,9 @@ def prepare_panel(
     else:
         vc = own.get_column("u_excl").drop_nulls().value_counts()
         excluded = Counter({str(k): int(v) for k, v in vc.iter_rows()})
-    rows = own.filter(pl.col("c") | pl.col("e") | pl.col("x")).select(
-        "sid", "session", "c", "e", "score", "x"
-    )
+    if not stateful:
+        own = own.filter(pl.col("c") | pl.col("e") | pl.col("x"))
+    rows = own.select(*SIGNAL_COLUMNS, *st_cols)
     parts = {
         k[0]: v for k, v in rows.partition_by("session", as_dict=True, maintain_order=True).items()
     }
@@ -546,7 +659,7 @@ def simulate(
     pf = state.portfolio
     pstrat = engine_strategy(strategy)
     plan = Plan.of(pstrat)
-    sig_parts, excluded = prepare_panel(pstrat, inputs)
+    sig_parts, excluded = prepare_panel(pstrat, inputs, plan)
     state.exclusions.update(excluded)
     prev = state.last_session or (inputs.warmup[-1] if inputs.warmup else None)
     acts = _actions_by_session(inputs.actions)
@@ -579,6 +692,13 @@ def simulate(
                 f"last_close={pos.last_close!r}@{pos.last_bar_session} "
                 f"successor_open={r['open']!r}"
             )
+            if not rename_basis_ok(pos.last_close, float(r["open"]), acts_d, sid, new):
+                # D-050: no continuation across a price-basis break; stale rule instead
+                _engine_event(pf, d, sid, pos.ticker_last, "rename_basis_mismatch", detail)
+                pf.close_stale(sid, d, i, rename_basis_mismatch=True)
+                state.exit_reasons.pop(sid, None)
+                state.counters["rename_basis_mismatch"] += 1
+                continue
             pf.rename(sid, new, d, detail)
             if sid in state.exit_reasons:
                 state.exit_reasons[new] = state.exit_reasons.pop(sid)
@@ -644,12 +764,13 @@ def simulate(
             if r is None:
                 continue
             pos = pf.positions[sid]
-            hit = fills.evaluate_exit_bar(
+            hit = fills.evaluate_exit_bar_trailing(
                 float(r["open"]),
                 float(r["high"]),
                 float(r["low"]),
                 pos.levels.stop,
                 pos.levels.target,
+                pos.trail,
                 is_entry_session=pos.entry_session == d,
             )
             if hit is not None:
@@ -690,12 +811,18 @@ def simulate(
                     mdv20_usd=_num(r["mdv20_usd"]),
                     adv_sh_raw=_adv_raw(r),
                 )
+                pf.raise_trail(sid, float(r["high"]))
         state.equity.append(pf.mark_equity(d))
-        if plan.max_hold is not None:
-            for sid in pf.held_sids():
-                pos = pf.positions[sid]
-                if pos.exit_signal_session is None and i - pos.entry_sidx >= plan.max_hold:
-                    pf.set_exit_pending(sid, d)
+        for sid in pf.held_sids():
+            pos = pf.positions[sid]
+            if (
+                pos.exit_signal_session is None
+                and pos.max_hold is not None
+                and i - pos.entry_sidx >= pos.max_hold
+            ):
+                pf.set_exit_pending(sid, d)
+        if plan.uses_x or plan.has_state_exit:
+            _rule_exits(state, pstrat, plan, sig_parts.get(d), rows, d, i)
         for sid in [s for s in state.exit_reasons if s not in pf.positions]:
             del state.exit_reasons[sid]  # closed otherwise (stop, delisting, …)
         if day.height and is_rebalance_session(prev, d, plan.rebalance):
@@ -733,18 +860,41 @@ def _fill_entry(
     ratio = math.prod(v for k, v in acts if k == "split")  # split effective on the fill day
     adv = None if pe.adv_sh_raw_signal is None else pe.adv_sh_raw_signal * ratio
     cap = math.floor(cfg.max_participation * adv) if adv is not None and adv > 0 else 0
-    n0 = max(0, min(math.floor(pe.target_notional / ref), cap))
+    # D-019b: frozen distances (raw $ at the signal session) into the fill session's basis
+    sd, td, trd = (None if x is None else x / ratio for x in (pe.stop_dist, pe.target_dist,
+                                                               pe.trail_dist))  # fmt: skip
+    want: int | None = None
+    capped = False
+    if plan.size_kind == "risk":
+        assert plan.risk is not None
+        dist = sd if sd is not None else ref * plan.stop_pct  # type: ignore[operator]
+        want = math.floor(plan.risk * pe.equity_signal / dist)
+        n0 = max(0, min(want, math.floor(plan.max_position * pe.equity_signal / ref), cap))
+    else:
+        n0 = max(0, min(math.floor(pe.target_notional / ref), cap))
     cb0 = costs.cost_bps(ref, pe.mdv20_usd, n0, adv, cfg)
     fill0 = costs.fill_price(ref, "buy", cb0.total)
+    if want is not None:
+        pos_cap = math.floor(plan.max_position * pe.equity_signal / fill0)
+        if want > pos_cap:
+            want, capped = pos_cap, True
 
     def comm(n: int, notional: float) -> float:
         return costs.commission(n, notional, "buy", cfg).total
 
-    shares, evs = fills.size_entry(pe.target_notional, fill0, adv, pf.cash, comm, cfg)
+    shares, evs = fills.size_entry(
+        pe.target_notional, fill0, adv, pf.cash, comm, cfg, shares_wanted=want
+    )
     detail = (
         f"target_notional={pe.target_notional!r} open={ref!r} adv_sh_raw={adv!r} "
         f"cash={pf.cash!r} shares={shares}"
     )
+    if want is not None:
+        detail += f" risk_shares={want}"
+    if capped:
+        state.counters["position_capped"] += 1
+        _engine_event(pf, d, pe.sid, r["ticker"], "position_capped",
+                      f"max_position={plan.max_position!r} {detail}")  # fmt: skip
     for e in evs:
         _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
     if shares < 1:
@@ -757,6 +907,14 @@ def _fill_entry(
     if shares * fill + commission > pf.cash:  # pragma: no cover - guarded by monotonicity
         cb, fill = cb0, fill0
         commission = comm(shares, shares * fill)
+    levels = None
+    if sd is not None or td is not None:
+        levels = fills.dist_levels(ref, plan.stop_pct, plan.target_pct, sd, td)
+    trail = None
+    if plan.trail_pct is not None:
+        trail = fills.Trail(ref, pct=plan.trail_pct)
+    elif trd is not None:
+        trail = fills.Trail(ref, dist=trd)
     pos = pf.open_position(
         sid=pe.sid,
         ticker=r["ticker"],
@@ -775,6 +933,11 @@ def _fill_entry(
         take_profit=plan.target_pct,
         identity_uncertain=pe.identity_uncertain,
         signal_src=pe.signal_src,
+        levels=levels,
+        trail=trail,
+        max_hold=pe.max_hold,
+        exit_levels_kind=plan.levels_kind(),
+        size_kind=plan.size_kind if plan.exits_v2 else None,
     )
     pos.last_mdv20_usd = pe.mdv20_usd  # latest known at the previous close
     pos.last_adv_sh_raw = adv
@@ -807,7 +970,7 @@ def _signal_mode(
             sig = eligible.head(plan.max_new_per_day)
     chosen, dropped = select_entries(sig, pf.held_sids(), (), plan.max_positions)
     state.counters["signals_dropped_for_slots"] += dropped
-    _queue_entries(state, inputs, chosen, day, d, plan)
+    _queue_entries(state, inputs, chosen, sig_d, day, d, plan)
 
 
 def _rebalance(
@@ -844,40 +1007,80 @@ def _rebalance(
     eligible = cand.filter(~pl.col("sid").is_in(sorted(held)))
     chosen = eligible.head(max(0, n_new))
     state.counters["signals_dropped_for_slots"] += eligible.height - chosen.height
-    _queue_entries(state, inputs, chosen, day, d, plan)
+    _queue_entries(state, inputs, chosen, sig_d, day, d, plan)
 
 
 _EMPTY_SIG = pl.DataFrame(schema={"sid": pl.Utf8, "score": pl.Float64})
+
+
+def _signal_target(plan: Plan, row: Mapping[str, Any], eq: float) -> tuple[float | None, str, bool]:
+    """Target notional at the signal close (§3.4, §9.1, §9.2) → (target or None when a sizing /
+    exit input is unavailable, detail, capped by `max_position`).
+
+    fixed / equal: `fraction·equity` (fraction already capped). target_vol: `min(size_frac,
+    max_position)·equity`. risk: shares are fixed at the fill (`_fill_entry`); the target here
+    is only the estimate used by `max_gross`: `min(risk·equity·close/dist, max_position·equity)`
+    with `dist` = frozen stop distance or `stop_pct·close`. A needed distance / `size_frac`
+    that is null or non-positive → None (entry skipped, `size_unavailable`)."""
+    for c in plan.needs_dist:
+        v = _num(row.get(c))
+        if v is None or v <= 0:
+            return None, f"{c}={row.get(c)!r}", False
+    if plan.size_kind in ("fixed", "equal"):
+        assert plan.fraction is not None and plan.raw_fraction is not None
+        return plan.fraction * eq, "", plan.raw_fraction > plan.max_position
+    if plan.size_kind == "target_vol":
+        f = _num(row.get("size_frac"))
+        if f is None or f <= 0:
+            return None, f"size_frac={row.get('size_frac')!r}", False
+        return min(f, plan.max_position) * eq, f"size_frac={f!r}", f > plan.max_position
+    assert plan.risk is not None
+    close = float(row["close"])
+    dist = _num(row.get("stop_dist")) if plan.uses_stop_dist else close * plan.stop_pct  # type: ignore[operator]
+    assert dist is not None
+    est = plan.risk * eq * close / dist
+    cap = plan.max_position * eq
+    return min(est, cap), f"risk_estimate={est!r}", False
 
 
 def _queue_entries(
     state: SimState,
     inputs: SimInputs,
     chosen: pl.DataFrame,
+    sig_d: pl.DataFrame | None,
     day: pl.DataFrame,
     d: dt.date,
     plan: Plan,
 ) -> None:
-    """Pending entries for d+1 from `chosen` (sid, score in rank order). `target_notional` =
-    `fraction · equity(d)` (fraction already capped by `max_position`); with `max_gross`,
-    entries that would lift Σ value (held positions not exiting + queued targets) above
-    `max_gross · equity(d)` are dropped (event `gross_limited`)."""
+    """Pending entries for d+1 from `chosen` (sid, score in rank order). `target_notional` per
+    `_signal_target` (sizing form, capped by `max_position`; event `position_capped`); with
+    `max_gross`, entries that would lift Σ value (held positions not exiting + queued
+    targets) above `max_gross · equity(d)` are dropped (event `gross_limited`). Frozen exit
+    distances and the `max_hold` override are taken from the signal row."""
     if chosen.height == 0:
         return
     pf = state.portfolio
     eq = pf.equity()
-    target = plan.fraction * eq
     gross = math.fsum(
         abs(p.shares * p.last_close) for p in pf.positions.values() if p.exit_signal_session is None
     )
     limit = None if plan.max_gross is None else plan.max_gross * eq * (1.0 + 1e-9)
-    info = (
-        chosen.select("sid", "score")
-        .with_row_index("rank")
-        .join(day.drop("score", strict=False), on="sid", how="left")
-        .sort("rank")
-    )
+    extra = [c for c in SIGNAL_COLUMNS[6:] if sig_d is not None and c in sig_d.columns]
+    info = chosen.select("sid", "score").with_row_index("rank")
+    if extra:
+        assert sig_d is not None
+        info = info.join(sig_d.select("sid", *extra), on="sid", how="left")
+    info = info.join(day.drop("score", *extra, strict=False), on="sid", how="left").sort("rank")
     for r in info.iter_rows(named=True):
+        target, why, capped = _signal_target(plan, r, eq)
+        if target is None:
+            _engine_event(pf, d, r["sid"], r["ticker"], "size_unavailable", why)
+            state.counters["size_unavailable"] += 1
+            continue
+        if capped:
+            _engine_event(pf, d, r["sid"], r["ticker"], "position_capped",
+                          f"max_position={plan.max_position!r} {why}".strip())  # fmt: skip
+            state.counters["position_capped"] += 1
         if limit is not None and gross + target > limit:
             _engine_event(
                 pf, d, r["sid"], r["ticker"], "gross_limited",
@@ -886,6 +1089,7 @@ def _queue_entries(
             state.counters["gross_limited"] += 1
             continue
         gross += target
+        mh = r.get("max_hold")
         state.pending.append(
             PendingEntry(
                 rank=int(r["rank"]),
@@ -900,13 +1104,107 @@ def _queue_entries(
                 adv_sh_raw_signal=_adv_raw(r),
                 target_notional=target,
                 identity_uncertain=r["sid"] in inputs.uncertain_sids,
+                equity_signal=eq,
+                stop_dist=_num(r.get("stop_dist")) if plan.uses_stop_dist else None,
+                target_dist=_num(r.get("target_dist")) if plan.uses_target_dist else None,
+                trail_dist=_num(r.get("trail_dist")) if plan.uses_trail_dist else None,
+                max_hold=int(mh) if mh is not None else plan.max_hold,
             )
         )
 
 
+RENAME_BASIS_TOL = 0.20
+"""D-050: a rename continues only if successor open / (last close ÷ splits between) ∈ 1 ± 20 %."""
+
+
+def rename_basis_ok(
+    last_close: float,
+    successor_open: float,
+    acts_d: Mapping[str, Sequence[tuple[str, float]]],
+    old: str,
+    new: str,
+) -> bool:
+    """D-050 check on the rename session d. `last_close` is already in the current basis
+    (splits of the old sid on sessions without a bar were applied by `apply_split`); splits
+    recorded on d itself for the old or the new sid (identical pairs once, as step 1 applies
+    them) are applied here."""
+    old_a = list(acts_d.get(old, ()))
+    evs = old_a + [e for e in acts_d.get(new, ()) if e not in old_a]
+    ratio = math.prod(v for k, v in evs if k == "split")
+    expected = last_close / ratio
+    return expected > 0 and abs(successor_open / expected - 1.0) <= RENAME_BASIS_TOL + 1e-12
+
+
+def _rule_exits(
+    state: SimState,
+    strategy: PanelStrategy,
+    plan: Plan,
+    sig_d: pl.DataFrame | None,
+    rows: Mapping[str, Mapping[str, Any]],
+    d: dt.date,
+    i: int,
+) -> None:
+    """§9.2 close exits: a held position with a bar on d and no pending exit gets a pending
+    `rule_exit` (fills at the next open) if its panel row has `x`, or if `state_exit(held)`
+    is true. `held` = panel rows (incl. `_st_*`) of those positions + `STATE_COLUMNS`:
+    `gain = close/entry_ref − 1` (raw, current basis), `held` = sessions since entry,
+    `entry_price_adj`, `peak_close_adj`, `trough_close_adj` = raw values ÷ k(d),
+    k(d) = close/close_tr (adjusted space of d, §8.3)."""
+    pf = state.portfolio
+    cand = [s for s in pf.held_sids() if s in rows and pf.positions[s].exit_signal_session is None]
+    if not cand or sig_d is None:
+        return
+    sub = sig_d.filter(pl.col("sid").is_in(cand)).sort("sid")
+    hits: dict[str, str] = {}
+    if plan.uses_x:
+        for s in sub.filter(pl.col("x"))["sid"].to_list():
+            hits[s] = "x"
+    if plan.has_state_exit and sub.height:
+        recs = []
+        for s in sub["sid"].to_list():
+            pos, r = pf.positions[s], rows[s]
+            close, ctr = _num(r.get("close")), _num(r.get("close_tr"))
+            k = close / ctr if close is not None and ctr is not None and ctr > 0 else None
+            ref = pos.levels.entry_ref
+
+            def adj(x: float | None, k: float | None = k) -> float | None:
+                return None if x is None or k is None or k <= 0 else x / k
+
+            recs.append((s, None if close is None else close / ref - 1.0, i - pos.entry_sidx,
+                         adj(ref), adj(pos.peak_close), adj(pos.trough_close)))  # fmt: skip
+        st = pl.DataFrame(
+            recs,
+            schema={"sid": pl.Utf8, "gain": pl.Float64, "held": pl.Int64,
+                    "entry_price_adj": pl.Float64, "peak_close_adj": pl.Float64,
+                    "trough_close_adj": pl.Float64},
+            orient="row",
+        )  # fmt: skip
+        held = sub.drop([c for c in STATE_COLUMNS if c in sub.columns]).join(
+            st, on="sid", how="left", maintain_order="left"
+        )
+        out = strategy.state_exit(held)
+        if out is not None:
+            flags = out.fill_null(False).cast(pl.Boolean).to_list()
+            if len(flags) != held.height:
+                raise EngineError(f"state_exit returned {len(flags)} rows for {held.height}")
+            for s, f in zip(held["sid"].to_list(), flags, strict=True):
+                if f and s not in hits:
+                    hits[s] = "state"
+    for s in sorted(hits):
+        pf.set_exit_pending(s, d)
+        state.exit_reasons[s] = "rule_exit"
+        state.counters["rule_exit_signals"] += 1
+        _engine_event(pf, d, s, pf.positions[s].ticker_last, "rule_exit", hits[s])
+
+
 def finish(state: SimState) -> SimState:
     """§8.7: close every open position at the last session's close (`end_of_period`, sell
-    costs from the latest liquidity) and drop pending orders (counted)."""
+    costs from the latest liquidity) and drop pending orders (counted).
+
+    D-051: a position with no bar on the final session (stopped printing, waiting for a
+    D-032 successor, …) is closed via the stale rule instead — `stale_<class>` at
+    `last_close·(1 − haircut)`, event `end_of_period_stale` — never at the full last close.
+    `finish` is also the walk-forward fold end, so the same rule applies there."""
     if state.finished:
         return state
     d = state.last_session
@@ -915,6 +1213,12 @@ def finish(state: SimState) -> SimState:
         i = state.sidx_of[d]
         for sid in pf.held_sids():
             pos = pf.positions[sid]
+            if pos.last_bar_session < d:
+                _engine_event(pf, d, sid, pos.ticker_last, "end_of_period_stale",
+                              f"last_bar={pos.last_bar_session}")  # fmt: skip
+                pf.close_stale(sid, d, i)
+                state.counters["end_of_period_stale"] += 1
+                continue
             pf.close_position(
                 sid,
                 exit_session=d,

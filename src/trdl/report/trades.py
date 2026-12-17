@@ -10,6 +10,10 @@ Invariants:
   are written with `repr` (shortest round-trip), dates ISO, `None` as empty, bools
   `true`/`false`; rows keep the input order (trade_id order). Output depends only on the
   input → usable for `results_hash`.
+- exits-and-sizing / D-050 extras `EXTRA_COLUMNS` (`exit_levels_kind, trail_level_raw, size_kind,
+  rename_basis_mismatch`) are appended ONLY when some trade uses them (`uses_extras`): runs
+  with M1 exits/sizing and no D-050 close keep byte-identical `trades.csv` (and
+  `results_hash`). The choice depends only on the trades, so it stays deterministic.
 - Markdown rounds floats to 4 dp at render time only; nothing is rounded in the CSV.
 - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
 - Writers go through `atomic_write_bytes`, so nothing is ever written under `raw_root`.
@@ -73,6 +77,13 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "signal_src",
     "suspect_corporate_action",  # D-044
 )
+EXTRA_COLUMNS: tuple[str, ...] = (
+    "exit_levels_kind",
+    "trail_level_raw",
+    "size_kind",
+    "rename_basis_mismatch",  # D-050
+)
+"""Columns, written after `TRADE_COLUMNS` only when `uses_extras(trades)`."""
 SPEC_COLUMNS: tuple[str, ...] = TRADE_COLUMNS[: TRADE_COLUMNS.index("identity_uncertain") + 1]
 """The §12 columns, in spec order (a prefix of `TRADE_COLUMNS`)."""
 
@@ -121,6 +132,12 @@ def exit_basis(reason: str) -> str:
         return "open of exit session (gapped through the level); check column `open`"
     if reason == "stop":
         return "stop level hit intraday; check `low` <= stop_level_raw and `open` > stop"
+    if reason in ("trailing_gap",):
+        return "open of exit session (gapped through the trailing level); check column `open`"
+    if reason == "trailing":
+        return "trailing level hit intraday; check `low` <= trail_level_raw and `open` > it"
+    if reason == "rule_exit":
+        return "open of exit session (rule exit signalled at prior close); check column `open`"
     if reason == "target":
         return "target level hit intraday; check `high` >= target_level_raw and `open` < target"
     if reason.startswith("time"):
@@ -181,17 +198,31 @@ def fmt(v: object, dp: int = 4) -> str:
     return str(v).replace("|", "\\|")
 
 
-def trade_row(trade: TradeRecord) -> list[object]:
-    return [getattr(trade, c) for c in TRADE_COLUMNS]
+def uses_extras(trades: Iterable[TradeRecord]) -> bool:
+    """True iff some trade has an exits-and-sizing exit/sizing kind or the D-050 flag."""
+    return any(
+        t.exit_levels_kind is not None or t.size_kind is not None or t.rename_basis_mismatch
+        for t in trades
+    )
+
+
+def trade_columns(trades: Sequence[TradeRecord]) -> tuple[str, ...]:
+    """`TRADE_COLUMNS`, plus `EXTRA_COLUMNS` when `uses_extras(trades)`."""
+    return TRADE_COLUMNS + EXTRA_COLUMNS if uses_extras(trades) else TRADE_COLUMNS
+
+
+def trade_row(trade: TradeRecord, columns: Sequence[str] = TRADE_COLUMNS) -> list[object]:
+    return [getattr(trade, c) for c in columns]
 
 
 def trades_csv_bytes(trades: Sequence[TradeRecord]) -> bytes:
     """Canonical `trades.csv` bytes (header + one row per trade, input order)."""
+    cols = trade_columns(trades)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
-    w.writerow(TRADE_COLUMNS)
+    w.writerow(cols)
     for t in trades:
-        w.writerow([_csv_cell(v) for v in trade_row(t)])
+        w.writerow([_csv_cell(v) for v in trade_row(t, cols)])
     return buf.getvalue().encode("utf-8")
 
 
@@ -251,6 +282,22 @@ def _check_card(
             else []
         ),
         *([f"  renamed: entered as `{t.renamed_from}`"] if t.renamed_from else []),
+        *(
+            [
+                "  D-050: successor's first open not within ±20 % of the last close — closed "
+                "via the stale rule instead of a rename continuation"
+            ]
+            if t.rename_basis_mismatch
+            else []
+        ),
+        *(
+            [
+                f"  exit legs: {t.exit_levels_kind or '—'}; trailing level "
+                f"{fmt(t.trail_level_raw)}; sizing {t.size_kind or '—'}"
+            ]
+            if t.exit_levels_kind is not None or t.size_kind is not None
+            else []
+        ),
         f"  `{grep_hint(t.exit_src, t.ticker_exit, roots)}`",
         f"- **Costs total:** ${fmt(total_costs)}",
         f"- **During hold** ({t.holding_sessions} sessions): split ratio "
@@ -276,6 +323,7 @@ def trades_markdown(
     check card per trade (tickers as of dates, raw files + grep commands, cost breakdown,
     exit basis, split/dividend events during the hold)."""
     shown = list(trades[:limit])
+    cols = trade_columns(trades)
     out = ["# Trades", ""]
     if not trades:
         return "\n".join([*out, "No trades.", ""])
@@ -284,10 +332,10 @@ def trades_markdown(
     out += [
         f"All prices are raw (as traded in the day flat files). Raw file columns: `{RAW_HEADER}`.",
         "",
-        "| " + " | ".join(TRADE_COLUMNS) + " |",
-        "|" + "---|" * len(TRADE_COLUMNS),
+        "| " + " | ".join(cols) + " |",
+        "|" + "---|" * len(cols),
     ]
-    out += ["| " + " | ".join(fmt(v) for v in trade_row(t)) + " |" for t in shown]
+    out += ["| " + " | ".join(fmt(v) for v in trade_row(t, cols)) + " |" for t in shown]
     out += ["", "## Check sheet", ""]
     for t in shown:
         out += _check_card(t, events, roots)

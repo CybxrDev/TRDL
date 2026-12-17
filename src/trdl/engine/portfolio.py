@@ -10,6 +10,11 @@ Invariants:
   the fractional share (economically equal to cash in lieu at the split-adjusted price).
 - Dividends are credited to cash on the ex-date on the shares held after any same-day split
   (§8.1, D-012); they never move exit levels (D-019c) but count in `net_pnl`.
+- Trailing state, frozen distances and the peak/trough closes (M2 §9.2, §8.3) are raw prices
+  in the current basis too and are rescaled by `apply_split` like the levels.
+- Forced closes without a bar (`close_stale`): stale/delist rule (§10), D-050 rename basis
+  mismatch, D-051 period/fold end without a bar on the final session — always at
+  `last_close·(1 − haircut)`, never at the full last close.
 - No lookahead: the portfolio only sees what the caller passes for session d. Exit costs use
   the liquidity values the caller supplies (latest known at/before the previous close);
   delisting/stale exits use the last values recorded by `mark_bar`.
@@ -26,7 +31,7 @@ from pathlib import Path
 
 from trdl.config import EngineConfig
 from trdl.engine import costs
-from trdl.engine.fills import Levels, exit_levels, rescale_for_split
+from trdl.engine.fills import Levels, Trail, exit_levels, rescale_for_split
 
 DELIST_CLASSES = ("cash_buyout", "stock_merger", "failure")
 """Classes allowed in the hand-curated CSV; anything not listed there is `unknown`."""
@@ -100,6 +105,13 @@ class Position:
     split_since_last_bar: float = 1.0  # product of split ratios applied after the last bar
     renamed_from: str | None = None  # entry sid if the position continued under a successor
     suspect_corporate_action: bool = False  # D-044: held across a missed-split candidate
+    trail: Trail | None = None  # M2 §9.2 trailing stop state (current raw basis)
+    max_hold: int | None = None  # sessions; frozen at signal (row override or ExitSpec)
+    peak_close: float | None = None  # max raw close since entry incl. entry session (§8.3)
+    trough_close: float | None = None  # min raw close since entry incl. entry session
+    exit_levels_kind: str | None = None  # exits-and-sizing report: e.g. "stop=dist;trail=pct"
+    size_kind: str | None = None  # exits-and-sizing report: fixed / equal / risk / target_vol
+    rename_basis_mismatch: bool = False  # D-050
 
     @property
     def cost_basis(self) -> float:
@@ -175,6 +187,16 @@ class TradeRecord:
     suspect_corporate_action: bool = False
     """D-044: held across a missed-split candidate session d (entry fill session < d ≤ exit
     session) of its sid; P&L may be wrong because the split was never applied."""
+    exit_levels_kind: str | None = None
+    """Kinds of the exit legs (`stop=pct;target=dist;trail=pct;when`); None for runs
+    using only M1 exits (pct stop/target, max_hold) and fixed sizing."""
+    trail_level_raw: float | None = None
+    """Trailing level at the exit, raw basis of the exit session (None: no trailing)."""
+    size_kind: str | None = None
+    """Sizing form (fixed / equal / risk / target_vol); None like `exit_levels_kind`."""
+    rename_basis_mismatch: bool = False
+    """D-050: the successor's first open was not within ±20 % of the last close (after any
+    split between them), so the position was closed via the stale rule, not continued."""
 
 
 @dataclass(frozen=True)
@@ -254,10 +276,16 @@ class Portfolio:
         take_profit: float | None,
         identity_uncertain: bool = False,
         signal_src: str | None = None,
+        levels: Levels | None = None,
+        trail: Trail | None = None,
+        max_hold: int | None = None,
+        exit_levels_kind: str | None = None,
+        size_kind: str | None = None,
     ) -> Position:
         """Book a filled entry: debit `shares·entry_fill + entry_commission` (must be ≤ cash).
 
-        Levels are anchored at `entry_open_raw` (pre-cost raw open, D-019b). The position is
+        Levels are anchored at `entry_open_raw` (pre-cost raw open, D-019b); `levels` (e.g.
+        frozen price distances, `fills.dist_levels`) replaces the pct levels. The position is
         marked at `entry_open_raw` until the caller's `mark_bar` for the session.
         """
         if sid in self.positions:
@@ -283,12 +311,16 @@ class Portfolio:
             entry_commission=entry_commission,
             entry_src=entry_src,
             identity_uncertain=identity_uncertain,
-            levels=exit_levels(entry_open_raw, stop_loss, take_profit),
+            levels=levels or exit_levels(entry_open_raw, stop_loss, take_profit),
             shares=float(shares),
             last_close=entry_open_raw,
             last_bar_session=entry_session,
             last_src=entry_src,
             signal_src=signal_src,
+            trail=trail,
+            max_hold=max_hold,
+            exit_levels_kind=exit_levels_kind,
+            size_kind=size_kind,
         )
         self.positions[sid] = pos
         return pos
@@ -303,6 +335,12 @@ class Portfolio:
         if not ratio > 0:
             raise ValueError(f"split ratio must be > 0, got {ratio!r}")
         pos.levels = rescale_for_split(pos.levels, ratio)
+        if pos.trail is not None:
+            pos.trail = pos.trail.rescaled(ratio)
+        if pos.peak_close is not None:
+            pos.peak_close /= ratio
+        if pos.trough_close is not None:
+            pos.trough_close /= ratio
         pos.shares *= ratio
         pos.last_close /= ratio
         pos.split_ratio_during_hold *= ratio
@@ -347,6 +385,10 @@ class Portfolio:
             raise ValueError(f"close_raw must be > 0, got {close_raw!r}")
         pos.last_close = close_raw
         pos.last_close_file = close_raw
+        pos.peak_close = close_raw if pos.peak_close is None else max(pos.peak_close, close_raw)
+        pos.trough_close = (
+            close_raw if pos.trough_close is None else min(pos.trough_close, close_raw)
+        )
         pos.split_since_last_bar = 1.0
         pos.last_bar_session = session
         pos.last_src = src
@@ -357,6 +399,13 @@ class Portfolio:
             pos.last_mdv20_usd = mdv20_usd
         if adv_sh_raw is not None:
             pos.last_adv_sh_raw = adv_sh_raw
+
+    def raise_trail(self, sid: str, high_raw: float) -> None:
+        """Close of a session with a bar: the trailing peak takes that bar's high, so it is
+        used from the NEXT session on (M2 §9.2: highs through d−1 only)."""
+        pos = self.positions.get(sid)
+        if pos is not None and pos.trail is not None:
+            pos.trail = pos.trail.raised(high_raw)
 
     def positions_value(self) -> float:
         return sum(
@@ -405,6 +454,7 @@ class Portfolio:
         adv_sh_raw: float | None,
         delist_class: str | None = None,
         haircut: float | None = None,
+        rename_basis_mismatch: bool = False,
     ) -> TradeRecord:
         """Sell the whole position at raw reference `exit_ref_raw` with sell costs (§7).
 
@@ -496,6 +546,10 @@ class Portfolio:
             split_basis_note=note,
             renamed_from=pos.renamed_from,
             suspect_corporate_action=pos.suspect_corporate_action,
+            exit_levels_kind=pos.exit_levels_kind,
+            trail_level_raw=None if pos.trail is None else pos.trail.level,
+            size_kind=pos.size_kind,
+            rename_basis_mismatch=rename_basis_mismatch or pos.rename_basis_mismatch,
         )
         self._next_trade_id += 1
         self.trades.append(rec)
@@ -532,6 +586,24 @@ class Portfolio:
             kind = "stale"
         else:
             return None
+        return self.close_stale(sid, session, sidx, kind)
+
+    def close_stale(
+        self,
+        sid: str,
+        session: dt.date,
+        sidx: int,
+        kind: str = "stale",
+        *,
+        rename_basis_mismatch: bool = False,
+    ) -> TradeRecord:
+        """Forced close without a bar on `session` (§10, D-019d): reason `<kind>_<class>`,
+        exit ref = `last_close · (1 − haircut(class))` in the current raw basis (class
+        `unknown` unless the hand-curated file classifies the sid), sell costs from the last
+        recorded liquidity, `exit_src` = src of the last bar. Used by `check_missing`, D-050
+        (rename basis mismatch) and D-051 (period/fold end without a bar on the last session).
+        """
+        pos = self.positions[sid]
         cls = self.delist_class(sid)
         haircut = self.cfg.delist_haircut(cls)
         return self.close_position(
@@ -545,4 +617,5 @@ class Portfolio:
             adv_sh_raw=pos.last_adv_sh_raw,
             delist_class=cls,
             haircut=haircut,
+            rename_basis_mismatch=rename_basis_mismatch,
         )

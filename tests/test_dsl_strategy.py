@@ -130,8 +130,7 @@ def test_warmup_sessions_and_validate() -> None:
     with pytest.raises(ValueError, match="warmup_sessions"):
         s.validate(EngineConfig(feature_max_span_sessions=60))
     gap = load_rule(rule("gap < -2%"))
-    with pytest.raises(ValueError, match="open_sa"):
-        gap.validate(CFG)
+    gap.validate(CFG)  # exits-and-sizing: the engine frame carries open_sa/high_sa/low_sa/volume_sa
 
 
 # --------------------------------------------------------------------------------------------
