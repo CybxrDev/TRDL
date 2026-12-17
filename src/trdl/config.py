@@ -11,6 +11,7 @@ Invariants:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,6 +20,10 @@ from typing import Any
 from dotenv import dotenv_values
 
 DEFAULT_SEC_USER_AGENT = "TRDL-research-bot example@example.com"
+SEC_MAX_RPS_DEFAULT = 8.0  # 20 % below SEC's published 10 req/s (M4 spec §1)
+SEC_MAX_RPS_CEILING = 10.0  # hard ceiling enforced in code
+MIN_FREE_GIB_DEFAULT = 20.0  # disk floor (D-053)
+_UA_SHAPE = re.compile(r"^\S.*\s\S+@\S+\.\S+$")
 LEGACY_API_SUBDIR = Path("legacy/massive-api")
 
 
@@ -103,6 +108,9 @@ class Settings:
     massive_s3_access_key: Secret | None = field(default=None, repr=False)
     massive_s3_secret_key: Secret | None = field(default=None, repr=False)
     sec_user_agent: str = DEFAULT_SEC_USER_AGENT
+    sec_user_agent_set: bool = False  # True only if SEC_USER_AGENT came from env/.env
+    sec_max_rps: float = SEC_MAX_RPS_DEFAULT
+    min_free_gib: float = MIN_FREE_GIB_DEFAULT
 
     def ensure_writable(self, path: Path) -> Path:
         return ensure_writable(path, self.raw_root)
@@ -124,6 +132,8 @@ class Settings:
             "data_dir": str(self.data_dir),
             "api_sources": [str(p) for p in self.api_sources],
             "sec_user_agent": self.sec_user_agent,
+            "sec_max_rps": str(self.sec_max_rps),
+            "min_free_gib": str(self.min_free_gib),
             "massive_api_key": state(self.massive_api_key),
             "massive_s3_access_key": state(self.massive_s3_access_key),
             "massive_s3_secret_key": state(self.massive_s3_secret_key),
@@ -189,7 +199,36 @@ def load_settings(
         massive_s3_access_key=_secret(merged, "MASSIVE_S3_ACCESS_KEY"),
         massive_s3_secret_key=_secret(merged, "MASSIVE_S3_SECRET_KEY"),
         sec_user_agent=merged.get("SEC_USER_AGENT") or DEFAULT_SEC_USER_AGENT,
+        sec_user_agent_set=bool(merged.get("SEC_USER_AGENT")),
+        sec_max_rps=_float(merged, "TRDL_SEC_MAX_RPS", SEC_MAX_RPS_DEFAULT),
+        min_free_gib=_float(merged, "TRDL_MIN_FREE_GIB", MIN_FREE_GIB_DEFAULT),
     )
+
+
+def _float(values: Mapping[str, str | None], key: str, default: float) -> float:
+    v = values.get(key)
+    if not v:
+        return default
+    try:
+        return float(v)
+    except ValueError:
+        raise ConfigError(f"{key} must be a number") from None
+
+
+def sec_user_agent(settings: Settings) -> str:
+    """The SEC `User-Agent`, validated (M4 spec §1 rule 1, D-015).
+
+    Raises `ConfigError` (without echoing the value) if `SEC_USER_AGENT` was not set in env/.env,
+    or lacks a name part and an e-mail address.
+    """
+    if not settings.sec_user_agent_set:
+        raise ConfigError(
+            "SEC_USER_AGENT is not set (env or .env); the SEC client refuses to start"
+        )
+    ua = settings.sec_user_agent.strip()
+    if not _UA_SHAPE.match(ua):
+        raise ConfigError("SEC_USER_AGENT is malformed (need '<name> <email>')")
+    return ua
 
 
 # ---------------------------------------------------------------------------------------------
@@ -247,6 +286,18 @@ class EngineConfig:
     haircut_unknown: float = 0.30
     haircut_failure: float = 1.0
     haircut_unknown_sensitivity: float = 1.0  # reported sensitivity line: unknown = -100 %
+    # Shorts (M2 §9.4, P-4). All assumptions (no borrow/locate data), labelled in every report.
+    # Annual borrow rate by cost tier at the signal session; a tier not listed is not shortable.
+    borrow_rates: tuple[tuple[str, float], ...] = (
+        ("T1", 0.005),
+        ("T2", 0.01),
+        ("T3", 0.03),
+        ("T4", 0.08),
+    )
+    short_min_price: float = 5.0  # raw close at signal below this -> not shortable
+    short_cover_mult_unknown: float = 1.30  # unknown short delisting: cover at last close x 1.30
+    short_cover_mult_unknown_sensitivity: float = 2.0  # reported sensitivity line for shorts
+    short_margin_max_ratio: float = 2.0  # short value > this x equity at a close -> margin call
 
     def delist_haircut(self, delist_class: str) -> float:
         """Haircut for a delisting class (`cash_buyout|stock_merger|failure|unknown`)."""
@@ -259,6 +310,18 @@ class EngineConfig:
         if delist_class not in table:
             raise ValueError(f"unknown delisting class: {delist_class!r}")
         return table[delist_class]
+
+    def borrow_rate(self, tier: str) -> float | None:
+        """Annual borrow rate of a cost tier; `None` = not shortable (M2 §9.4)."""
+        return dict(self.borrow_rates).get(tier)
+
+    def short_cover_mult(self, delist_class: str) -> float:
+        """Multiple of the last close at which a short is covered on a delisting/stale exit
+        (D-011/D-019d mirrored, M2 §9.4): buyout/merger 1.0, failure 0.0 (cover at 0),
+        unknown `short_cover_mult_unknown` (pessimistic for shorts)."""
+        if delist_class == "unknown":
+            return self.short_cover_mult_unknown
+        return 1.0 - self.delist_haircut(delist_class)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

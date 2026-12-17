@@ -44,6 +44,11 @@ class DataPaths:
         return self.data_dir / "raw_api"
 
     @property
+    def sec_raw(self) -> Path:
+        """Verbatim SEC responses (M4 spec §1 rule 4): `<host>/<url path>` + `manifest.jsonl`."""
+        return self.raw_api / "sec"
+
+    @property
     def flatfiles(self) -> Path:
         """Extra flat-file root written by the download scripts (same layout as raw_root)."""
         return self.data_dir / "flatfiles"
