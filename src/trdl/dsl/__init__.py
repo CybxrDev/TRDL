@@ -1,3 +1,5 @@
-"""TRDL rule language (M2). Public entry points (`load_rule`, `check_rule`) arrive with rule CLI."""
+"""TRDL rule language (M2). `load_rule(path|text, overrides)` -> `CompiledStrategy`."""
 
-__all__: list[str] = []
+from trdl.dsl.strategy import CompiledStrategy, load_rule
+
+__all__ = ["CompiledStrategy", "load_rule"]
