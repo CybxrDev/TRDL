@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Error {{ status }}{% endblock %}
+{% block content %}
+<h1>Error {{ status }}</h1>
+<div class="banner banner-bad" role="alert">
+  <strong>{{ error_type }}</strong>{% if message %}: {{ message }}{% endif %}
+</div>
+<p class="muted">Details, if any, are in the local dashboard log.</p>
+{% endblock %}

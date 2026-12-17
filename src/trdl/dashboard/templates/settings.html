@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<p class="muted">Read-only view of non-secret settings. Credentials are never shown here.</p>
+
+<section>
+  <h2>Paths</h2>
+  <table class="kv">
+    <tbody>
+    {% for k, v in s.paths %}<tr><th scope="row">{{ k }}</th><td><code>{{ v }}</code></td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Research periods</h2>
+  {% if s.period_error %}
+  <div class="banner banner-bad" role="alert">Period configuration invalid ({{ s.period_error }}).</div>
+  {% else %}
+  <table>
+    <thead><tr><th>Period</th><th>Start</th><th>End</th></tr></thead>
+    <tbody>
+    {% for p in s.periods %}<tr><td>{{ p.name }}</td><td class="num">{{ p.start }}</td><td class="num">{{ p.end }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <p>Holdout locked from <strong>{{ s.holdout_lock_start }}</strong>.{% if s.period_override %} <span class="tag tag-warn">override active</span>{% endif %}</p>
+  {% endif %}
+</section>
+
+<section>
+  <h2>Cost tiers</h2>
+  <p class="muted">Assumptions, not measured spreads (no quote data on this tier).</p>
+  <table>
+    <thead><tr><th>Tier</th><th class="num">Min 20d median $ volume (M)</th><th class="num">Half-spread (bps)</th><th class="num">Slippage (bps)</th></tr></thead>
+    <tbody>
+    {% for t in s.cost_tiers %}<tr><td>{{ t.name }}</td><td class="num">{{ t.min_mdv20_musd }}</td><td class="num">{{ t.half_spread_bps }}</td><td class="num">{{ t.slippage_bps }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <table class="kv">
+    <tbody>
+    {% for k, v in s.costs %}<tr><th scope="row">{{ k }}</th><td>{{ v }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2>Fill model</h2>
+  <table class="kv">
+    <tbody>
+    {% for k, v in s.fill_model %}<tr><th scope="row">{{ k }}</th><td>{{ v }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -415,6 +415,31 @@ def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[t
     _add(trials, "status", "trials status", status, "N_raw, N_eff, V[SR], SR0 hurdle for R")
 
 
+def _register_dashboard(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl dashboard [--port N] [--no-browser]`: local UI on 127.0.0.1 only (no --host)."""
+
+    def run(args: argparse.Namespace) -> int:
+        from trdl.dashboard.app import serve
+        from trdl.dashboard.security import BindRefused
+
+        try:
+            settings = load_settings()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        try:
+            serve(settings, port=args.port, open_browser=not args.no_browser)
+        except BindRefused as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        return EXIT_OK
+
+    p = top.add_parser("dashboard", help="local web dashboard (127.0.0.1 only)")
+    p.set_defaults(handler=run, cmd_path="dashboard")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -481,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     rverify = _add(runs, "verify", "runs verify", _runs_verify, "check run-log hash chains")
     rverify.add_argument("--deep", action="store_true", help="also re-hash run dirs and reports")
     _register_trials(top)
+    _register_dashboard(top)
 
     return parser
 
