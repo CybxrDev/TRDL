@@ -34,6 +34,7 @@ import polars as pl
 
 from trdl.config import Settings
 from trdl.data.paths import DataPaths, atomic_write_bytes
+from trdl.engine.bars import adjust, suspect_corporate_actions
 
 log = logging.getLogger(__name__)
 
@@ -275,6 +276,8 @@ class BarPass:
     split_checks: list[pl.DataFrame] = field(default_factory=list)
     div_prev: list[pl.DataFrame] = field(default_factory=list)
     per_sid: list[pl.DataFrame] = field(default_factory=list)
+    split_mismatch: list[pl.DataFrame] = field(default_factory=list)  # D-043
+    suspects: list[pl.DataFrame] = field(default_factory=list)  # D-044
 
 
 def _map_sid(df: pl.DataFrame, tmap: pl.DataFrame) -> pl.DataFrame:
@@ -301,6 +304,8 @@ def bar_pass(paths: DataPaths, inp: Inputs, lab: Labeler) -> BarPass:
     dv = inp.dividends.filter(pl.col("sid").is_not_null()).select(
         "dividend_id", "sid", "ex_date", "cash_amount", "currency"
     )
+    sp_engine = sp.select("sid", "execution_date", "ratio")
+    no_divs = pl.DataFrame(schema={"sid": pl.Utf8, "ex_date": pl.Date, "cash_amount": pl.Float64})
     for y, raw in _year_frames(paths, inp):
         log.info("quality: bars %d (%d rows)", y, raw.height)
         cur = raw.filter(~pl.col("_warm"))
@@ -438,8 +443,33 @@ def bar_pass(paths: DataPaths, inp: Inputs, lab: Labeler) -> BarPass:
             )
         )
 
-        # ---- recorded splits: does the price jump show up? (first bar on/after E)
+        # ---- D-043 / D-044 exactly as the engine sees them (bars ≤ year end only)
         lo, hi = mc["session"].min(), mc["session"].max()
+        if lo is not None:
+            pit = m.filter(pl.col("session") <= hi).select(
+                "sid", "session", "open", "high", "low", "close", "volume"
+            )
+            adj = adjust(pit, sp_engine, no_divs)
+            ctx = m.select("sid", "session", "ticker", "prev_close", "close", "mdv20_prev")
+            bp.split_mismatch.append(
+                adj.flags.filter(
+                    (pl.col("reason") == "split_price_mismatch") & pl.col("date").is_between(lo, hi)
+                )
+                .select(
+                    "sid",
+                    pl.col("date").alias("session"),
+                    pl.col("value").alias("ratio"),
+                    pl.col("factor").alias("q_times_r"),
+                )  # fmt: skip
+                .join(ctx, on=["sid", "session"], how="left")
+            )
+            sus = suspect_corporate_actions(adj.bars, inp.sessions).filter(
+                pl.col("session").is_between(lo, hi)
+            )
+            bp.suspects.append(sus.join(ctx, on=["sid", "session"], how="left"))
+            del pit, adj
+
+        # ---- recorded splits: does the price jump show up? (first bar on/after E)
         if lo is not None:
             sy = sp.filter(pl.col("execution_date").is_between(lo, hi)).sort("execution_date")
             if sy.height:
@@ -1084,6 +1114,18 @@ def build_report(
             .iter_rows(named=True)
         }
         frames["split_checks"] = sc.filter(pl.col("status") != "ok").sort("execution_date")
+    mism = pl.concat(bp.split_mismatch, how="diagonal_relaxed") if bp.split_mismatch else None
+    sus = pl.concat(bp.suspects, how="diagonal_relaxed") if bp.suspects else None
+    jc["d043_split_price_mismatch"] = mism.height if mism is not None else 0
+    jc["d044_suspect_ca"] = sus.height if sus is not None else 0
+    jc["d044_suspect_ca_mdv_ge_1m"] = (
+        int((sus["mdv20_prev"].fill_null(0) >= 1e6).sum()) if sus is not None else 0
+    )
+    if mism is not None:
+        frames["d043_split_price_mismatch"] = mism.sort("mdv20_prev", descending=True,
+                                                        nulls_last=True)  # fmt: skip
+    if sus is not None:
+        frames["d044_suspect_ca"] = sus.sort("mdv20_prev", descending=True, nulls_last=True)
     counts["jumps"] = jc
     for cat in ("probable_missed_split", "large_unexplained_move", "unmapped_split_nearby"):
         frames[f"jumps_{cat}"] = j.filter(pl.col("category") == cat)
@@ -1151,6 +1193,9 @@ def headline_counts(c: dict[str, Any]) -> dict[str, Any]:
         "large_unexplained_moves": j.get("large_unexplained_move", 0),
         "unmapped_split_nearby": j.get("unmapped_split_nearby", 0),
         "split_without_jump": j.get("recorded_splits_split_without_jump", 0),
+        "d043_splits_not_applied_price_mismatch": j.get("d043_split_price_mismatch", 0),
+        "d044_suspect_ca": j.get("d044_suspect_ca", 0),
+        "d044_suspect_ca_mdv_ge_1m": j.get("d044_suspect_ca_mdv_ge_1m", 0),
         "splits_unmapped_in_range_ticker_has_bars": ca["splits_unmapped_in_range_ticker_has_bars"],
         "dividends_non_usd_not_applied": ca["dividends_non_usd"],
         "tickers_reused": idn["tickers_reused"],

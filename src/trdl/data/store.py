@@ -18,6 +18,12 @@ Invariants:
 - **Corporate actions (D-034).** `Chunk.actions` is the table `bars.adjust` actually applied,
   restricted to events whose effective session (first session ≥ event date) lies in the
   chunk's own sessions, so each event is handed to the portfolio exactly once across chunks.
+- **Split sanity / suspects (D-043, D-044).** `bars.adjust` skips splits contradicted by
+  their ex-date prices (`flags` reason `split_price_mismatch`). `Chunk.suspect_ca()` lists
+  missed-split candidates in the chunk's own sessions (each event exactly once across
+  chunks); `Chunk.features()` carries the same per-(sid, session) `suspect_ca` column and
+  treats each candidate as a series break. Decided from the bar and its previous bar only
+  (≤ `feature_max_span_sessions` back), so chunked == full history given that warm-up.
 - **Universe attributes (D-031/D-038c).** `Chunk.securities_asof(day)` serves point-in-time
   `security_attrs` (`identity.securities_asof`), never the hindsight `securities` table.
 - **Bad rows** (non-positive/null price, `high < low`), **unmapped** rows (no ticker_map
@@ -40,7 +46,13 @@ import polars as pl
 from trdl.config import EngineConfig, Settings
 from trdl.data.identity import securities_asof
 from trdl.data.paths import DataPaths, read_manifest
-from trdl.engine.bars import APPLIED_SCHEMA, adjust, drop_bad_bars, features
+from trdl.engine.bars import (
+    APPLIED_SCHEMA,
+    adjust,
+    drop_bad_bars,
+    features,
+    suspect_corporate_actions,
+)
 from trdl.hashing import sha256_file, sha256_json
 from trdl.safeguards.holdout import HoldoutError, HoldoutUnlock, assert_read_allowed
 from trdl.safeguards.periods import effective_periods, holdout_lock_start
@@ -80,7 +92,8 @@ class Chunk:
     `warmup_sessions` calendar sessions before `start` (rows present in `bars`).
     `bars`: `BAR_COLUMNS` + adjusted columns, sorted by (sid, session), warm-up included,
     nothing after `end`. `actions`: `ACTIONS_SCHEMA`, applied events acted on in `sessions`.
-    `flags`: events NOT applied (`bars.FLAG_SCHEMA`)."""
+    `flags`: events NOT applied (`bars.FLAG_SCHEMA`, incl. D-043 `split_price_mismatch`).
+    `suspect_ca()`: D-044 missed-split candidates in `sessions`."""
 
     year: int
     start: dt.date
@@ -110,6 +123,20 @@ class Chunk:
             window_bars=window_bars,
             max_span_sessions=max_span_sessions,
         )
+
+    def suspect_ca(
+        self, *, max_gap_sessions: int = _DEFAULTS.feature_max_span_sessions
+    ) -> pl.DataFrame:
+        """D-044 missed-split candidates on this chunk's own sessions (`bars.SUSPECT_SCHEMA`:
+        `sid, session, prev_session, k, direction, q_close, q_open, vol_ratio`).
+
+        A row (sid, d) means the prices of d moved by a common split ratio vs the previous bar
+        with a matching volume shift, but no split was applied: the adjusted series may be
+        wrong across d. Engine contract: a trade on `sid` held across d (entry fill session
+        < d ≤ exit fill session) is marked `suspect_corporate_action`, and reports show
+        metrics with and without such trades. Never auto-applied; computed from bars ≤ d."""
+        out = suspect_corporate_actions(self.bars, self.calendar, max_gap_sessions=max_gap_sessions)
+        return out.filter(pl.col("session").is_between(self.sessions[0], self.sessions[-1]))
 
     def securities_asof(self, day: dt.date) -> pl.DataFrame:
         """Point-in-time `sid, type, identity_uncertain` known on `day` (D-031); `day` must be

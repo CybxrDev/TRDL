@@ -394,3 +394,57 @@ def test_cli_build_all_end_to_end(
     (c,) = Store(settings, code_version=clean).iter_chunks(m.sessions[0], m.sessions[-1], 0,
                                                            None, None)  # fmt: skip
     assert c.bars.height == n and c.stats.unmapped_dropped == 0
+
+
+# --------------------------------------------------------------------------- D-043 / D-044
+
+
+def test_d044_chunk_suspect_ca_once_across_chunks_and_in_features(store_data: Settings) -> None:
+    """MSS halves (open and close, volume ×2) on 2024-12-20 with no split recorded: listed by
+    the 2024 chunk only, flagged in `features`, windows across it null; chunked == single."""
+    p = DataPaths.from_settings(store_data)
+    jump = D(2024, 12, 20)
+    rows = []
+    for d in SESS:
+        px, vol = (40.0, 1e6) if d < jump else (20.0, 2e6)
+        src = f"us_stocks_sip/day_aggs_v1/{d:%Y/%m/%Y-%m-%d}.csv.gz"
+        rows.append((d, "MSS", px, px * 1.01, px * 0.99, px, vol, 10, 0, src))
+    extra = pl.DataFrame(rows, schema=BARS_SCHEMA, orient="row")
+    for y in (2024, 2025):
+        path = p.bars_raw_year(y)
+        df = pl.concat([pl.read_parquet(path), extra.filter(pl.col("session").dt.year() == y)])
+        _write(store_data, path, df.sort("session", "ticker"), f"bars_raw/year={y}/data.parquet")
+    tm = pl.read_parquet(p.identity("ticker_map"))
+    tm = pl.concat(
+        [
+            tm,
+            pl.DataFrame(
+                [("MSS", "S_M", SESS[0], D(2030, 1, 1), "reference", False)],
+                schema=TICKER_MAP_SCHEMA,
+                orient="row",
+            ),
+        ]  # fmt: skip
+    )
+    _write(store_data, p.identity("ticker_map"), tm, "identity/ticker_map.parquet")
+    store = Store(store_data, code_version=clean)
+    u = unlock()
+    chunks = list(store.iter_chunks(D(2024, 11, 1), D(2025, 2, 28), 40, u, H))
+    sus = [c.suspect_ca() for c in chunks]
+    assert sus[0].select("sid", "session", "k", "direction").rows() == [
+        ("S_M", jump, 2.0, "forward")
+    ]
+    assert sus[1].height == 0  # in the 2025 chunk's warm-up only: listed once
+    kw = {"window_bars": 5, "max_span_sessions": 8}
+    parts = [c.features(**kw).filter(pl.col("session").is_in(list(c.sessions))) for c in chunks]
+    got = pl.concat(parts).sort("sid", "session")
+    m = got.filter(pl.col("sid") == "S_M")
+    assert m.filter("suspect_ca")["session"].to_list() == [jump]
+    i = SESS.index(jump)
+    after = m.filter(pl.col("session").is_in(SESS[i : i + 4]))
+    assert after["sma20_tr"].null_count() == 4  # windows spanning the break
+    assert m.filter(pl.col("session") == SESS[i + 4])["sma20_tr"].item() == 20.0
+    one = list(store.iter_chunks(D(2025, 1, 1), D(2025, 2, 28), 400, u, H))[0]
+    ref = features(one.bars, one.calendar, **kw).sort("sid", "session")
+    cols = ["sid", "session", "close", "adv20_usd", "mdv20_usd", "suspect_ca"]
+    ref = ref.filter(pl.col("session") >= SESS[0])
+    assert_frame_equal(got.select(cols), ref.select(cols), rel_tol=1e-9)

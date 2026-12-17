@@ -18,6 +18,7 @@ from trdl.data.identity import (
     TICKER_MAP_SCHEMA,
     IdentityValidationError,
     build_identity,
+    closes_from_frame,
     map_actions,
     pairs_from_frame,
     pit_attributes,
@@ -575,3 +576,117 @@ def test_cli_build_identity(
     assert main(["build", "identity"]) == 0
     out = capsys.readouterr().out
     assert "sids: 3" in out and "unmapped: 0" in out
+
+
+# --------------------------------------------------------------------------- D-045
+
+
+def priced(bars: pl.DataFrame, jumps: dict[str, list[tuple[int, float]]]) -> pl.DataFrame:
+    """Add a `close`: 100 per ticker, multiplied by f from session index i on."""
+    idx = {d: i for i, d in enumerate(S)}
+    rows = []
+    for t, d in bars.select("ticker", "session").rows():
+        c = 100.0
+        for i, f in jumps.get(t, []):
+            if idx[d] >= i:
+                c *= f
+        rows.append(c)
+    return bars.with_columns(pl.Series("close", rows))
+
+
+def run_px(bars: pl.DataFrame, snaps: list[dict], events=None, splits=None):
+    res = resolve(pairs_from_frame(bars, S), snaps_df(snaps), events, closes_from_frame(bars),
+                  splits)  # fmt: skip
+    validate_ticker_map(res.ticker_map, [bars])
+    return res
+
+
+def test_d045_ticker_swap_boundary_placed_at_price_break() -> None:
+    """IR 2020-03-02: snapshots say old key until 03-01 and new key from 04-01; the ticker
+    changed hands on 03-02 (close 129 -> 33). Without prices the boundary sits at the snapshot
+    (uncertain); with prices it sits on the break and neither sid is uncertain."""
+    bars = bars_df({"IR": [(0, 261)]})
+    snaps = monthly("IR", 1, 3, cik="0000000011") + monthly("IR", 4, 12, "BBGNEW", "0000000022")
+    i_swap = next(i for i, d in enumerate(S) if d >= D(2020, 3, 2))
+    px = priced(bars, {"IR": [(i_swap, 0.254)]})
+    old = run(bars, snaps)
+    assert sid_on(old, "IR", i_swap) == "CIK:0000000011:IR"  # mixed: the jump inside one sid
+    assert sec(old, "BBGNEW")["identity_uncertain"]
+    res = run_px(px, snaps)
+    assert sid_on(res, "IR", i_swap - 1) == "CIK:0000000011:IR"
+    assert sid_on(res, "IR", i_swap) == "BBGNEW"
+    for sid in ("BBGNEW", "CIK:0000000011:IR"):
+        s = sec(res, sid)
+        assert "boundary_by_price" in s["uncertainty"] and not s["identity_uncertain"]
+    assert not res.ticker_map["boundary_uncertain"].any()
+
+
+def test_d045_continuous_reorg_is_not_uncertain() -> None:
+    """AVGO 2018 / BLK 2024: a holding-company FIGI re-issue on the same ticker, prices
+    continuous: the label switch date is approximate, the identity of every bar is not."""
+    bars = bars_df({"AVGO": [(0, 261)]})
+    snaps = monthly("AVGO", 1, 4, cik="0000000033") + monthly("AVGO", 5, 12, "BBGAV", "0000000044")
+    res = run_px(priced(bars, {"AVGO": [(50, 1.1), (100, 0.95)]}), snaps)
+    assert sid_on(res, "AVGO", 0) == "CIK:0000000033:AVGO" and sid_on(res, "AVGO", 261) == "BBGAV"
+    for sid in ("BBGAV", "CIK:0000000033:AVGO"):
+        s = sec(res, sid)
+        assert "boundary_approx" in s["uncertainty"] and not s["identity_uncertain"]
+    assert res.report["boundaries_judged_on_prices"] == {"approx": 1}
+
+
+def test_d045_reissued_equity_after_price_break_not_merged_and_link_ambiguous() -> None:
+    """WOLF 2025-09-29: same CIK, new FIGI after Chapter 11, close 1.21 -> 22.1. Not merged
+    (D-038 would glue two equities into one series); the rename link is ambiguous so a
+    position is not carried 1:1 into the new shares."""
+    bars = bars_df({"WOLF": [(0, 261)]})
+    cik = "0000000055"
+    snaps = monthly("WOLF", 1, 6, "BBGOLD", cik) + monthly("WOLF", 7, 12, "BBGNEW", cik)
+    i = next(i for i, d in enumerate(S) if d >= D(2020, 6, 15))
+    res = run_px(priced(bars, {"WOLF": [(i, 18.26)]}), snaps)
+    assert res.sid_merges.height == 0
+    assert sid_on(res, "WOLF", i - 1) == "BBGOLD" and sid_on(res, "WOLF", i) == "BBGNEW"
+    assert "merge_blocked_price_break" in sec(res, "BBGOLD")["uncertainty"]
+    link = res.successors.filter(pl.col("sid") == "BBGOLD")
+    assert link["successor_sid"].to_list() == ["BBGNEW"] and link["ambiguous"].item()
+    assert successor_of(res.successors, "BBGOLD") is None
+    # without the jump (or with it explained by a recorded 1:10 reverse split) it merges
+    assert run_px(priced(bars, {}), snaps).sid_merges.height == 1
+    sp = pl.DataFrame({"ticker": ["WOLF"], "execution_date": [S[i]], "ratio": [0.1]})
+    res2 = run_px(priced(bars, {"WOLF": [(i, 10.0)]}), snaps, splits=sp)
+    assert res2.sid_merges.height == 1
+    assert res2.sid_merges["merged_first_bar"].item() == S[i]  # switch placed on the split
+
+
+def test_d045_event_contradicted_by_snapshots_does_not_flag_holder() -> None:
+    """OXY: the warrant FIGI's ticker-change event says it became "OXY"; dated snapshots list
+    OXY with OXY's own FIGI throughout. Only the event's FIGI is event_conflict."""
+    bars = bars_df({"OXY": [(0, 261)], "OXYW": [(100, 261)]})
+    snaps = monthly("OXY", 1, 12, "BBGOXY", "0000000066")
+    snaps += monthly("OXYW", 6, 12, "BBGWT", "0000000066", type="WARRANT")
+    ev = events_df([("BBGWT", S[100], "OXY")])  # real: OXY.WS FIGI "became OXY" 2020-07-30
+    res = run_px(priced(bars, {}), snaps, ev)
+    assert {sid_on(res, "OXY", i) for i in range(262)} == {"BBGOXY"}
+    oxy = sec(res, "BBGOXY")
+    assert "event_contradicted" in oxy["uncertainty"] and not oxy["identity_uncertain"]
+    assert "event_conflict" in sec(res, "BBGWT")["uncertainty"]
+
+
+def test_d045_fox_old_key_continuing_under_new_ticker_ends_its_piece() -> None:
+    """FOX 2019-03-19: snapshots say old 21CF (CIK only) on FOX until 03-01 and Fox Corp's FIGI
+    from 04-01. On 03-19 the old company starts printing as TFCF (same CIK key) and FOX moves
+    only −23 % (below the price-break threshold). FOX must switch to the new sid on 03-19,
+    a date known that day (TFCF's first print), not on the 04-01 snapshot."""
+    i = next(i for i, d in enumerate(S) if d >= D(2020, 3, 19))
+    bars = bars_df({"FOX": [(0, 261)], "TFCF": [(i, i + 2)]})
+    cik = "0000000077"
+    snaps = monthly("FOX", 1, 3, cik=cik) + monthly("FOX", 4, 12, "BBGFOXCORP", "0000000088")
+    snaps.append(snap(D(2020, 4, 1), "TFCF", cik=cik, active=False, delisted=S[i + 3]))
+    res = run_px(priced(bars, {"FOX": [(i, 0.775)]}), snaps)
+    assert sid_on(res, "FOX", i - 1) == f"CIK:{cik}:FOX"
+    assert sid_on(res, "FOX", i) == "BBGFOXCORP"
+    assert sid_on(res, "TFCF", i) == f"CIK:{cik}:TFCF"
+    assert "boundary_by_bars" in sec(res, "BBGFOXCORP")["uncertainty"]
+    link = res.successors.filter(pl.col("sid") == f"CIK:{cik}:FOX")
+    assert link["successor_sid"].to_list() == [f"CIK:{cik}:TFCF"]
+    # without prices (old behaviour) the boundary stays on the snapshot: the bug
+    assert sid_on(run(bars, snaps), "FOX", i) == f"CIK:{cik}:FOX"

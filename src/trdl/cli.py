@@ -371,6 +371,50 @@ def _backtest_sma_dip(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl trials status` (M3 §5): N_raw (global, D-023), N_eff, V[SR] and the SR0 hurdle."""
+
+    def status(args: argparse.Namespace) -> int:
+        from trdl.data.paths import DataPaths
+        from trdl.eval.trials import research_sessions, trial_status
+        from trdl.safeguards.periods import PeriodError, effective_periods
+
+        try:
+            settings = load_settings()
+            periods, _ = effective_periods()
+        except (ConfigError, PeriodError) as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        paths = DataPaths.from_settings(settings)
+        r_start, r_end = periods["dev"][0], periods["val"][1]
+        assert r_end is not None  # validated by effective_periods
+        if not paths.calendar.is_file():
+            print(f"calendar not built (run `trdl build all`): {paths.calendar}", file=sys.stderr)
+            return EXIT_OTHER
+        t = research_sessions(paths.calendar, r_start, r_end)
+        if t < 2:
+            print(f"R ({r_start}..{r_end}) has {t} calendar sessions", file=sys.stderr)
+            return EXIT_OTHER
+        st = trial_status(RunLog.from_settings(settings).list_runs(), paths.runs, r_start, r_end, t)
+        fams = ", ".join(f"{k}={v}" for k, v in st.by_family.items()) or "-"
+        ne = st.n_eff
+        print(f"R: {r_start}..{r_end}  T={st.t_sessions} sessions")
+        print(f"N_raw: {st.n_raw} (global, D-023; by family: {fams})")
+        n_eff = "n/a" if ne.value is None else f"{ne.value:.2f}"
+        print(f"N_eff: {n_eff} (informational; {ne.n_used} used, {ne.n_excluded} excluded, "
+              f"{st.n_equity_missing} missing equity.csv)")  # fmt: skip
+        floored = " (floored at 1/T)" if st.var_floored else ""
+        print(f"V[SR]: {st.var_sr:.6g}{floored}  floor={st.var_floor:.6g}  "
+              f"sharpe missing: {st.n_sharpe_missing}")  # fmt: skip
+        print(f"SR0 hurdle (annualised, N=N_raw): {st.sr0_ann:.3f}  (per-session {st.sr0:.5f})")
+        return EXIT_OK
+
+    trials = top.add_parser("trials", help="trial registry").add_subparsers(
+        dest="sub", required=True
+    )
+    _add(trials, "status", "trials status", status, "N_raw, N_eff, V[SR], SR0 hurdle for R")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -436,6 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
     rshow.add_argument("run_id")
     rverify = _add(runs, "verify", "runs verify", _runs_verify, "check run-log hash chains")
     rverify.add_argument("--deep", action="store_true", help="also re-hash run dirs and reports")
+    _register_trials(top)
 
     return parser
 

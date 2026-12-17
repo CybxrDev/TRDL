@@ -21,6 +21,15 @@ Outputs
 - D-042: on every session at most one ticker maps to a sid (`_enforce_one_ticker_per_sid`;
   checked again by `validate_ticker_map`, which fails the build).
 - `splits_sid` / `dividends_sid`: reference rows + `sid` + `map_note`.
+- D-045 (narrow `identity_uncertain`): with bar closes (`build_identity` always passes them),
+  a key switch inside one ticker's bars that snapshots date only to the month is judged on
+  split-adjusted prices (`_refine_boundaries`): placed at a ≥ 1.4x break (`boundary_by_price`,
+  e.g. IR 2020-03-02) or, if the line trades continuously, kept at the snapshot date
+  (`boundary_approx`, e.g. AVGO/XOM/BLK holding-company FIGI re-issues). Both are
+  informational. D-038 merges across a ≥ 3x non-split break are refused (WOLF 2025) and
+  rename links across a ≥ 1.4x break are ambiguous. A ticker event of another FIGI that
+  dated snapshots (same ticker AND FIGI) contradict flags only that FIGI (`event_conflict`);
+  the holder gets the informational `event_contradicted`.
 
 Evidence (observations) used to say "ticker T traded as security K on date d":
 - dated `active=true` snapshot rows (`snap`);
@@ -42,8 +51,9 @@ import bisect
 import datetime as dt
 import json
 import logging
+import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +63,7 @@ import polars as pl
 from trdl.config import Settings
 from trdl.data.ingest import parquet_bytes
 from trdl.data.paths import DataPaths, atomic_write_bytes, update_manifest
+from trdl.engine.bars import SUSPECT_KS, SUSPECT_PRICE_TOL
 from trdl.hashing import sha256_bytes
 
 log = logging.getLogger(__name__)
@@ -63,6 +74,12 @@ WINDOW_AFTER_DAYS = 31  # calendar days after a segment in which observations co
 EXTEND_SESSIONS = 30  # ticker_map interval extends this far past the last bar
 SUCCESSOR_MAX_GAP = 5  # D-032: successor must start printing within this many sessions
 D042_MAX_ROUNDS = 8  # D-042 conflict resolution rounds before giving up (raises)
+PRICE_BREAK = 1.4  # D-045: |close ratio| ≥ this between consecutive bars = a price break
+MERGE_BREAK = 3.0  # D-045: a same-CIK FIGI re-issue jumping ≥ this is a new equity, not merged
+
+CloseLookup = Callable[[pl.DataFrame], pl.DataFrame]
+"""D-045: `(ticker, session)` request frame -> `ticker, session, close` (raw) for the rows
+found in bars_raw. Used only to place / judge boundaries between keys of one ticker."""
 
 UNCERTAIN_REASONS = frozenset(
     {"no_reference", "boundary_uncertain", "event_conflict", "snapshot_conflict", "conflict_split"}
@@ -70,7 +87,7 @@ UNCERTAIN_REASONS = frozenset(
 REASONS = (
     "no_reference",
     "figi_backfilled",
-    "boundary_uncertain",
+    "boundary_uncertain",  # switch between two keys of one ticker unconfirmed (no evidence)
     "event_conflict",
     "conflict_split",  # D-042: own sid for bars whose FIGI another ticker held that day
     "snapshot_conflict",
@@ -78,6 +95,12 @@ REASONS = (
     "figi_merged",  # informational (D-038): absorbed a same-ticker FIGI re-assignment
     "ticker_reused",  # informational (hindsight): one of its tickers maps to other sids too
     "ticker_conflict",  # informational (D-042): kept, or received, bars of a contested FIGI
+    "boundary_by_bars",  # informational (D-045): key switch placed where a key prints elsewhere
+    "boundary_by_price",  # informational (D-045): key switch placed at a price break
+    "boundary_approx",  # informational (D-045): no price break around the switch (same line)
+    "merge_blocked_price_break",  # informational (D-045): D-038 merge refused, prices jump
+    "event_contradicted",  # informational (D-045): another FIGI's event claims bars that
+    # dated snapshots (same ticker AND this FIGI) give to this sid
 )
 
 SECURITIES_SCHEMA: dict[str, pl.DataType] = {
@@ -320,6 +343,7 @@ class Piece:
     start: int  # index into the segment's bar list
     unc_left: bool = False
     unc_right: bool = False
+    win: tuple[int, int] | None = None  # admissible start bar indexes of an uncertain boundary
 
 
 @dataclass
@@ -331,6 +355,9 @@ class SegResult:
     blips: set[str] = field(default_factory=set)  # keys that absorbed a one-snapshot blip
     unc_left: list[bool] | None = None  # per piece; None -> same as `uncertain`
     unc_right: list[bool] | None = None
+    # D-045: per piece, the bar-index range [lo, hi] its start may lie in when its left
+    # boundary is only known to snapshot granularity (None = certain / first piece)
+    windows: list[tuple[int, int] | None] | None = None
 
 
 def _absorb(obs: list[Obs], figi_ciks: dict[str, set[str]]) -> tuple[list[Obs], set[str]]:
@@ -410,6 +437,7 @@ def resolve_segment(
     for prev, run in zip(runs, runs[1:], strict=False):
         a, b = prev[-1], run[0]
         certain = True
+        win: tuple[int, int] | None = None
         if b.kind == "evt_start":
             bi = bisect.bisect_left(bars, b.ge)
         elif a.kind in ("evt_end", "end"):
@@ -423,6 +451,9 @@ def resolve_segment(
                 g = bars[j] - bars[j - 1]
                 if g >= 2 and g > best:
                     best, bi = g, j
+            w_lo = max(lo, 1, pieces[-1].start + 1)
+            w_hi = min(max(hi - 1, bi), len(bars) - 1)
+            win = (min(w_lo, bi), max(w_hi, bi))
         last = pieces[-1]
         if bi >= len(bars):  # B has no bars here
             last.unc_right = True
@@ -437,7 +468,7 @@ def resolve_segment(
         if last.key == b.key:
             continue
         last.unc_right = last.unc_right or not certain
-        pieces.append(Piece(b.key, bi, unc_left=not certain))
+        pieces.append(Piece(b.key, bi, unc_left=not certain, win=None if certain else win))
     return SegResult(
         [p.key for p in pieces],
         [p.start for p in pieces],
@@ -446,6 +477,7 @@ def resolve_segment(
         blips & {p.key for p in pieces if p.key},
         [p.unc_left for p in pieces],
         [p.unc_right for p in pieces],
+        [p.win for p in pieces],
     )
 
 
@@ -497,8 +529,196 @@ def _search(sessions: pl.Series, dates: pl.Expr | pl.Series, side: str) -> pl.Se
     return sessions.search_sorted(dates, side=side).cast(pl.Int32)  # type: ignore[arg-type]
 
 
-def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None = None) -> Resolved:
-    """Run D-004 resolution on in-memory inputs (see module docstring)."""
+def closes_from_frame(bars: pl.DataFrame) -> CloseLookup:
+    """`CloseLookup` over an in-memory frame with `ticker, session, close` (tests)."""
+    src = bars.select("ticker", "session", "close").unique(["ticker", "session"], keep="first")
+
+    def lookup(req: pl.DataFrame) -> pl.DataFrame:
+        return src.join(req.select("ticker", "session").unique(), on=["ticker", "session"])
+
+    return lookup
+
+
+def stream_closes(paths: DataPaths) -> CloseLookup:
+    """`CloseLookup` reading bars_raw one year at a time (only the requested rows kept)."""
+    files = sorted(paths.bars_raw.glob("year=*/data.parquet"))
+
+    def lookup(req: pl.DataFrame) -> pl.DataFrame:
+        r = req.select("ticker", "session").unique()
+        parts = [
+            pl.scan_parquet(f)
+            .select("ticker", "session", "close")
+            .join(r.lazy(), on=["ticker", "session"], how="semi")
+            .collect()
+            for f in files
+        ]
+        return pl.concat(parts).unique(["ticker", "session"], keep="first")
+
+    return lookup
+
+
+def _split_like(log_move: float) -> bool:
+    """|log move| within `SUSPECT_PRICE_TOL` of a common split ratio: an unrecorded split on a
+    re-issued FIGI, merged anyway (D-044 then flags it `suspect_ca` inside the sid)."""
+    return any(abs(log_move - math.log(k)) <= math.log(1 + SUSPECT_PRICE_TOL) for k in SUSPECT_KS)
+
+
+class _Prices:
+    """D-045 price evidence: raw closes on demand + recorded splits by ticker. `move` is the
+    split-adjusted |log| close move between two bars: splits recorded (for either ticker) with
+    execution date in (date_a, date_b] are divided out, so a reverse split that came with a
+    new FIGI is not a "price break"."""
+
+    def __init__(self, closes: CloseLookup, splits: pl.DataFrame | None) -> None:
+        self._lookup = closes
+        self._c: dict[tuple[str, dt.date], float] = {}
+        self._splits: dict[str, list[tuple[dt.date, float]]] = defaultdict(list)
+        if splits is not None and splits.height:
+            sp = splits
+            if "ratio" not in sp.columns:
+                sp = sp.with_columns((pl.col("split_to") / pl.col("split_from")).alias("ratio"))
+            sp = (
+                sp.select("ticker", "execution_date", "ratio")
+                .drop_nulls()
+                .filter(pl.col("ratio").is_finite() & (pl.col("ratio") > 0))
+                .unique()
+                .sort("ticker", "execution_date", "ratio")
+            )
+            for t, d, r in sp.rows():
+                self._splits[t].append((d, r))
+
+    def fetch(self, req: list[tuple[str, dt.date]]) -> None:
+        req = [k for k in req if k not in self._c]
+        if not req:
+            return
+        df = pl.DataFrame(req, schema={"ticker": pl.String(), "session": pl.Date()}, orient="row")
+        out = self._lookup(df.unique())
+        self._c.update(
+            {(t, d): c for t, d, c in out.select("ticker", "session", "close").iter_rows()}
+        )
+
+    def splits(self, ticker: str) -> list[tuple[dt.date, float]]:
+        return self._splits.get(ticker, [])
+
+    def move(self, a: tuple[str, dt.date], b: tuple[str, dt.date]) -> float | None:
+        ca, cb = self._c.get(a), self._c.get(b)
+        if ca is None or cb is None or not ca > 0 or not cb > 0:
+            return None
+        ev = {(d, r) for t in {a[0], b[0]} for d, r in self._splits.get(t, ()) if a[1] < d <= b[1]}
+        r = math.prod(x for _, x in ev)
+        return abs(math.log(cb / ca * r))
+
+
+def _bar_evidence(
+    spans: dict[str, list[tuple[int, int, int]]],
+    seg: int,
+    key_a: str | None,
+    key_b: str | None,
+    bars: list[int],
+    win: tuple[int, int],
+) -> int | None:
+    """Bar index in `win` where A starts printing elsewhere / just after B stops elsewhere."""
+    lo_s, hi_s = bars[win[0] - 1], bars[win[1]]
+    for f_seg, f0, _f1 in spans.get(key_a or "", []):
+        if f_seg != seg and lo_s < f0 <= hi_s:
+            return bisect.bisect_left(bars, f0)
+    for f_seg, _f0, f1 in spans.get(key_b or "", []):
+        if f_seg != seg and lo_s <= f1 < hi_s:
+            return bisect.bisect_right(bars, f1)
+    return None
+
+
+def _refine_boundaries(
+    results: dict[int, SegResult],
+    bars_of: dict[int, list[int]],
+    seg_ticker: dict[int, str],
+    sessions: list[dt.date],
+    prices: _Prices,
+    spans: dict[str, list[tuple[int, int, int]]] | None = None,
+) -> dict[tuple[int, int], str]:
+    """D-045: an uncertain key switch inside one ticker's bars (window = the bars between the
+    last observation of key A and the first of key B) is judged on prices. The largest close
+    move between consecutive bars in the window ≥ `PRICE_BREAK` => the switch is placed there
+    (`by_price`: e.g. IR 2020-03-02, where Gardner Denver took the ticker and the old IR plc's
+    129 -> GDI's 33 jump sat inside the sid). Otherwise the line trades continuously across
+    the window (`approx`: a redomicile / holding-company FIGI re-issue such as AVGO 2018, BLK
+    2024): the bars on both sides are the same instrument's prints, only the label switch date
+    is approximate (if a recorded split falls inside the window, the switch is placed on it:
+    FIGIs are often re-issued with a reverse split). Moves are split-adjusted
+    (`_Prices.move`). Both resolve the uncertainty; missing closes leave it. Returns
+    `(seg, piece) -> "by_bars" | "by_price" | "approx"` and updates `results` in place.
+
+    First, bar evidence (`by_bars`, needs `spans`: key -> (seg, first sidx, last sidx) of its
+    pieces): one security prints under one ticker at a time, so if key A starts printing
+    under another ticker inside the window, its piece here ends just before; if key B stops
+    printing under another ticker inside the window, its piece here starts just after (FOX
+    2019-03-19: old 21st Century Fox continued as TFCF while Fox Corp took FOX at a −23 %
+    move, below the price-break threshold)."""
+    log_break = math.log(PRICE_BREAK)
+    req: list[tuple[str, dt.date]] = []
+    for seg, r in results.items():
+        for w in r.windows or []:
+            if w is not None:
+                b, t = bars_of[seg], seg_ticker[seg]
+                req += [(t, sessions[b[j]]) for j in range(w[0] - 1, w[1] + 1)]
+    prices.fetch(req)
+    status: dict[tuple[int, int], str] = {}
+    for seg in sorted(results):
+        r = results[seg]
+        if not r.windows or r.unc_left is None or r.unc_right is None:
+            continue
+        b, t = bars_of[seg], seg_ticker[seg]
+        for i, w in enumerate(r.windows):
+            if w is None or i == 0:
+                continue
+            if spans is not None:
+                j_bars = _bar_evidence(spans, seg, r.keys[i - 1], r.keys[i], b, w)
+                nxt = r.starts[i + 1] if i + 1 < len(r.starts) else len(b)
+                if j_bars is not None and r.starts[i - 1] < j_bars < nxt:
+                    r.starts[i] = j_bars
+                    status[(seg, i)] = "by_bars"
+                    r.unc_left[i] = False
+                    r.unc_right[i - 1] = False
+                    r.uncertain[i] = r.unc_left[i] or r.unc_right[i]
+                    r.uncertain[i - 1] = r.unc_left[i - 1] or r.unc_right[i - 1]
+                    continue
+            moves = [prices.move((t, sessions[b[j - 1]]), (t, sessions[b[j]]))
+                     for j in range(w[0], w[1] + 1)]  # fmt: skip
+            if any(m is None for m in moves) or not moves:
+                continue
+            best = max(range(len(moves)), key=lambda k: (moves[k], -k))
+            j = w[0] + best
+            nxt = r.starts[i + 1] if i + 1 < len(r.starts) else len(b)
+            split_js = [
+                jj for jj in range(w[0], w[1] + 1)
+                if any(sessions[b[jj - 1]] < d <= sessions[b[jj]] for d, _ in prices.splits(t))
+            ]  # fmt: skip
+            if moves[best] >= log_break and r.starts[i - 1] < j < nxt:  # type: ignore[operator]
+                r.starts[i] = j
+                status[(seg, i)] = "by_price"
+            else:
+                if split_js and r.starts[i - 1] < split_js[0] < nxt:
+                    r.starts[i] = split_js[0]
+                status[(seg, i)] = "approx"
+            r.unc_left[i] = False
+            r.unc_right[i - 1] = False
+            r.uncertain[i] = r.unc_left[i] or r.unc_right[i]
+            r.uncertain[i - 1] = r.unc_left[i - 1] or r.unc_right[i - 1]
+    return status
+
+
+def resolve(
+    bp: BarPairs,
+    snapshots: pl.DataFrame,
+    events: pl.DataFrame | None = None,
+    closes: CloseLookup | None = None,
+    splits: pl.DataFrame | None = None,
+) -> Resolved:
+    """Run D-004 resolution on in-memory inputs (see module docstring). With `closes`
+    (D-045) uncertain key switches are judged on split-adjusted prices (`_refine_boundaries`;
+    `splits`: reference rows `ticker, execution_date, ratio | split_from, split_to`), D-038
+    merges across a price break are refused and rename links across one are ambiguous."""
+    prices = _Prices(closes, splits) if closes is not None else None
     sessions = bp.sessions
     sess = pl.Series("session", sessions, dtype=pl.Date())
     n_sess = len(sessions)
@@ -589,6 +809,21 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
                 results[seg] = res
     else:
         bars_of = {}
+    seg_ticker = {seg: t for seg, t, *_ in seg_rows}
+    spans: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    for seg, _t, s0, s1, _d0, _d1 in seg_rows:
+        r, sb = results[seg], bars_of.get(seg)
+        for i, key in enumerate(r.keys):
+            if key is None:
+                continue
+            f0 = s0 if sb is None else sb[r.starts[i]]
+            f1 = s1 if sb is None or i + 1 >= len(r.keys) else sb[r.starts[i + 1] - 1]
+            spans[key].append((seg, f0, f1))
+    bstatus = (
+        _refine_boundaries(results, bars_of, seg_ticker, sessions, prices, spans)
+        if prices is not None
+        else {}
+    )
 
     # pieces
     rows = []
@@ -615,6 +850,9 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
                 reasons[sid].add("figi_backfilled")
             if key is not None and ((seg, key) in conflicts or key in r.blips):
                 reasons[sid].add("snapshot_conflict")
+            for st in (bstatus.get((seg, i)), bstatus.get((seg, i + 1))):
+                if st is not None:
+                    reasons[sid].add(f"boundary_{st}")
     pieces = pl.DataFrame(
         rows,
         schema={
@@ -629,7 +867,9 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
         },
         orient="row",
     ).sort(["ticker", "start_sidx"])
-    pieces, merges = _merge_figi_reassignments(pieces, snapshots, sessions)
+    pieces, merges, blocked = _merge_figi_reassignments(pieces, snapshots, sessions, prices)
+    for sid in blocked:
+        reasons[sid].add("merge_blocked_price_break")
     for sid in merges["into_sid"].to_list():
         reasons[sid].add("figi_merged")
     for sid in merges["merged_sid"].to_list():
@@ -710,12 +950,40 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
             .filter((pl.col("sidx") >= pl.col("e0")) & (pl.col("sidx") <= pl.col("e1")))
             .join(sid_codes, on="sid_code")
             .filter(pl.col("sid") != pl.col("composite_figi"))
-            .select("sid", "composite_figi")
-            .unique()
-            .sort(["sid", "composite_figi"])
+            .group_by("sid", "composite_figi", "tid")
+            .agg(pl.col("sidx").min().alias("c0"), pl.col("sidx").max().alias("c1"))
+            .join(bp.tickers, on="tid")
+            .sort(["sid", "composite_figi", "ticker"])
         )
-        for sid, figi in chk.rows():
-            reasons[sid].add("event_conflict")
+        # D-045: the holder of the contested bars is not uncertain when dated snapshots list
+        # the same ticker WITH its FIGI over the contested bars (OXY vs its warrant's FIGI
+        # whose event says "became OXY"; TAP vs TAP.A's 2005 event). The event's FIGI is.
+        snap_ok = snapshots.filter(
+            (pl.col("listing_kind") == "dated")
+            & pl.col("active")
+            & pl.col("composite_figi").is_not_null()
+        ).select(
+            pl.col("composite_figi").alias("sid"), "ticker", pl.col("snapshot_date").alias("d")
+        )
+        chk = chk.with_columns(
+            _session_dates(sessions, chk["c0"]).alias("d0"),
+            _session_dates(sessions, chk["c1"]).alias("d1"),
+        )
+        held = (
+            chk.join(snap_ok, on=["sid", "ticker"])
+            .filter(
+                (pl.col("d") >= pl.col("d0") - pl.duration(days=WINDOW_AFTER_DAYS))
+                & (pl.col("d") <= pl.col("d1") + pl.duration(days=WINDOW_AFTER_DAYS))
+            )
+            .select("sid", "composite_figi", "ticker")
+            .unique()
+        )
+        held_set = set(held.rows())
+        for sid, figi, ticker in chk.select("sid", "composite_figi", "ticker").rows():
+            if (sid, figi, ticker) in held_set:
+                reasons[sid].add("event_contradicted")
+            else:
+                reasons[sid].add("event_conflict")
             reasons[figi].add("event_conflict")
     n_mapped_pairs = mapped.height
     del mapped
@@ -723,22 +991,39 @@ def resolve(bp: BarPairs, snapshots: pl.DataFrame, events: pl.DataFrame | None =
     ticker_map = _ticker_map(pieces, sessions)
     attrs = _attrs(snapshots, ticker_map, set(kinds), sessions)
     securities = _securities(pieces, kinds, reasons, snapshots, attrs, sessions)
-    successors = _successors(securities, ticker_map, events, sessions)
+    successors = _successors(securities, ticker_map, events, sessions, prices)
 
     report = _report(securities, ticker_map, successors, pieces, bp, n_mapped_pairs)
     report["sid_merges"] = merges.height
+    report["sid_merges_blocked_price_break"] = len(blocked) // 2
+    report["boundaries_judged_on_prices"] = dict(sorted(_count(bstatus.values()).items()))
     report["ticker_conflicts"] = d042.report()
     return Resolved(securities, ticker_map, attrs, successors, report, pieces, merges)
 
 
+def _count(values: Any) -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for v in values:
+        out[v] += 1
+    return dict(out)
+
+
 def _merge_figi_reassignments(
-    pieces: pl.DataFrame, snapshots: pl.DataFrame, sessions: list[dt.date]
-) -> tuple[pl.DataFrame, pl.DataFrame]:
+    pieces: pl.DataFrame,
+    snapshots: pl.DataFrame,
+    sessions: list[dt.date],
+    prices: _Prices | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame, set[str]]:
     """D-038: within one ticker, FIGI A's piece followed by FIGI B's piece with no missing
     session in between (B's first bar = the session after A's last bar) and no conflicting CIK
     (interpreted strictly: A and B share a CIK) is a re-assignment of the same security:
     B is renamed to A everywhere and the two pieces become one. Guards: B has no earlier piece
-    anywhere, A no later one. Chains (A->B->C) collapse into A."""
+    anywhere, A no later one. Chains (A->B->C) collapse into A. D-045: with `prices`, a pair
+    whose split-adjusted close jumps by ≥ `MERGE_BREAK` (and not by a common split ratio,
+    `_split_like`) from A's last to B's first bar is NOT merged (smaller jumps on a same-CIK
+    re-issue are ordinary market moves inside the boundary window) (e.g.
+    WOLF 2025-09-29: old equity cancelled in Chapter 11, new shares 1.21 -> 22.1); both sids
+    are returned in the third value."""
     ciks: dict[str, set[str]] = defaultdict(set)
     for f, c in (
         snapshots.filter(pl.col("composite_figi").is_not_null() & pl.col("cik").is_not_null())
@@ -752,6 +1037,14 @@ def _merge_figi_reassignments(
     rows = pieces.sort(["ticker", "start_sidx"]).rows(named=True)
     target: dict[str, str] = {}
     merges = []
+    blocked: set[str] = set()
+    if prices is not None:
+        req = []
+        for a, b in zip(rows, rows[1:], strict=False):
+            if a["ticker"] == b["ticker"] and b["start_sidx"] == a["last_sidx"] + 1:
+                req += [(a["ticker"], sessions[a["last_sidx"]]),
+                        (b["ticker"], sessions[b["start_sidx"]])]  # fmt: skip
+        prices.fetch(req)
     for a, b in zip(rows, rows[1:], strict=False):
         if (
             a["ticker"] != b["ticker"]
@@ -767,13 +1060,22 @@ def _merge_figi_reassignments(
         ca, cb = ciks.get(a["sid"], set()), ciks.get(b["sid"], set())
         if not (ca & cb):  # need a shared CIK: without one, a no-gap ticker reuse looks alike
             continue
+        mv = (
+            prices.move((a["ticker"], sessions[a["last_sidx"]]),
+                        (b["ticker"], sessions[b["start_sidx"]]))
+            if prices is not None
+            else None
+        )  # fmt: skip
+        if mv is not None and mv >= math.log(MERGE_BREAK) and not _split_like(mv):
+            blocked |= {a["sid"], b["sid"]}
+            continue
         into = target.get(a["sid"], a["sid"])
         target[b["sid"]] = into
         merges.append((b["sid"], into, b["ticker"], sessions[a["last_sidx"]],
                        sessions[b["start_sidx"]], bool(a["_ur"] or b["_ul"])))  # fmt: skip
     mdf = pl.DataFrame(merges, schema=SID_MERGES_SCHEMA, orient="row").sort("merged_sid")
     if not merges:
-        return pieces, mdf
+        return pieces, mdf, blocked
     p = pieces.with_columns(pl.col("sid").replace(target)).sort(["ticker", "start_sidx"])
     # coalesce adjacent pieces of one ticker that now share a sid (the merged boundary vanishes)
     p = p.with_columns(
@@ -801,7 +1103,7 @@ def _merge_figi_reassignments(
         .select(pieces.columns)
         .sort(["ticker", "start_sidx"])
     )
-    return p, mdf
+    return p, mdf, blocked
 
 
 @dataclass
@@ -1262,8 +1564,13 @@ def _successors(
     ticker_map: pl.DataFrame,
     events: pl.DataFrame | None,
     sessions: list[dt.date],
+    prices: _Prices | None = None,
 ) -> pl.DataFrame:
-    """D-032 rename candidates; `ambiguous` when a sid has >1 candidate or vice versa."""
+    """D-032 rename candidates; `ambiguous` when a sid has >1 candidate or vice versa. D-045:
+    with `prices`, also when the split-adjusted close jumps by ≥ `PRICE_BREAK` from the sid's
+    last bar to the successor's first (a rename does not move the price; a cancelled and
+    re-issued equity, e.g. WOLF out of Chapter 11, does: holding 1:1 through it would invent a
+    gain)."""
     sidx = {d: i for i, d in enumerate(sessions)}
     sec = securities.select(
         "sid", "cik", "type", "first_bar", "last_bar", "first_ticker", "last_ticker"
@@ -1376,6 +1683,21 @@ def _successors(
     lk = lk.join(sib, on=["sid", "successor_sid"], how="left").with_columns(
         pl.col("siblings").fill_null(0)
     )
+    brk = pl.lit(False)
+    if prices is not None and lk.height:
+        req = [(t, d) for t, d in lk.select("last_ticker", "last_bar").rows()]
+        req += [(t, d) for t, d in lk.select("t_s", "successor_first_bar").rows()]
+        prices.fetch(req)
+        moves = [
+            prices.move((t, d), (ts, ds))
+            for t, d, ts, ds in lk.select(
+                "last_ticker", "last_bar", "t_s", "successor_first_bar"
+            ).rows()
+        ]
+        lk = lk.with_columns(
+            pl.Series("_brk", [m is not None and m >= math.log(PRICE_BREAK) for m in moves])
+        )
+        brk = pl.col("_brk")
     lk = lk.with_columns(
         (pl.col("f_s") - pl.col("l")).cast(pl.Int32).alias("gap_sessions"),
         (pl.col("type").is_not_null() & pl.col("type_s").is_not_null()).alias("type_known"),
@@ -1385,6 +1707,7 @@ def _successors(
             (pl.len().over("sid") > 1)
             | (pl.len().over("successor_sid") > 1)
             | ((pl.col("basis") == "cik") & (pl.col("siblings") > 0) & ~pl.col("same_ticker"))
+            | brk
         ).alias("ambiguous"),
     )
     return lk.select([pl.col(c).cast(t) for c, t in SUCCESSORS_SCHEMA.items()]).sort(
@@ -1541,7 +1864,10 @@ def build_identity(settings: Settings) -> IdentityResult:
     events = pl.read_parquet(ev_path) if ev_path.is_file() else None
     bp = stream_bar_pairs(paths, sessions)
     log.info("bar pairs: %d, tickers: %d", bp.pairs.height, bp.tickers.height)
-    res = resolve(bp, snaps, events)
+    ref_splits = pl.read_parquet(
+        paths.reference("splits"), columns=["ticker", "execution_date", "ratio"]
+    )
+    res = resolve(bp, snaps, events, stream_closes(paths), ref_splits)
     del bp, snaps
     year_files = sorted(paths.bars_raw.glob("year=*/data.parquet"))
     validation = validate_ticker_map(res.ticker_map, [pl.scan_parquet(f) for f in year_files])

@@ -308,6 +308,37 @@ def render_markdown(doc: dict[str, Any], frames: dict[str, pl.DataFrame]) -> str
         )
     )
 
+    w("\n### Engine view: D-043 split sanity and D-044 suspects\n")
+    w(
+        f"What `bars.adjust` / `bars.features` do with the same data (point-in-time, bars ≤ the "
+        f"event day only). Splits NOT applied because the ex-date prices contradict the ratio "
+        f"(D-043, `split_price_mismatch`): **{j.get('d043_split_price_mismatch', 0):,}** "
+        f"(`d043_split_price_mismatch.csv`). Missed-split candidates (D-044: close and open "
+        f"within 3 % of a split ratio k ≥ 2 vs the previous bar, volume shifted ×/÷ 4 of k; "
+        f"never applied; series break + `suspect_ca`): "
+        f"**{j.get('d044_suspect_ca', 0):,}** "
+        f"({j.get('d044_suspect_ca_mdv_ge_1m', 0):,} with mdv20 ≥ $1M; "
+        f"`d044_suspect_ca.csv`).\n"
+    )
+    w(
+        table(
+            frames.get("d044_suspect_ca"),
+            [
+                "sid",
+                "ticker",
+                "prev_session",
+                "session",
+                "prev_close",
+                "close",
+                "k",
+                "direction",
+                "vol_ratio",
+                "mdv20_prev",
+            ],
+            15,
+        )  # fmt: skip
+    )
+
     w("\n## 4. Splits and dividends\n")
     w(
         "D-029: splits of type forward_split, reverse_split AND stock_dividend are all applied as "

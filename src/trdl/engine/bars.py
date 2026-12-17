@@ -28,11 +28,29 @@ lying within that distance of a threshold may flip — not a lookahead.
 Rolling windows run over the sid's own bars (backward-looking, include t); with
 `warmup_sessions ≥ max_span_sessions − 1` sessions prepended, a year chunk yields the same
 features as the full history (left-truncation invariance, also tested).
+
+Corporate-action sanity (D-043, D-044), both point-in-time (bars ≤ the event day only):
+
+* D-043 — a recorded split on ex-date E is applied only if E's own bar agrees with its ratio:
+  `open_E/close_p` or `close_E/close_p` (p = the sid's previous bar) lies within ±35 % (log)
+  of `1/r`, or there is no bar on E or no previous bar (no evidence). Otherwise it is NOT
+  applied and is flagged `split_price_mismatch` (e.g. a TOT stock_dividend with r ≈ 87 on a
+  flat price). Applying or not changes S on dates < E by one constant, so ratios dated < E
+  are unaffected either way: truncation invariance holds.
+* D-044 — a missed-split *candidate* on session d (`suspect_corporate_actions`): no split was
+  applied between p and d, yet `close_sa_d/close_sa_p` and `open_sa_d/close_sa_p` are both
+  within ±3 % of 1/k (forward) or k (reverse) for a common split ratio k, and share volume
+  moved the way a split moves it (`volume_sa_d/volume_sa_p` within ×/÷ 4 of k resp. 1/k).
+  Only p and d are used (p at most `max_span_sessions` sessions earlier), never a later bar,
+  so no "did it revert" test. Candidates are never applied; `features` treats d as a series
+  break (a rolling window containing both p and d is null, so the security is ineligible
+  for entry until its windows refill after d) and sets `suspect_ca` on d.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -58,7 +76,31 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "adv20_usd",
     "mdv20_usd",
     "adv20_sh_sa",
+    "suspect_ca",
 )
+"""`suspect_ca` (D-044): True on the session d of a missed-split candidate. A trade held
+across it (entry fill < d ≤ exit fill) should be marked `suspect_corporate_action`."""
+
+SPLIT_PRICE_TOL = 0.35
+"""D-043: a split applies if day-E open or close vs previous close is within ±35 % (log) of 1/r."""
+SUSPECT_KS: tuple[float, ...] = (2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 40, 50, 100)
+"""D-044: common split ratios k (1.5 is excluded: a −33 % day is far too common)."""
+SUSPECT_PRICE_TOL = 0.03
+"""D-044: |log(q·k)| (forward) or |log(q/k)| (reverse) bound for close and open ratios."""
+SUSPECT_VOLUME_BAND = 4.0
+"""D-044: `volume_sa_d/volume_sa_p` must lie within ×/÷ this of k (forward) or 1/k (reverse)."""
+
+SUSPECT_SCHEMA: dict[str, pl.DataType] = {
+    "sid": pl.Utf8(),
+    "session": pl.Date(),  # d: first bar on the new basis
+    "prev_session": pl.Date(),  # p: the sid's previous bar
+    "k": pl.Float64(),
+    "direction": pl.Utf8(),  # "forward" (price ÷ k) | "reverse" (price × k)
+    "q_close": pl.Float64(),  # close_sa_d / close_sa_p
+    "q_open": pl.Float64(),  # open_sa_d / close_sa_p
+    "vol_ratio": pl.Float64(),  # volume_sa_d / volume_sa_p
+}
+"""Rows of `suspect_corporate_actions` (D-044 missed-split candidates)."""
 
 FLAG_SCHEMA: dict[str, pl.DataType] = {
     "kind": pl.Utf8(),  # "split" | "dividend"
@@ -69,7 +111,9 @@ FLAG_SCHEMA: dict[str, pl.DataType] = {
     "reason": pl.Utf8(),
 }
 """Reasons — split: `bad_ratio` (null/≤0/non-finite), `duplicate` (same sid, date, ratio; one
-copy applied), `conflict` (same sid+date, different ratios; none applied). Dividend:
+copy applied), `conflict` (same sid+date, different ratios; none applied),
+`split_price_mismatch` (D-043: day-E prices contradict the ratio; not applied; `factor` =
+the adjusted close move `q_close·r` it would have produced). Dividend:
 `non_usd`, `bad_amount` (null/≤0), `duplicate` (same sid, ex_date, amount; one applied),
 `no_prev_bar` (no bar of the sid before X), `factor_le_min` (f_X ≤ min_factor)."""
 
@@ -185,6 +229,44 @@ def _clean_splits(splits: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
     return s.sort(["sid", "execution_date"]), pl.concat(flags)
 
 
+def _check_split_prices(
+    sp: pl.DataFrame, bars: pl.DataFrame, tol: float
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """D-043: keep splits whose ex-date bar agrees with the ratio (or that have no ex-date bar
+    / no previous bar); flag the rest `split_price_mismatch`. Uses bars ≤ E only."""
+    if sp.height == 0:
+        return sp, _flags(sp, "split", "execution_date", "ratio", "split_price_mismatch")
+    b = bars.select("sid", "session", "open", "close")
+    on_e = sp.join(
+        b.rename({"session": "execution_date", "open": "_od", "close": "_cd"}),
+        on=["sid", "execution_date"],
+        how="left",
+    )
+    prev = b.select("sid", pl.col("session").alias("_p"), pl.col("close").alias("_cp"))
+    on_e = on_e.sort(["sid", "execution_date"]).join_asof(
+        prev.sort(["sid", "_p"]),
+        left_on="execution_date",
+        right_on="_p",
+        by="sid",
+        strategy="backward",
+        allow_exact_matches=False,
+        check_sortedness=False,
+    )
+    lim = math.log(1.0 + tol)
+
+    def agrees(px: str) -> pl.Expr:
+        return ((pl.col(px) / pl.col("_cp") * pl.col("ratio")).log().abs() <= lim).fill_null(False)
+
+    no_evidence = pl.col("_cd").is_null() | pl.col("_cp").is_null()
+    ok = no_evidence | agrees("_od") | agrees("_cd")
+    bad = on_e.filter(~ok).with_columns(
+        (pl.col("_cd") / pl.col("_cp") * pl.col("ratio")).alias("f")
+    )
+    flags = _flags(bad, "split", "execution_date", "ratio", "split_price_mismatch")
+    kept = on_e.filter(ok).select(sp.columns).sort(["sid", "execution_date"])
+    return kept, flags
+
+
 # --------------------------------------------------------------------------- dividends
 
 
@@ -255,6 +337,7 @@ def adjust(
     dividends: pl.DataFrame,
     *,
     min_factor: float = _DEFAULTS.dividend_min_factor,
+    split_price_tol: float | None = SPLIT_PRICE_TOL,
 ) -> Adjusted:
     """Add split/dividend factors and adjusted columns to raw bars (§6).
 
@@ -263,6 +346,8 @@ def adjust(
     and `ratio` (or `split_from, split_to`). `dividends`: `sid, ex_date, cash_amount` and
     optional `currency` (default USD). Rows with null `sid` are ignored (unmapped; reported
     by identity). Factors use only events of the same sid, over the loaded window.
+    D-043: splits contradicted by their ex-date prices are not applied and are flagged
+    `split_price_mismatch` (`split_price_tol=None` disables the check).
     """
     if bars.select(pl.struct("sid", "session").is_duplicated().any()).item():
         raise ValueError("bars must have one row per (sid, session)")
@@ -270,8 +355,11 @@ def adjust(
         raise ValueError("bars contain null/non-positive close; use drop_bad_bars first")
 
     sp, split_flags = _clean_splits(splits)
-    split_cum = _reverse_cumprod(sp, "execution_date", "inv")
     b = bars.with_columns(pl.col("sid").cast(pl.Utf8), pl.col("session").cast(pl.Date))
+    if split_price_tol is not None:
+        sp, mismatch = _check_split_prices(sp, b, split_price_tol)
+        split_flags = pl.concat([split_flags, mismatch])
+    split_cum = _reverse_cumprod(sp, "execution_date", "inv")
     b = _factor_after(b, "session", split_cum, "execution_date", "S")
 
     dv, div_flags = _dividend_factors(dividends, b, split_cum, min_factor)
@@ -312,12 +400,95 @@ def adjust(
     return Adjusted(out, flags.sort(["kind", "sid", "date", "reason"]), applied)
 
 
+def _with_sidx(adjusted: pl.DataFrame, sessions: pl.Series | Sequence[dt.date]) -> pl.DataFrame:
+    cal = pl.DataFrame({"session": pl.Series(list(sessions), dtype=pl.Date)})
+    cal = cal.unique().sort("session").with_row_index("_sidx")
+    df = adjusted.join(cal, on="session", how="left")
+    if df.select(pl.col("_sidx").is_null().any()).item():
+        raise ValueError("bar session missing from the session calendar")
+    return df.sort(["sid", "session"])
+
+
+def _mark_suspects(df: pl.DataFrame, max_gap_sessions: int) -> pl.DataFrame:
+    """D-044 on a frame sorted by (sid, session) with `_sidx`: adds `suspect_ca` and the
+    helper columns `_p, _qc, _qo, _vr, _k, _dir`. Uses only the bar d and its previous bar p
+    (at most `max_gap_sessions` sessions earlier)."""
+    c = "close_sa" if "close_sa" in df.columns else "close"
+    o = "open_sa" if "open_sa" in df.columns else "open"
+    v = "volume_sa" if "volume_sa" in df.columns else "volume"
+    prev_c = pl.col(c).shift(1).over("sid")
+    df = df.with_columns(
+        pl.col("session").shift(1).over("sid").alias("_p"),
+        (pl.col(c) / prev_c).alias("_qc"),
+        (pl.col(o) / prev_c).alias("_qo"),
+        (pl.col(v).cast(pl.Float64) / pl.col(v).cast(pl.Float64).shift(1).over("sid")).alias("_vr"),
+        (
+            pl.col("_sidx").cast(pl.Int64) - pl.col("_sidx").cast(pl.Int64).shift(1).over("sid")
+        ).alias("_gap"),
+    )
+    lt, lv = math.log(1.0 + SUSPECT_PRICE_TOL), math.log(SUSPECT_VOLUME_BAND)
+    lqc, lqo, lvr = pl.col("_qc").log(), pl.col("_qo").log(), pl.col("_vr").log()
+    near_gap = pl.col("_gap").le(max_gap_sessions)
+    k_expr: pl.Expr = pl.lit(None, pl.Float64)
+    dir_expr: pl.Expr = pl.lit(None, pl.Utf8)
+    for k in reversed(SUSPECT_KS):
+        lk = math.log(k)
+        fwd = ((lqc + lk).abs() <= lt) & ((lqo + lk).abs() <= lt) & ((lvr - lk).abs() <= lv)
+        rev = ((lqc - lk).abs() <= lt) & ((lqo - lk).abs() <= lt) & ((lvr + lk).abs() <= lv)
+        k_expr = pl.when(fwd | rev).then(pl.lit(float(k))).otherwise(k_expr)
+        dir_expr = (
+            pl.when(fwd)
+            .then(pl.lit("forward"))
+            .when(rev)
+            .then(pl.lit("reverse"))
+            .otherwise(dir_expr)
+        )
+    return df.with_columns(
+        pl.when(near_gap).then(k_expr).alias("_k"),
+        pl.when(near_gap).then(dir_expr).alias("_dir"),
+    ).with_columns(pl.col("_k").is_not_null().alias("suspect_ca"))
+
+
+def suspect_corporate_actions(
+    adjusted: pl.DataFrame,
+    sessions: pl.Series | Sequence[dt.date],
+    *,
+    max_gap_sessions: int = _DEFAULTS.feature_max_span_sessions,
+) -> pl.DataFrame:
+    """D-044 missed-split candidates (`SUSPECT_SCHEMA`, sorted by session, sid).
+
+    `adjusted`: output bars of `adjust` (raw columns are used if `*_sa` are absent). A row
+    means: on session d the sid's prices moved by a common split ratio k (close AND open vs
+    the previous bar p, adjusted for the splits actually applied) and share volume moved
+    the way a split would, but no split was applied. Never applied. Decided from p and d
+    only, so the result for d is the same for any loaded window containing p (left
+    truncation needs a warm-up ≥ `max_gap_sessions`) and never uses bars after d.
+    """
+    df = _mark_suspects(_with_sidx(adjusted, sessions), max_gap_sessions)
+    return (
+        df.filter("suspect_ca")
+        .select(
+            pl.col("sid").cast(pl.Utf8),
+            "session",
+            pl.col("_p").alias("prev_session"),
+            pl.col("_k").alias("k"),
+            pl.col("_dir").alias("direction"),
+            pl.col("_qc").alias("q_close"),
+            pl.col("_qo").alias("q_open"),
+            pl.col("_vr").alias("vol_ratio"),
+        )
+        .cast(SUSPECT_SCHEMA)  # type: ignore[arg-type]
+        .sort(["session", "sid"])
+    )
+
+
 def features(
     adjusted: pl.DataFrame,
     sessions: pl.Series | Sequence[dt.date],
     *,
     window_bars: int = _DEFAULTS.feature_window_bars,
     max_span_sessions: int = _DEFAULTS.feature_max_span_sessions,
+    series_breaks: bool = True,
 ) -> pl.DataFrame:
     """Features as of the close of each bar's session t (§6), columns `FEATURE_COLUMNS`.
 
@@ -325,20 +496,27 @@ def features(
     are null unless the `window_bars`-th most recent bar lies within the last
     `max_span_sessions` sessions of the calendar `sessions` (i.e. its session index is
     > idx(t) − max_span_sessions). Every bar session must be in `sessions`.
+
+    D-044: `suspect_ca` marks missed-split candidates (`suspect_corporate_actions`, previous
+    bar at most `max_span_sessions` back). With `series_breaks` (default) a candidate on d is
+    a series break: rolling features of any window holding a bar before d and d itself are
+    null, so they refill only `window_bars` bars after d (entry ineligible meanwhile).
     """
-    cal = pl.DataFrame({"session": pl.Series(list(sessions), dtype=pl.Date)})
-    cal = cal.unique().sort("session").with_row_index("_sidx")
-    df = adjusted.join(cal, on="session", how="left")
-    if df.select(pl.col("_sidx").is_null().any()).item():
-        raise ValueError("bar session missing from the session calendar")
+    df = _with_sidx(adjusted, sessions)
+    df = _mark_suspects(df, max_span_sessions)
     w = window_bars
-    df = df.sort(["sid", "session"]).with_columns(
+    df = df.with_columns(
         (pl.col("_sidx").cast(pl.Int64) - pl.col("_sidx").cast(pl.Int64).shift(w - 1).over("sid"))
         .lt(max_span_sessions)
         .fill_null(False)
         .alias("_ok"),
         (pl.col("close") * pl.col("volume")).alias("_dv"),
+        pl.col("suspect_ca").cast(pl.Int64).cum_sum().over("sid").alias("_brk"),
     )
+    if series_breaks:
+        # a break at the window's first bar is fine (the window starts on the new basis)
+        same_basis = pl.col("_brk") == pl.col("_brk").shift(w - 1).over("sid")
+        df = df.with_columns((pl.col("_ok") & same_basis.fill_null(False)).alias("_ok"))
 
     def roll(expr: pl.Expr, name: str) -> pl.Expr:
         return pl.when(pl.col("_ok")).then(expr.over("sid")).otherwise(None).alias(name)

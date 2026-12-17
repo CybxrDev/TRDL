@@ -16,9 +16,11 @@ from synth import Bar, Dividend, Split, SynthMarket
 from trdl.engine.bars import (
     FEATURE_COLUMNS,
     FLAG_SCHEMA,
+    SUSPECT_SCHEMA,
     adjust,
     drop_bad_bars,
     features,
+    suspect_corporate_actions,
     to_raw_price,
     to_raw_shares,
 )
@@ -122,6 +124,7 @@ def pit_view(f: pl.DataFrame) -> pl.DataFrame:
         (pl.col("close_tr") / pl.col("close_tr").shift(1).over("sid")).alias("tr_ret"),
         (pl.col("close_sa") / pl.col("close_sa").shift(1).over("sid")).alias("sa_ret"),
         (pl.col("adv20_sh_sa") * pl.col("S")).alias("adv20_sh_raw_t"),
+        "suspect_ca",
     )
 
 
@@ -294,7 +297,7 @@ def test_flags_splits() -> None:
         Split("X", d[3], 0, 2),  # ratio inf
         Split("X", d[4], 1, -2),
     ]
-    adj = adjust(*frames(m))
+    adj = adjust(*frames(m), split_price_tol=None)  # flat prices: only the cleaning rules
     reasons = adj.flags.select("date", "reason").rows()
     assert sorted(reasons) == sorted(
         [
@@ -329,6 +332,7 @@ def test_input_validation_and_drop_bad_bars() -> None:
 def test_adj3_features_vs_hand_computation() -> None:
     rng = random.Random(7)
     closes = [round(20 + rng.uniform(-3, 3), 2) for _ in range(25)]
+    closes = [c if i < 22 else round(c / 2, 2) for i, c in enumerate(closes)]  # D-043: real 2:1
     vols = [float(rng.randint(100_000, 900_000)) for _ in range(25)]
     m = SynthMarket(D0, D0 + dt.timedelta(days=45))
     d = m.sessions
@@ -466,3 +470,145 @@ def test_warmup_chunk_matches_full_history(case: tuple[SynthMarket, dt.date], wa
     assert_frame_equal(
         pit_view(full.filter(keep)), pit_view(part.filter(keep)), rel_tol=1e-9, abs_tol=1e-6
     )
+
+
+# --------------------------------------------------------------------------- D-043 / D-044
+
+
+def _series(
+    m: SynthMarket, tkr: str, rows: list[tuple[float, float, float]], start: int = 0
+) -> list[dt.date]:
+    """(open, close, volume) per consecutive session from `start`; high/low = max/min ± 1 %."""
+    days = m.sessions[start : start + len(rows)]
+    for d, (o, c, v) in zip(days, rows, strict=True):
+        m.set_bar(tkr, d, Bar(o, max(o, c) * 1.01, min(o, c) * 0.99, c, v))
+    return days
+
+
+def _flat(n: int, px: float = 100.0, vol: float = 1e6) -> list[tuple[float, float, float]]:
+    return [(px * (1 + 0.002 * (i % 3)), px * (1 + 0.002 * ((i + 1) % 3)), vol) for i in range(n)]
+
+
+def d043_market() -> SynthMarket:
+    """TOT: bogus stock_dividend r≈87 on a flat price. REAL: true 2:1 on day 10 (open 50.5,
+    close 51). REV: true 1:10 reverse on day 12. NOBAR: split on a day it did not trade."""
+    m = SynthMarket(D0, D0 + dt.timedelta(days=60))
+    d = m.sessions
+    _series(m, "TOT", _flat(20, 50.0))
+    m.splits.append(Split("TOT", d[8], 1, 87.09))  # ratio 87.09, price ~flat
+    real = _flat(10) + [(50.5, 51.0, 2.2e6)] + _flat(9, 51.0, 2e6)
+    _series(m, "REAL", real)
+    m.splits.append(Split("REAL", d[10], 1, 2))
+    rev = _flat(12, 2.0) + [(19.0, 21.0, 1e5)] + _flat(8, 21.0, 1e5)
+    _series(m, "REV", rev)
+    m.splits.append(Split("REV", d[12], 10, 1))
+    m.add_ticker("NOBAR", [10.0] * 6, skip=[d[3]])
+    m.splits.append(Split("NOBAR", d[3], 1, 3))
+    return m
+
+
+def test_d043_bogus_split_flagged_and_not_applied() -> None:
+    adj = adjust(*frames(d043_market()))
+    f = adj.flags.filter(pl.col("reason") == "split_price_mismatch")
+    assert f["sid"].to_list() == ["TOT"]
+    assert f["value"].item() == pytest.approx(87.09)
+    assert f["factor"].item() == pytest.approx(87.09, rel=0.02)  # adjusted move it would cause
+    tot = adj.bars.filter(pl.col("sid") == "TOT")
+    assert tot["S"].to_list() == [1.0] * 20  # not applied: no fake 87x
+    assert "TOT" not in adj.applied["sid"].to_list()
+
+
+def test_d043_real_splits_applied() -> None:
+    adj = adjust(*frames(d043_market()))
+    applied = dict(zip(adj.applied["sid"].to_list(), adj.applied["value"].to_list(), strict=True))
+    assert applied == {"REAL": 2.0, "REV": 0.1, "NOBAR": 3.0}  # NOBAR: no bar on E -> applied
+    real = adj.bars.filter(pl.col("sid") == "REAL")["close_sa"].to_list()
+    assert abs(real[10] / real[9] - 1) < 0.05  # adjusted series continuous across the split
+    rev = adj.bars.filter(pl.col("sid") == "REV")["close_sa"].to_list()
+    assert abs(rev[12] / rev[11] - 1) < 0.1
+    # tolerance edges: 1.30x off still applied, 1.40x off flagged
+    m = SynthMarket(D0, D0 + dt.timedelta(days=20))
+    d = m.sessions
+    _series(m, "A", [(100.0, 100.0, 1e6), (65.0, 65.0, 1e6)])  # 2:1 but at 0.65 -> q·r=1.3
+    _series(m, "B", [(100.0, 100.0, 1e6), (70.0, 70.0, 1e6)])  # q·r = 1.4
+    m.splits += [Split("A", d[1], 1, 2), Split("B", d[1], 1, 2)]
+    adj2 = adjust(*frames(m))
+    assert adj2.applied["sid"].to_list() == ["A"]
+    assert adj2.flags["sid"].to_list() == ["B"]
+    assert adjust(*frames(m), split_price_tol=None).applied.height == 2
+
+
+def test_d043_truncation_invariance() -> None:
+    m = d043_market()
+    full, flags_full = run(m)
+    for cut in m.sessions[:20]:
+        trunc, flags_trunc = run(truncate(m, cut))
+        assert_frame_equal(
+            pit_view(full.filter(pl.col("session") <= cut)), pit_view(trunc), rel_tol=1e-12
+        )
+        keep = pl.col("date") <= cut
+        assert_frame_equal(flags_full.filter(keep), flags_trunc.filter(keep))
+
+
+def d044_market() -> SynthMarket:
+    """MISS: unrecorded 2:1 on day 25 (open and close halve, volume doubles). CRASH: −50 %
+    on day 25 with 20x volume (news, not a split). GAPUP: +100 % open AND close on 4.5x
+    volume (a reverse split would cut volume)."""
+    m = SynthMarket(D0, D0 + dt.timedelta(days=90))
+    _series(m, "MISS", _flat(25) + [(50.2, 50.4, 2.1e6)] + _flat(30, 50.4, 2e6))
+    _series(m, "CRASH", _flat(25) + [(50.2, 50.4, 2e7)] + _flat(30, 50.4, 3e6))
+    _series(m, "GAPUP", _flat(25) + [(200.4, 200.1, 4.5e6)] + _flat(30, 200.1, 2e6))
+    return m
+
+
+def test_d044_missed_split_candidate_detected_point_in_time() -> None:
+    m = d044_market()
+    d = m.sessions
+    bars, splits, divs = frames(m)
+    adj = adjust(bars, splits, divs)
+    sus = suspect_corporate_actions(adj.bars, d)
+    assert dict(sus.schema) == SUSPECT_SCHEMA
+    assert sus.select("sid", "session", "prev_session", "k", "direction").rows() == [
+        ("MISS", d[25], d[24], 2.0, "forward")
+    ]
+    assert sus["vol_ratio"].item() == pytest.approx(2.1)
+    # nothing after d is needed: truncating right at d gives the same answer
+    tb, ts, tv = frames(truncate(m, d[25]))
+    assert_frame_equal(suspect_corporate_actions(adjust(tb, ts, tv).bars, d[:26]), sus)
+    # a recorded (applied) split on d removes the candidate
+    m.splits.append(Split("MISS", d[25], 1, 2))
+    assert suspect_corporate_actions(adjust(*frames(m)).bars, d).height == 0
+
+
+def test_d044_series_break_until_windows_refill() -> None:
+    m = d044_market()
+    d = m.sessions
+    f, _ = run(m)
+    miss = f.filter(pl.col("sid") == "MISS")
+    assert miss.filter(pl.col("suspect_ca"))["session"].to_list() == [d[25]]
+    sma = dict(zip(miss["session"].to_list(), miss["sma20_tr"].to_list(), strict=True))
+    adv = dict(zip(miss["session"].to_list(), miss["adv20_usd"].to_list(), strict=True))
+    assert sma[d[24]] is not None
+    for i in range(25, 25 + 19):  # windows holding d24 and d25: null (entry ineligible)
+        assert sma[d[i]] is None and adv[d[i]] is None
+    assert sma[d[44]] is not None  # the first window starting at d25
+    assert sma[d[44]] == pytest.approx(50.4, rel=0.01)  # no 100 -> 50 artefact in the mean
+    crash = f.filter(pl.col("sid") == "CRASH")
+    assert crash["suspect_ca"].sum() == 0 and crash["sma20_tr"].null_count() == 19
+    # the break can be switched off (raw behaviour)
+    bars, splits, divs = frames(m)
+    nb = features(adjust(bars, splits, divs).bars, d, series_breaks=False)
+    assert nb.filter(pl.col("sid") == "MISS")["sma20_tr"].null_count() == 19
+
+
+def test_d044_chunked_equals_full_history() -> None:
+    m = d044_market()
+    sess = m.sessions
+    bars, splits, divs = frames(m)
+    full = features(adjust(bars, splits, divs).bars, sess)
+    for i0 in (5, 20, 24, 25, 26, 40):
+        first = sess[max(0, i0 - 29)]
+        part_adj = adjust(bars.filter(pl.col("session") >= first), splits, divs).bars
+        part = features(part_adj, [x for x in sess if x >= first])
+        keep = pl.col("session") >= sess[i0]
+        assert_frame_equal(pit_view(full.filter(keep)), pit_view(part.filter(keep)), rel_tol=1e-9)
