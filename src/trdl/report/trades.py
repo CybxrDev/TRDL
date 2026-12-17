@@ -6,10 +6,10 @@ Purpose: every trade must be checkable by hand against the raw day flat files wi
 Invariants:
 - `trades.csv` columns are exactly `TRADE_COLUMNS`: the spec §12 columns in order, then the
   D-033 extras (`delist_class, haircut, last_raw_close, last_raw_close_date, split_basis_note`)
-  plus `renamed_from` (D-032) and `signal_src`. Floats are written with
-  `repr` (shortest round-trip), dates ISO, `None` as empty, bools `true`/`false`; rows keep
-  the input order (trade_id order). Output depends only on the input → usable for
-  `results_hash`.
+  plus `renamed_from` (D-032), `signal_src` and `suspect_corporate_action` (D-044). Floats
+  are written with `repr` (shortest round-trip), dates ISO, `None` as empty, bools
+  `true`/`false`; rows keep the input order (trade_id order). Output depends only on the
+  input → usable for `results_hash`.
 - Markdown rounds floats to 4 dp at render time only; nothing is rounded in the CSV.
 - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
 - Writers go through `atomic_write_bytes`, so nothing is ever written under `raw_root`.
@@ -71,6 +71,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "split_basis_note",
     "renamed_from",
     "signal_src",
+    "suspect_corporate_action",  # D-044
 )
 SPEC_COLUMNS: tuple[str, ...] = TRADE_COLUMNS[: TRADE_COLUMNS.index("identity_uncertain") + 1]
 """The §12 columns, in spec order (a prefix of `TRADE_COLUMNS`)."""

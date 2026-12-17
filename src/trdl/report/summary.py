@@ -1,7 +1,8 @@
 """Run summary markdown (`summary.md`, §12).
 
 Sections: run + period, hashes, metrics (as passed by the engine), exits by reason,
-delisting/stale trades (count + P&L, unknown-class full-loss sensitivity), cost totals derived
+delisting/stale trades (count + P&L, unknown-class full-loss sensitivity), D-044 suspect
+corporate-action trades (metrics with and without them), cost totals derived
 from the trade list, universe exclusions, warnings, and how to check a trade by hand against the
 raw day files (`zcat … | grep`).
 
@@ -98,6 +99,30 @@ def _metric_lines(m: Mapping[str, object], indent: str = "") -> list[str]:
     return out
 
 
+def suspect_lines(trades: Sequence[TradeRecord]) -> list[str]:
+    """D-044: trade metrics with and without trades held across a missed-split candidate."""
+    sus = [t for t in trades if t.suspect_corporate_action]
+    if not sus:
+        return ["- none: no trade was held across a missed-split candidate"]
+
+    def line(label: str, ts: Sequence[TradeRecord]) -> str:
+        n = len(ts)
+        wins = sum(1 for t in ts if t.net_pnl > 0)
+        mean = sum(t.net_return_pct for t in ts) / n if n else None
+        win = f"{wins / n:.4f}" if n else "n/a"
+        return (
+            f"- {label}: trades {n}, win_rate {win}, mean_net_return_pct {fmt(mean)}, "
+            f"net_pnl {fmt(sum((t.net_pnl for t in ts), 0.0))}"
+        )
+
+    ids = ", ".join(str(t.trade_id) for t in sus[:20]) + (" …" if len(sus) > 20 else "")
+    return [
+        f"- suspect trades: {len(sus)} (trade_id {ids})",
+        line("with suspect trades", trades),
+        line("without suspect trades", [t for t in trades if not t.suspect_corporate_action]),
+    ]
+
+
 def render_summary(
     *,
     run_id: str,
@@ -144,6 +169,9 @@ def render_summary(
             f"{fmt(sum(t.net_pnl_unknown_full_loss for t in unk))} vs "
             f"{fmt(sum(t.net_pnl for t in unk))} ({len(unk)} trades)"
         )
+
+    out += ["", "## Suspect corporate actions (D-044)", ""]
+    out += suspect_lines(trades)
 
     out += ["", "## Cost totals (from trade list, $)", ""]
     out += [f"- {k}: {fmt(v)}" for k, v in cost_totals(trades).items()]

@@ -99,6 +99,7 @@ class Position:
     last_close_file: float | None = None  # close of the last bar exactly as in its day file
     split_since_last_bar: float = 1.0  # product of split ratios applied after the last bar
     renamed_from: str | None = None  # entry sid if the position continued under a successor
+    suspect_corporate_action: bool = False  # D-044: held across a missed-split candidate
 
     @property
     def cost_basis(self) -> float:
@@ -171,6 +172,9 @@ class TradeRecord:
     basis of `exit_src`."""
     renamed_from: str | None = None
     """D-032: entry sid when the position continued under a successor sid (`sid` = exit sid)."""
+    suspect_corporate_action: bool = False
+    """D-044: held across a missed-split candidate session d (entry fill session < d ≤ exit
+    session) of its sid; P&L may be wrong because the split was never applied."""
 
 
 @dataclass(frozen=True)
@@ -491,6 +495,7 @@ class Portfolio:
             last_raw_close_date=pos.last_bar_session if forced else None,
             split_basis_note=note,
             renamed_from=pos.renamed_from,
+            suspect_corporate_action=pos.suspect_corporate_action,
         )
         self._next_trade_id += 1
         self.trades.append(rec)

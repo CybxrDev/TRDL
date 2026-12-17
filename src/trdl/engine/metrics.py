@@ -8,6 +8,10 @@ Invariants:
 - `equity` rows are marks at raw closes BEFORE the end-of-period liquidation; `final_cash`
   (after liquidation) is what `total_return` uses, so `final_cash − initial_cash = Σ net_pnl`.
   `total_return_mtm` is the last mark-to-market equity.
+- D-044: `suspect_corporate_action` reports the trades held across a missed-split candidate
+  and the trade-level metrics WITH and WITHOUT them (`total_return` without them is
+  `Σ net_pnl / initial_cash` of the remaining trades, a non-compounded approximation: the
+  equity curve cannot be replayed without those trades).
 """
 
 from __future__ import annotations
@@ -15,11 +19,12 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from trdl.config import EngineConfig
 from trdl.engine import costs
+from trdl.engine.portfolio import TradeRecord
 from trdl.eval import metrics as em
 
 if TYPE_CHECKING:
@@ -32,11 +37,41 @@ ENGINE_EVENTS = (
     "unfilled_no_bar",
     "skipped_already_held",
     "rename_continuation",
+    "suspect_corporate_action",
+    "gross_limited",
+    "rebalance_out",
 )
 
 
 def _f(x: float | None) -> float | None:
     return x if x is not None and math.isfinite(x) else None
+
+
+def _trade_stats(trades: Sequence[TradeRecord], init: float) -> dict[str, Any]:
+    n = len(trades)
+    rets = sorted(t.net_return_pct for t in trades)
+    pnl = math.fsum(t.net_pnl for t in trades)
+    return {
+        "n_trades": n,
+        "win_rate": sum(1 for t in trades if t.net_pnl > 0) / n if n else None,
+        "mean_net_return_pct": sum(rets) / n if n else None,
+        "median_net_return_pct": statistics.median(rets) if n else None,
+        "net_pnl": pnl,
+        "total_return_simple": pnl / init if init > 0 else None,
+    }
+
+
+def suspect_ca_metrics(trades: Sequence[TradeRecord], init: float) -> dict[str, Any]:
+    """D-044: trade-level metrics with all trades and without `suspect_corporate_action`
+    trades, plus the suspect count and P&L."""
+    sus = [t for t in trades if t.suspect_corporate_action]
+    clean = [t for t in trades if not t.suspect_corporate_action]
+    return {
+        "count": len(sus),
+        "net_pnl": math.fsum(t.net_pnl for t in sus),
+        "with_suspect": _trade_stats(trades, init),
+        "without_suspect": _trade_stats(clean, init),
+    }
 
 
 def compute_metrics(
@@ -125,6 +160,7 @@ def compute_metrics(
                 t.net_pnl_unknown_full_loss for t in trades
             ),
         },
+        "suspect_corporate_action": suspect_ca_metrics(trades, init),
         "universe_exclusions": dict(sorted(state.exclusions.items())),
         "data": dict(sorted((data_stats or {}).items())),
     }

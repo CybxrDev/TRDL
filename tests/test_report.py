@@ -163,6 +163,7 @@ def test_columns_exactly_spec_order():
         "split_basis_note",
         "renamed_from",
         "signal_src",
+        "suspect_corporate_action",
     )
     assert set(TRADE_COLUMNS) <= {f for f in TradeRecord.__dataclass_fields__}
 
