@@ -150,6 +150,7 @@ def check(
     overrides: Mapping[str, str | Value] | None = None,
     off_grid: bool = False,
     known_tickers: Iterable[str] | None = None,
+    events_available: bool = False,
 ) -> CheckReport:
     """Run phases 1–7 on a parsed rule.
 
@@ -157,8 +158,10 @@ def check(
     float param, §3.1); without it a param is integer iff all its values are integral.
     ``overrides`` (``--param k=v``; strings are parsed as number literals with units) must be
     on the grid unless ``off_grid``. ``known_tickers`` enables W105 for ``of()`` tickers.
+    ``events_available`` (EDGAR event tables exist, `trdl.edgar.provider.
+    edgar_events_available`) suppresses W104; argument types/dimensions are checked either way.
     """
-    c = _Checker(rule, source, overrides or {}, off_grid, known_tickers)
+    c = _Checker(rule, source, overrides or {}, off_grid, known_tickers, events_available)
     return c.run()
 
 
@@ -168,6 +171,7 @@ def check_source(
     overrides: Mapping[str, str | Value] | None = None,
     off_grid: bool = False,
     known_tickers: Iterable[str] | None = None,
+    events_available: bool = False,
 ) -> CheckReport:
     """Parse then check; parse errors are returned alone (semantic phases are skipped)."""
     parsed = parse_partial(source)
@@ -180,6 +184,7 @@ def check_source(
         overrides=overrides,
         off_grid=off_grid,
         known_tickers=known_tickers,
+        events_available=events_available,
     )
     if not parsed.diagnostics:
         return report
@@ -224,8 +229,10 @@ class _Checker:
         overrides: Mapping[str, str | Value],
         off_grid: bool,
         known_tickers: Iterable[str] | None,
+        events_available: bool = False,
     ) -> None:
         self.rule = rule
+        self.events_available = events_available
         self.lines = source.splitlines() if source is not None else None
         self.overrides = overrides
         self.allow_off_grid = off_grid
@@ -574,6 +581,10 @@ class _Checker:
                 v = self._int_const(node, where, code, arg.min, sessions_ok=arg.kind == "sessions")
                 if v is None:
                     failed = True
+                elif arg.max is not None and v > arg.max:
+                    self.err(E303, node.span, f"{where} must be at most {arg.max} sessions, "
+                             f"got {v}")  # fmt: skip
+                    failed = True
                 else:
                     windows[arg.name] = v
             elif arg.kind == "string":
@@ -582,8 +593,19 @@ class _Checker:
                     self.err(E302, node.span, f"{where} must be a string literal like \"SPY\"",
                              f"signature: {spec.signature()}")  # fmt: skip
                     failed = True
+                elif arg.choices is not None and node.value not in arg.choices:
+                    opts = ", ".join(f'"{c}"' for c in arg.choices)
+                    self.err(E302, node.span, f"{where} must be one of {opts}, "
+                             f'got "{node.value}"', f"signature: {spec.signature()}")  # fmt: skip
+                    failed = True
                 elif spec.category == "of":
                     self.of_tickers.append((node.value, node.span))
+            elif arg.kind == "flag":
+                if not isinstance(node, A.Bool):
+                    self._mark_used(node)
+                    self.err(E302, node.span, f"{where} must be true or false",
+                             f"signature: {spec.signature()}")  # fmt: skip
+                    failed = True
             elif arg.kind == "list":
                 ok = isinstance(node, A.Call) and node.name == LIST_CALL and not node.kwargs
                 ok = ok and all(isinstance(x, A.String) for x in node.args)  # type: ignore[union-attr]
@@ -777,7 +799,7 @@ class _Checker:
         rebalance = r.portfolio.rebalance if r.portfolio is not None else None
         if r.entry.rank is None and rebalance in (None, "daily"):
             self.err(W102, r.entry.span)
-        if self.event_spans:
+        if self.event_spans and not self.events_available:
             self.err(W104, self.event_spans[0], "event functions need SEC EDGAR data (M4); "
                      "backtests exit 2 until then")  # fmt: skip
         if self.known is not None:

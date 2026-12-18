@@ -25,6 +25,7 @@ Invariants.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -61,7 +62,7 @@ def display_dim(dim: str) -> str:
 # --------------------------------------------------------------------------------------------
 # Registry types
 
-ArgKind = Literal["expr", "window", "sessions", "string", "list", "const"]
+ArgKind = Literal["expr", "window", "sessions", "string", "list", "const", "flag"]
 Category = Literal[
     "field", "series", "elementwise", "xs", "of", "market", "calendar", "event", "state"
 ]
@@ -75,7 +76,11 @@ class Arg:
     ``window`` integer bars ≥ ``min`` (bare integer literal or integer param, E303);
     ``sessions`` integer sessions ≥ ``min`` (``Nd``, bare integer or integer param);
     ``string`` a string literal; ``list`` a ``[...]`` of strings;
-    ``const`` a constant expression (literals/params) of dimension ``dims``.
+    ``const`` a constant expression (literals/params) of dimension ``dims``;
+    ``flag`` a ``true``/``false`` literal.
+    ``max`` caps a window/sessions argument (E303); ``choices`` restricts a string literal
+    (E302). ``omit_default``: the canonical form drops the argument when it equals its
+    default, so adding it to an existing function does not change existing rule hashes.
     A ``default`` makes the argument optional: a *leading* optional positional is skipped when
     fewer positionals are given (``sma(20)`` ≡ ``sma(close, 20)``).
     """
@@ -86,6 +91,9 @@ class Arg:
     min: int = 1
     dims: frozenset[str] | None = None
     keyword_only: bool = False
+    max: int | None = None
+    choices: tuple[str, ...] | None = None
+    omit_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +133,10 @@ class FunctionSpec:
 def _expr_text(e: A.Expr) -> str:
     if isinstance(e, A.Ident):
         return e.name
+    if isinstance(e, A.String):
+        return f'"{e.value}"'
+    if isinstance(e, A.Bool):
+        return "true" if e.value else "false"
     if isinstance(e, A.Number):
         v = e.value
         return str(int(v)) if v == int(v) else repr(v)
@@ -287,15 +299,35 @@ def _spec_list() -> list[FunctionSpec]:
             warmup=_w(lambda n: n), impl=None,
             doc="composed by the compiler from of(benchmark, return(n))")  # fmt: skip
 
-    # -- events (provider-backed, M4 data)
-    within = Arg("within", "sessions", keyword_only=False)
+    # -- events (provider-backed, M4 data; spec M4 §7). Arguments added in M4 to the M2
+    # signatures carry `omit_default` so M2 rule hashes do not change.
+    cap = 252  # E303 window cap (sessions)
+    within = Arg("within", "sessions", max=cap)
+    items = Arg("items", "list", A.Call("[]"))
+    roles = ("any", "officer", "director", "ceo_cfo", "officer_or_director")
+    role = Arg("role", "string", A.String("any"), keyword_only=True, choices=roles)
+    side = Arg("side", "string", choices=("buy", "sell"))
     add(name="filed", category="event", result=BOOL,
-        args=(Arg("form", "string"), within, Arg("items", "list", A.Call("[]"))),
+        args=(Arg("form", "string"), within, items,
+              Arg("amended", "flag", A.Bool(False), keyword_only=True, omit_default=True)),
         warmup=lambda w: w["within"] - 1)  # fmt: skip
     for name in ("insider_buy", "insider_sell"):
         add(name=name, category="event", result=BOOL,
-            args=(within, Arg("min_value", "const", A.Number(0.0), dims=frozenset({DOLLARS}))),
+            args=(within, Arg("min_value", "const", A.Number(0.0), dims=frozenset({DOLLARS})),
+                  dataclasses.replace(role, omit_default=True),
+                  Arg("min_insiders", "window", A.Number(1.0), keyword_only=True,
+                      omit_default=True),
+                  Arg("exclude_planned", "flag", A.Bool(False), keyword_only=True,
+                      omit_default=True)),
             warmup=lambda w: w["within"] - 1)  # fmt: skip
+    add(name="insider_value", category="event", result=DOLLARS, args=(side, within, role),
+        warmup=lambda w: w["within"] - 1)  # fmt: skip
+    add(name="insider_count", category="event", result=NUMBER, args=(side, within, role),
+        warmup=lambda w: w["within"] - 1)  # fmt: skip
+    add(name="days_since_filed", category="event", result=SESSIONS,
+        args=(Arg("form", "string"), items,
+              Arg("max", "sessions", A.Number(252.0), keyword_only=True, max=cap)),
+        warmup=lambda w: w["max"])  # fmt: skip
     return out
 
 
@@ -331,6 +363,8 @@ def _validate_registry() -> None:
         for a in f.args:
             if a.kind in ("window", "sessions") and a.min < 0:
                 raise RuntimeError(f"{f.name}({a.name}): negative windows are lookahead")
+            if a.omit_default and a.default is None:
+                raise RuntimeError(f"{f.name}({a.name}): omit_default needs a default")
 
 
 _validate_registry()

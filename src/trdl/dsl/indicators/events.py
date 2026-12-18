@@ -1,19 +1,42 @@
-"""Event predicates: provider interface and test provider (spec M2 §10, P-9).
+"""Event predicates and values: provider interface, shared semantics, test provider
+(spec M2 §10, P-9; M4 spec §7).
 
-Kinds and arguments (`args` mapping, as resolved by the compiler):
+Kinds and arguments (`args` mapping, as resolved by the compiler; omitted optional arguments
+take the defaults below):
 
-* `filed`: `form` (str, required), `within` (int sessions ≥ 1, required), `items` (sequence of
-  str, optional — true if the filing lists **any** of them).
-* `insider_buy` / `insider_sell`: `within` (required), `min_value` (dollars, optional — the
-  event's `value` must be ≥ it).
+* `filed` (flag): `form` (str, required), `within` (int sessions ≥ 1, required), `items`
+  (sequence of str — true if the filing lists **any** of them), `amended` (bool, default
+  false). `form` matches the event's `form_base` (`8-K/A` → `8-K`); amended filings count only
+  with `amended=true`.
+* `insider_buy` / `insider_sell` (flag): `within` (required), `min_value` (dollars, default 0),
+  `role` (`any|officer|director|ceo_cfo|officer_or_director`, default `any`), `min_insiders`
+  (int ≥ 1, default 1), `exclude_planned` (bool, default false: drop events whose 10b5-1 flag
+  is true; a null flag is kept). With `min_insiders = 1`: some event in the window has
+  `value ≥ min_value` (when `min_value > 0` an event with null value does not qualify). With
+  `min_insiders > 1`: at least that many distinct owners over the window's events and the
+  window's summed value ≥ `min_value`.
+* `insider_value` (value, dollars): `side` (`buy|sell`), `within`, `role` — Σ event value in
+  the window (null values count 0); `insider_count` (value, number): distinct owners in the
+  window. Both are **0** when no event is in the window and the sid is mapped to a CIK at t,
+  **null** when the sid has no CIK mapping at t (provider's `mapped` intervals).
+* `days_since_filed` (value, sessions): `form`, `items`, `amended`, `max` (default 252) —
+  `sidx(t) − sidx(available)` of the latest matching event, null if none in the last `max`
+  sessions (values 0 … max−1).
 
-`within = N` ⇒ the flag at (sid, t) is true iff an event matching the predicate has
-`available_session` among the last N sessions of the data calendar incl. t, i.e.
-`sidx(t) − N < sidx(available) ≤ sidx(t)`.
+`within = N` ⇒ the window at (sid, t) holds the events with `available_session` among the last
+N sessions of the data calendar incl. t, i.e. `sidx(t) − N < sidx(available) ≤ sidx(t)`.
 
-**No lookahead contract.** The flag at (sid, t) depends only on events with
-`available_session ≤ t`. The provider assigns `available_session` from the EDGAR acceptance
-timestamp (data rule 4; proposed cutoff for M4: accepted ≤ 16:00 ET of t ⇒ t, else next session).
+Calendar placement: an `available_session` that is not a calendar session (weekend, missing
+day) moves to the **next** calendar session (never earlier); after the last session the event
+is dropped; **before the first calendar session** the event lies before every window (
+warm-up filings must not pile up on the first data session).
+
+Exactness: window sums use integer cents and integer owner counts (cumulative sums + backward
+as-of joins), so results do not depend on float summation order.
+
+**No lookahead contract.** The value at (sid, t) depends only on events with
+`available_session ≤ t` (every join is a backward as-of on the session index). The provider
+assigns `available_session` from the EDGAR acceptance timestamp (data rule 4, M4 §3.2).
 """
 
 from __future__ import annotations
@@ -25,20 +48,45 @@ from typing import Any, Protocol, runtime_checkable
 import polars as pl
 
 KINDS = ("filed", "insider_buy", "insider_sell")
+VALUE_KINDS = ("insider_value", "insider_count", "days_since_filed")
+ROLES = ("any", "officer", "director", "ceo_cfo", "officer_or_director")
+SIDES = ("buy", "sell")
+MAX_WINDOW = 252  # spec M4 §7 (E303)
+_INSIDER = {"within", "min_value", "role", "min_insiders", "exclude_planned"}
 _ALLOWED_ARGS = {
-    "filed": {"form", "within", "items"},
-    "insider_buy": {"within", "min_value"},
-    "insider_sell": {"within", "min_value"},
+    "filed": {"form", "within", "items", "amended"},
+    "insider_buy": _INSIDER,
+    "insider_sell": _INSIDER,
+    "insider_value": {"side", "within", "role"},
+    "insider_count": {"side", "within", "role"},
+    "days_since_filed": {"form", "items", "amended", "max"},
+}
+_DEFAULTS: dict[str, Any] = {
+    "items": (),
+    "amended": False,
+    "min_value": 0.0,
+    "role": "any",
+    "min_insiders": 1,
+    "exclude_planned": False,
+    "max": MAX_WINDOW,
 }
 _NEEDS = {
     "filed": "filed() needs SEC EDGAR data (milestone M4)",
     "insider_buy": "insider_buy() needs SEC Form 4 data (milestone M4)",
     "insider_sell": "insider_sell() needs SEC Form 4 data (milestone M4)",
 }
+_ROLE_COLS = {
+    "officer": ["any_officer"],
+    "director": ["any_director"],
+    "ceo_cfo": ["ceo_cfo"],
+    "officer_or_director": ["any_officer", "any_director"],
+}
+_BEFORE = -(10**9)  # session index of events before the first calendar session
+_FORM_ALIASES = {"SCHEDULE 13D": "SC 13D", "SCHEDULE 13G": "SC 13G"}
 
 
 class EventDataUnavailable(Exception):
-    """No event data is loaded for this kind (CLI exit code 2 until M4)."""
+    """No event data is loaded for this kind (CLI exit code 2 when EDGAR tables are absent)."""
 
 
 @runtime_checkable
@@ -51,97 +99,357 @@ class EventProvider(Protocol):
         ...
 
 
-def _check(kind: str, args: Mapping[str, Any]) -> int:
+# ---- arguments -------------------------------------------------------------------------------
+
+
+def _int_arg(kind: str, name: str, v: Any, lo: int, hi: int | None) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < lo or (hi is not None and v > hi):
+        rng = f"{lo}..{hi}" if hi is not None else f"≥ {lo}"
+        raise ValueError(f"{kind}(): `{name}` must be an integer number of sessions {rng}")
+    return v
+
+
+def resolve_args(kind: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate `args` for `kind` and fill defaults."""
     if kind not in _ALLOWED_ARGS:
-        raise ValueError(f"unknown event kind {kind!r}; expected one of {KINDS}")
+        raise ValueError(f"unknown event kind {kind!r}; expected one of {KINDS + VALUE_KINDS}")
     extra = set(args) - _ALLOWED_ARGS[kind]
     if extra:
         raise ValueError(f"{kind}(): unknown argument(s) {sorted(extra)}")
-    within = args.get("within")
-    if isinstance(within, bool) or not isinstance(within, int) or within < 1:
-        raise ValueError(f"{kind}(): `within` must be an integer number of sessions ≥ 1")
-    if kind == "filed" and not isinstance(args.get("form"), str):
-        raise ValueError("filed(): `form` (string) is required")
-    return within
+    out = {k: args.get(k, _DEFAULTS.get(k)) for k in _ALLOWED_ARGS[kind]}
+    if "within" in out:
+        if out["within"] is None:
+            raise ValueError(f"{kind}(): `within` must be an integer number of sessions ≥ 1")
+        out["within"] = _int_arg(kind, "within", out["within"], 1, None)
+    if "max" in out:
+        out["max"] = _int_arg(kind, "max", out["max"], 1, None)
+    if "form" in out and not isinstance(out["form"], str):
+        raise ValueError(f"{kind}(): `form` (string) is required")
+    if "side" in out and out["side"] not in SIDES:
+        raise ValueError(f"{kind}(): `side` must be one of {SIDES}")
+    if "role" in out and out["role"] not in ROLES:
+        raise ValueError(f"{kind}(): `role` must be one of {ROLES}")
+    if "min_insiders" in out:
+        out["min_insiders"] = _int_arg(kind, "min_insiders", out["min_insiders"], 1, None)
+    if "min_value" in out:
+        out["min_value"] = float(out["min_value"] if out["min_value"] is not None else 0.0)
+    if "items" in out:
+        out["items"] = tuple(str(i) for i in (out["items"] or ()))
+    for b in ("amended", "exclude_planned"):
+        if b in out:
+            out[b] = bool(out[b])
+    return out
 
 
-class NullEventProvider:
-    """Default provider: no event data. Raises `EventDataUnavailable` when a rule needs events
-    (the compiler calls `flags` while preparing the strategy, so the rule fails at prepare)."""
-
-    def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
-        raise EventDataUnavailable(_NEEDS.get(kind, f"{kind}() needs event data (milestone M4)"))
+def lookback(kind: str, args: Mapping[str, Any]) -> int:
+    """Sessions of events (incl. t) that can affect the value at t."""
+    a = resolve_args(kind, args)
+    return int(a["max"] if kind == "days_since_filed" else a["within"])
 
 
-class InMemoryEventProvider:
-    """Events held in a DataFrame; used by tests and to pin down the semantics.
+def event_kind(kind: str, args: Mapping[str, Any]) -> str:
+    """The stored event kind a query reads (`insider_value(side="buy")` → `insider_buy`)."""
+    if kind in ("insider_value", "insider_count"):
+        return f"insider_{args['side']}"
+    if kind == "days_since_filed":
+        return "filed"
+    return kind
 
-    `events` columns: `sid`, `kind`, `available_session` (Date), plus attributes `form` (str),
-    `items` (list[str]), `value` (float) as needed by the predicates. `sessions` is the data
-    calendar. An `available_session` that is not a calendar session (weekend, missing day) is
-    moved to the **next** calendar session (never earlier); after the last session it is dropped.
-    """
 
-    def __init__(self, events: pl.DataFrame, sessions: Sequence[dt.date] | pl.Series) -> None:
+def form_base(form: str) -> str:
+    base = form.strip().removesuffix("/A")
+    return _FORM_ALIASES.get(base, base)
+
+
+# ---- shared semantics ------------------------------------------------------------------------
+
+
+class EventCalendar:
+    """Session indexing on the data calendar + the semantic core shared by every provider."""
+
+    def __init__(self, sessions: Sequence[dt.date] | pl.Series) -> None:
         cal = pl.Series("session", list(sessions), dtype=pl.Date).unique().sort()
         if cal.len() == 0:
             raise ValueError("empty session calendar")
-        self._cal = cal
-        avail = events.get_column("available_session").cast(pl.Date)
-        sidx = cal.search_sorted(avail, side="left").cast(pl.Int64)
-        self._events = events.with_columns(sidx.alias("_avail_sidx")).filter(
-            pl.col("_avail_sidx") < cal.len()
+        self.cal = cal
+
+    def event_sidx(self, avail: pl.Series) -> pl.Series:
+        """Calendar index of each `available_session` (next session if not one; `_BEFORE`
+        before the first session; ≥ len after the last — callers drop those)."""
+        avail = avail.cast(pl.Date)
+        idx = self.cal.search_sorted(avail, side="left").cast(pl.Int64)
+        first = self.cal[0]
+        return (
+            pl.DataFrame({"a": avail, "i": idx})
+            .select(pl.when(pl.col("a") < first).then(pl.lit(_BEFORE)).otherwise(pl.col("i")))
+            .to_series()
+            .alias("_avail_sidx")
         )
 
-    def _key_sidx(self, keys: pl.DataFrame) -> pl.Series:
+    def key_sidx(self, keys: pl.DataFrame) -> pl.Series:
         s = keys.get_column("session").cast(pl.Date)
-        idx = self._cal.search_sorted(s, side="left").cast(pl.Int64)
-        hit = self._cal.gather(idx.clip(0, self._cal.len() - 1))
-        if not (idx < self._cal.len()).all() or not (hit == s).all():
+        idx = self.cal.search_sorted(s, side="left").cast(pl.Int64)
+        hit = self.cal.gather(idx.clip(0, self.cal.len() - 1))
+        if not (idx < self.cal.len()).all() or not (hit == s).all():
             raise ValueError("key session missing from the session calendar")
         return idx
 
-    def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
-        within = _check(kind, args)
-        ev = self._events.filter(pl.col("kind") == kind)
-        if kind == "filed":
-            ev = ev.filter(pl.col("form") == args["form"])
-            items = args.get("items")
-            if items:
-                wanted = [str(i) for i in items]
-                hit = pl.col("items").list.eval(pl.element().is_in(wanted)).list.any()
-                ev = ev.filter(hit.fill_null(False))
-        elif args.get("min_value") is not None:
-            ev = ev.filter(pl.col("value") >= float(args["min_value"]))
-        ev = ev.select(pl.col("sid").cast(pl.String), "_avail_sidx").unique().sort("_avail_sidx")
+    def place(self, events: pl.DataFrame) -> pl.DataFrame:
+        """Add `_avail_sidx`, drop events after the last session."""
+        sidx = self.event_sidx(events.get_column("available_session"))
+        return events.with_columns(sidx).filter(pl.col("_avail_sidx") < self.cal.len())
 
-        k = keys.select(pl.col("sid").cast(pl.String)).with_columns(
-            self._key_sidx(keys).alias("_sidx")
+    # -- selection
+    @staticmethod
+    def select(kind: str, a: Mapping[str, Any], ev: pl.DataFrame) -> pl.DataFrame:
+        """Events of the stored kind matching the query's filters (not min_value)."""
+        ev = ev.filter(pl.col("kind") == event_kind(kind, a))
+        cols = set(ev.columns)
+        if "form" in a:
+            base = (
+                pl.col("form_base")
+                if "form_base" in cols
+                else pl.col("form").str.strip_chars().str.replace(r"/A$", "").replace(_FORM_ALIASES)
+            )
+            ev = ev.filter(base == form_base(a["form"]))
+            if not a.get("amended", False):
+                amended = (
+                    pl.col("amended") if "amended" in cols else pl.col("form").str.ends_with("/A")
+                )
+                ev = ev.filter(~amended.fill_null(False))
+            if a.get("items"):
+                hit = pl.col("items").list.eval(pl.element().is_in(list(a["items"]))).list.any()
+                ev = ev.filter(hit.fill_null(False))
+        role = a.get("role", "any")
+        if role != "any":
+            need = _ROLE_COLS[role]
+            missing = [c for c in need if c not in cols]
+            if missing:
+                raise ValueError(f"{kind}(role={role!r}): events lack columns {missing}")
+            ev = ev.filter(pl.any_horizontal([pl.col(c).fill_null(False) for c in need]))
+        if a.get("exclude_planned") and "planned" in cols:
+            ev = ev.filter(~pl.col("planned").fill_null(False))
+        return ev
+
+    # -- primitives (keys frame has `_row`, `sid`, `_sidx`)
+    def _keys(self, keys: pl.DataFrame) -> pl.DataFrame:
+        return (
+            keys.select(pl.col("sid").cast(pl.String))
+            .with_columns(self.key_sidx(keys).alias("_sidx"))
+            .with_row_index("_row")
         )
-        k = k.with_row_index("_row")
-        # Latest event available at or before t (backward asof): only events ≤ t are read.
-        hit = (
-            k.sort("_sidx")
+
+    @staticmethod
+    def _asof(k: pl.DataFrame, right: pl.DataFrame, at: pl.Expr, cols: list[str]) -> pl.DataFrame:
+        """For each key row, the right row with the largest `_avail_sidx ≤ at` (same sid)."""
+        right = right.sort("_avail_sidx")
+        out = (
+            k.with_columns(at.alias("_at"))
+            .sort("_at")
             .join_asof(
-                ev,
-                left_on="_sidx",
+                right.select("sid", "_avail_sidx", *cols),
+                left_on="_at",
                 right_on="_avail_sidx",
                 by="sid",
                 strategy="backward",
                 check_sortedness=False,
             )
-            .with_columns(
-                ((pl.col("_sidx") - pl.col("_avail_sidx")) < within).fill_null(False).alias("f")
-            )
             .sort("_row")
         )
-        return hit.get_column("f").alias(kind)
+        return out
+
+    def _latest(self, k: pl.DataFrame, ev: pl.DataFrame) -> pl.Series:
+        """`sidx(t) − sidx(latest event ≤ t)` per key (null if none)."""
+        e = ev.select(pl.col("sid").cast(pl.String), "_avail_sidx").unique()
+        j = self._asof(k, e, pl.col("_sidx"), [])
+        return (j["_sidx"] - j["_avail_sidx"]).alias("_lag")
+
+    def _window_sum(self, k: pl.DataFrame, ev: pl.DataFrame, col: str, n: int) -> pl.Series:
+        """Σ `col` (Int64) over events with `sidx(t) − n < sidx(avail) ≤ sidx(t)`; 0 if none."""
+        e = (
+            ev.group_by(pl.col("sid").cast(pl.String), "_avail_sidx")
+            .agg(pl.col(col).sum())
+            .sort("sid", "_avail_sidx")
+            .with_columns(pl.col(col).cum_sum().over("sid").alias("_cum"))
+        )
+        hi = self._asof(k, e, pl.col("_sidx"), ["_cum"])["_cum"].fill_null(0)
+        lo = self._asof(k, e, pl.col("_sidx") - n, ["_cum"])["_cum"].fill_null(0)
+        return hi - lo
+
+    def _owners(self, k: pl.DataFrame, ev: pl.DataFrame, n: int) -> pl.Series:
+        """Distinct owners over the window (exact: merged activity intervals per owner)."""
+        if "owners" in ev.columns:
+            ow = ev.select(pl.col("sid").cast(pl.String), "_avail_sidx", pl.col("owners"))
+        else:  # no owner identity: every event row is its own owner
+            ow = ev.with_row_index("_i").select(
+                pl.col("sid").cast(pl.String), "_avail_sidx",
+                pl.concat_list(pl.format("_ev{}", pl.col("_i"))).alias("owners"),
+            )  # fmt: skip
+        ow = (
+            ow.explode("owners")
+            .drop_nulls("owners")
+            .unique(["sid", "owners", "_avail_sidx"])
+            .sort("sid", "owners", "_avail_sidx")
+        )
+        gap = pl.col("_avail_sidx").diff().over("sid", "owners")
+        nxt = pl.col("_avail_sidx").shift(-1).over("sid", "owners")
+        ow = ow.with_columns(
+            (gap.is_null() | (gap >= n)).alias("_start"),
+            (nxt.is_null() | ((nxt - pl.col("_avail_sidx")) >= n)).alias("_last"),
+        )
+        deltas = pl.concat(
+            [
+                ow.filter("_start").select("sid", "_avail_sidx", pl.lit(1, pl.Int64).alias("_d")),
+                ow.filter("_last").select(
+                    "sid",
+                    (pl.col("_avail_sidx") + n).alias("_avail_sidx"),
+                    pl.lit(-1, pl.Int64).alias("_d"),
+                ),  # fmt: skip
+            ]
+        )
+        e = (
+            deltas.group_by("sid", "_avail_sidx")
+            .agg(pl.col("_d").sum())
+            .sort("sid", "_avail_sidx")
+            .with_columns(pl.col("_d").cum_sum().over("sid").alias("_cum"))
+        )
+        return self._asof(k, e, pl.col("_sidx"), ["_cum"])["_cum"].fill_null(0)
+
+    @staticmethod
+    def _cents(ev: pl.DataFrame) -> pl.DataFrame:
+        v = pl.col("value") if "value" in ev.columns else pl.lit(None, pl.Float64)
+        return ev.with_columns((v * 100).round(0).fill_null(0).cast(pl.Int64).alias("_cents"))
+
+    def _mapped(
+        self, k: pl.DataFrame, keys: pl.DataFrame, mapped: pl.DataFrame | None
+    ) -> pl.Series:
+        if mapped is None:
+            return pl.Series([True] * k.height, dtype=pl.Boolean)
+        kk = k.with_columns(keys.get_column("session").cast(pl.Date).alias("_s"))
+        m = mapped.select(pl.col("sid").cast(pl.String), "start", "end")
+        hit = (
+            kk.select("_row", "sid", "_s")
+            .join(m, on="sid", how="inner")
+            .filter(
+                (pl.col("start").is_null() | (pl.col("start") <= pl.col("_s")))
+                & (pl.col("end").is_null() | (pl.col("_s") <= pl.col("end")))
+            )
+            .select("_row")
+            .unique()
+            .with_columns(pl.lit(True).alias("_m"))
+        )
+        return kk.join(hit, on="_row", how="left").sort("_row")["_m"].fill_null(False)
+
+    # -- public core
+    def flags(self, kind: str, args: Mapping[str, Any], events: pl.DataFrame,
+              keys: pl.DataFrame) -> pl.Series:  # fmt: skip
+        """`events` already placed (`place`)."""
+        if kind not in KINDS:
+            raise ValueError(f"unknown event kind {kind!r}; expected one of {KINDS}")
+        a = resolve_args(kind, args)
+        n = a["within"]
+        k = self._keys(keys)
+        ev = self.select(kind, a, events)
+        if kind != "filed" and a["min_insiders"] > 1:
+            ev = self._cents(ev)
+            total = self._window_sum(k, ev, "_cents", n)
+            owners = self._owners(k, ev, n)
+            need = int(round(a["min_value"] * 100))
+            f = (owners >= a["min_insiders"]) & (total >= need)
+        else:
+            if kind != "filed" and a["min_value"] > 0:
+                ev = ev.filter(pl.col("value") >= a["min_value"])
+            lag = self._latest(k, ev)
+            f = (lag < n).fill_null(False)
+        return f.alias(kind)
+
+    def values(self, kind: str, args: Mapping[str, Any], events: pl.DataFrame,
+               keys: pl.DataFrame, mapped: pl.DataFrame | None = None) -> pl.Series:  # fmt: skip
+        if kind not in VALUE_KINDS:
+            raise ValueError(f"unknown event value kind {kind!r}; expected one of {VALUE_KINDS}")
+        a = resolve_args(kind, args)
+        k = self._keys(keys)
+        ev = self.select(kind, a, events)
+        if kind == "days_since_filed":
+            lag = self._latest(k, ev)
+            out = pl.DataFrame({"l": lag}).select(
+                pl.when(pl.col("l") < a["max"]).then(pl.col("l")).cast(pl.Float64)
+            )
+            return out.to_series().alias(kind)
+        n = a["within"]
+        if kind == "insider_value":
+            raw = self._window_sum(k, self._cents(ev), "_cents", n).cast(pl.Float64) / 100.0
+        else:
+            raw = self._owners(k, ev, n).cast(pl.Float64)
+        ok = self._mapped(k, keys, mapped)
+        return (
+            pl.DataFrame({"v": raw, "m": ok})
+            .select(pl.when(pl.col("m")).then(pl.col("v")))
+            .to_series()
+            .cast(pl.Float64)
+            .alias(kind)
+        )
+
+
+def _check(kind: str, args: Mapping[str, Any]) -> int:
+    """Backward-compatible validator: returns `within` of a flag kind."""
+    return int(resolve_args(kind, args)["within"])
+
+
+class NullEventProvider:
+    """Default provider: no event data. Raises `EventDataUnavailable` when a rule needs events
+    (the compiler calls `flags`/`values` while preparing the strategy, so the rule fails at
+    prepare)."""
+
+    def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        raise EventDataUnavailable(_NEEDS.get(kind, f"{kind}() needs event data (milestone M4)"))
+
+    def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        raise EventDataUnavailable(f"{kind}() needs SEC EDGAR data (milestone M4)")
+
+
+class InMemoryEventProvider:
+    """Events held in a DataFrame; used by tests and to pin down the semantics.
+
+    `events` columns: `sid`, `kind` (`filed`, `insider_buy`, `insider_sell`),
+    `available_session` (Date), plus attributes as needed: `form` (str), `form_base`,
+    `amended` (bool), `items` (list[str]), `value` (float), `owners` (list[str]),
+    `any_officer`, `any_director`, `ceo_cfo`, `planned` (bool). Missing `form_base`/`amended`
+    are derived from `form`; missing `owners` ⇒ each event row is its own owner. `sessions` is
+    the data calendar. `mapped` (`sid, start, end`, inclusive, null = open) gives the sid→CIK
+    mapping intervals for the null-vs-0 rule of `insider_value`/`insider_count`; None ⇒
+    every sid counts as mapped.
+    """
+
+    def __init__(
+        self,
+        events: pl.DataFrame,
+        sessions: Sequence[dt.date] | pl.Series,
+        mapped: pl.DataFrame | None = None,
+    ) -> None:
+        self._core = EventCalendar(sessions)
+        self._events = self._core.place(events.with_columns(pl.col("sid").cast(pl.String)))
+        self._mapped = mapped
+
+    def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        return self._core.flags(kind, args, self._events, keys)
+
+    def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        return self._core.values(kind, args, self._events, keys, self._mapped)
 
 
 __all__ = [
     "KINDS",
+    "MAX_WINDOW",
+    "ROLES",
+    "SIDES",
+    "VALUE_KINDS",
+    "EventCalendar",
     "EventDataUnavailable",
     "EventProvider",
     "InMemoryEventProvider",
     "NullEventProvider",
+    "event_kind",
+    "lookback",
+    "resolve_args",
 ]

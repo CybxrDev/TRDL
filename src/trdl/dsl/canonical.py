@@ -125,6 +125,8 @@ def _call(e: A.Call) -> A.Call:
         value = desugar_expr(bound[arg.name])
         if arg.kind == "sessions":
             value = _sessions(value)
+        if arg.omit_default and arg.default is not None and A.ast_equal(value, arg.default):
+            continue  # event-function: default of an argument added later is not spelled out
         if _positional(spec, arg):
             pos.append(value)
         else:

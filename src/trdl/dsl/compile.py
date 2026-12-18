@@ -59,7 +59,7 @@ from trdl.dsl.check import CheckReport, _arith, _unify, check
 from trdl.dsl.indicators import calendar as cal
 from trdl.dsl.indicators import smoothing as sm
 from trdl.dsl.indicators import timeseries as ts
-from trdl.dsl.indicators.events import NullEventProvider
+from trdl.dsl.indicators.events import EventDataUnavailable, EventProvider, NullEventProvider
 from trdl.dsl.lexer import decode_source
 from trdl.dsl.parser import LIST_CALL, parse
 from trdl.strategies.panel import (
@@ -601,30 +601,46 @@ class _Builder:
         return self.dag.add(key, "of", v, group=ticker, conversions=tuple(conv.log))
 
     def _event(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr]) -> Val:
+        """Event node: a frame op calling the provider (`flags` for boolean kinds, `values`
+        for numeric ones: dollars / number / sessions, null allowed)."""
         args: dict[str, Any] = {}
+        windows: dict[str, int] = {}
         for a in spec.args:
             node = bound[a.name]
-            if isinstance(node, A.String):
+            if isinstance(node, A.Bool):
+                args[a.name] = bool(node.value)
+            elif isinstance(node, A.String):
                 args[a.name] = node.value
             elif isinstance(node, A.Number):
-                args[a.name] = int(node.value) if a.kind == "sessions" else float(node.value)
+                if a.kind in ("sessions", "window"):
+                    args[a.name] = windows[a.name] = int(node.value)
+                else:
+                    args[a.name] = float(node.value)
             elif isinstance(node, A.Call) and node.name == LIST_CALL:
                 args[a.name] = [x.value for x in node.args if isinstance(x, A.String)]
             else:
                 raise CompileError(f"{e.name}({a.name}) must be a constant")
         kind = e.name
         col = f"{self.dag.prefix}{len(self.dag.nodes)}"
+        numeric = spec.result != F.BOOL
 
         def op(frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
             provider = ctx.event_provider or NullEventProvider()
-            flags = provider.flags(kind, args, frame.select("sid", "session"))
-            if flags.len() != frame.height:
-                raise ValueError(f"event provider returned {flags.len()} flags for "
+            keys = frame.select("sid", "session")
+            if numeric:
+                values = getattr(provider, "values", None)
+                if values is None:
+                    raise EventDataUnavailable(f"{kind}() needs a provider with values()")
+                out = values(kind, args, keys).cast(pl.Float64)
+            else:
+                out = provider.flags(kind, args, keys).cast(pl.Boolean).fill_null(False)
+            if out.len() != frame.height:
+                raise ValueError(f"event provider returned {out.len()} values for "
                                  f"{frame.height} rows")  # fmt: skip
-            return frame.with_columns(flags.cast(pl.Boolean).fill_null(False).alias(col))
+            return frame.with_columns(out.alias(col))
 
-        warm = spec.warmup({"within": int(args["within"])})
-        return self._node(e, "", [], Val(pl.col(col), F.BOOL), "event", warm=warm, frame_op=op)
+        warm = spec.warmup(windows)
+        return self._node(e, "", [], Val(pl.col(col), spec.result), "event", warm=warm, frame_op=op)
 
 
 # --------------------------------------------------------------------------------------------
@@ -763,6 +779,9 @@ class CompiledPlan:
     spec_portfolio: PortfolioSpec
     size_amount: float | None = None
     notes: list[str] = field(default_factory=list)
+    #: Used when the engine's `PanelContext` carries no provider (
+    #: `trdl.edgar.provider.attach_provider`). Not part of any hash.
+    event_provider: EventProvider | None = None
 
     # ------------------------------------------------------------------ specs
     def exit_spec(self) -> ExitSpec:
@@ -811,6 +830,8 @@ class CompiledPlan:
             raise ValueError(f"chunk lacks columns {sorted(missing)}")
         if chunk.select(pl.struct("sid", "session").is_duplicated().any()).item():
             raise ValueError("chunk has duplicate (sid, session) rows")
+        if ctx.event_provider is None and self.event_provider is not None:
+            ctx = dataclasses.replace(ctx, event_provider=self.event_provider)
         frame = ts.with_session_index(
             chunk.with_columns(pl.col("sid").cast(pl.Utf8), pl.col("session").cast(pl.Date)),
             ctx.sessions,
