@@ -316,7 +316,20 @@ def _fmt_pct(v: object) -> str:
 
 
 def _backtest_sma_dip(args: argparse.Namespace) -> int:
-    """Run sma_dip on a named period or a custom range; print run_id, run dir, headline metrics.
+    """Run sma_dip on a named period or a custom range (see `_run_backtest`)."""
+    from trdl.strategies.sma_dip import SmaDip
+
+    return _run_backtest(SmaDip(), args, args.family)
+
+
+def _run_backtest(
+    strategy: object,
+    args: argparse.Namespace,
+    family: str | None,
+    after: Callable[[object], None] | None = None,
+) -> int:
+    """Run `strategy` on `--period` or `--start [--end]`; print run_id, run dir, headline
+    metrics. `after(result)` runs once the run dir exists (e.g. to add the rule source).
 
     Exit 3 on any holdout refusal (the refused row is logged by `run_backtest`, T-HO-1)."""
     import logging
@@ -326,7 +339,6 @@ def _backtest_sma_dip(args: argparse.Namespace) -> int:
     from trdl.engine.engine import run_backtest
     from trdl.safeguards.holdout import HoldoutError
     from trdl.safeguards.periods import PeriodError
-    from trdl.strategies.sma_dip import SmaDip
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     if (args.period is None) == (args.start is None):
@@ -339,7 +351,7 @@ def _backtest_sma_dip(args: argparse.Namespace) -> int:
     cfg = EngineConfig(costs_enabled=not args.no_costs)
     try:
         settings = load_settings()
-        res = run_backtest(SmaDip(), period, cfg, settings, family=args.family)
+        res = run_backtest(strategy, period, cfg, settings, family=family)  # type: ignore[arg-type]
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return EXIT_OTHER
@@ -352,6 +364,8 @@ def _backtest_sma_dip(args: argparse.Namespace) -> int:
     except StoreError as e:
         print(f"data error: {e}", file=sys.stderr)
         return EXIT_OTHER
+    if after is not None:
+        after(res)
     m = res.metrics
     r = res.run
     print(f"run_id: {r.run_id}")
@@ -369,6 +383,14 @@ def _backtest_sma_dip(args: argparse.Namespace) -> int:
     print(f"exits: {reasons or '-'}")
     print(f"delist/stale: {m['delist_stale']['count']}")
     return EXIT_OK
+
+
+def _period_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--period", choices=["dev", "val", "holdout"])
+    p.add_argument("--start")
+    p.add_argument("--end")
+    p.add_argument("--family")
+    p.add_argument("--no-costs", action="store_true")
 
 
 def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -440,6 +462,245 @@ def _register_dashboard(top: argparse._SubParsersAction) -> None:  # type: ignor
     p.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
 
 
+def _register_cache(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl cache status|clear [--kind inputs|panel]`: the evaluator cache."""
+
+    def _cache() -> object:
+        from trdl.eval.cache import DiskCache
+
+        return DiskCache.from_settings(load_settings())
+
+    def status(args: argparse.Namespace) -> int:
+        from trdl.eval.cache import KINDS
+
+        try:
+            c = _cache()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        print(f"root: {c.root}  cap: {c.max_bytes / 2**30:.2f} GiB")  # type: ignore[attr-defined]
+        for k in KINDS:
+            ents = c.entries(k)  # type: ignore[attr-defined]
+            print(f"{k}: {len(ents)} entries, {sum(e[1] for e in ents) / 2**20:.1f} MiB")
+        return EXIT_OK
+
+    def clear(args: argparse.Namespace) -> int:
+        try:
+            c = _cache()
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        print(f"removed {c.clear(args.kind)} entries")  # type: ignore[attr-defined]
+        return EXIT_OK
+
+    cache = top.add_parser("cache", help="evaluator cache").add_subparsers(
+        dest="sub", required=True
+    )
+    _add(cache, "status", "cache status", status, "entries and size per kind")
+    p = _add(cache, "clear", "cache clear", clear, "delete cache entries")
+    p.add_argument("--kind", choices=("inputs", "panel"), default=None)
+
+
+def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl rule check|fmt|hash|explain|backtest FILE` (M2 §13).
+
+    Diagnostics (errors and warnings, M2 §7 format) go to stderr; rule errors, malformed
+    `--param`, and `EventDataUnavailable` exit 2. `backtest` writes the source text
+    (`rule.trdl`) and `canonical_full` (`rule.canonical.trdl`) into the run dir."""
+
+    def _overrides(args: argparse.Namespace) -> dict[str, str] | None:
+        out: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return None
+            out[key.strip()] = value.strip()
+        return out
+
+    def _source(args: argparse.Namespace) -> str | None:
+        from pathlib import Path
+
+        from trdl.dsl.lexer import decode_source
+
+        try:
+            return decode_source(Path(args.file).read_bytes())
+        except OSError as e:
+            print(f"cannot read {args.file}: {e.strerror or e}", file=sys.stderr)
+            return None
+        except UnicodeDecodeError as e:
+            print(f"{args.file}: not UTF-8 ({e})", file=sys.stderr)
+            return None
+
+    def _load(args: argparse.Namespace) -> tuple[str, object] | None:
+        """(source, CompiledStrategy) with diagnostics on stderr, or None (exit 2)."""
+        from trdl.dsl import errors as E
+        from trdl.dsl.check import check_source
+        from trdl.dsl.compile import CompileError
+        from trdl.dsl.strategy import CompiledStrategy
+
+        text, overrides = _source(args), _overrides(args)
+        if text is None or overrides is None:
+            return None
+        report = check_source(text, overrides=overrides, off_grid=args.off_grid)
+        rendered = E.render(text, args.file, report.diagnostics)
+        if rendered:
+            print(rendered, file=sys.stderr, end="")
+        if not report.ok:
+            n = len(report.errors)
+            print(f"{args.file}: {n} error{'s' if n != 1 else ''}", file=sys.stderr)
+            return None
+        from trdl.dsl.parser import parse
+
+        try:
+            return text, CompiledStrategy(parse(text), report, text)
+        except CompileError as e:
+            print(f"{args.file}: compile error: {e}", file=sys.stderr)
+            return None
+
+    def _hashes(cs: object) -> tuple[str, str]:
+        from trdl.config import EngineConfig
+        from trdl.strategies import strategy_hash
+
+        return cs.rule_body_hash, strategy_hash(cs, EngineConfig())  # type: ignore[attr-defined,arg-type]
+
+    def check(args: argparse.Namespace) -> int:
+        got = _load(args)
+        if got is None:
+            return EXIT_USAGE
+        _, cs = got
+        body, shash = _hashes(cs)
+        rep = cs.report  # type: ignore[attr-defined]
+        print(f"name: {cs.display_name}")  # type: ignore[attr-defined]
+        print(f"rule_body_hash: {body}")
+        print(f"strategy_hash: {shash}")
+        print(f"warmup: {rep.warmup_bars} bars, {cs.warmup_sessions} sessions")  # type: ignore[attr-defined]
+        grid = 1
+        for name, p in sorted(rep.params.items()):
+            grid *= len(p.grid)
+            print(f"param {name} = {p.value} (grid {len(p.grid)}{'' if p.ranged else ', fixed'}"
+                  f"{', OFF-GRID' if p.off_grid else ''})")  # fmt: skip
+        print(f"grid_size: {grid}")
+        print(f"ok ({len(rep.warnings)} warning{'s' if len(rep.warnings) != 1 else ''})")
+        return EXIT_OK
+
+    def fmt(args: argparse.Namespace) -> int:
+        from pathlib import Path
+
+        from trdl.dsl import errors as E
+        from trdl.dsl.canonical import fmt as canonical_fmt
+        from trdl.dsl.errors import RuleErrors
+
+        text = _source(args)
+        if text is None:
+            return EXIT_USAGE
+        try:
+            out = canonical_fmt(text)
+        except RuleErrors as e:
+            print(E.render(text, args.file, e.diagnostics), file=sys.stderr, end="")
+            return EXIT_USAGE
+        if args.write:
+            if out != text:
+                path = Path(args.file)
+                tmp = path.with_name(f".{path.name}.fmt.tmp")
+                tmp.write_text(out, encoding="utf-8")
+                tmp.replace(path)
+            print(f"formatted {args.file}" if out != text else f"unchanged {args.file}")
+        else:
+            sys.stdout.write(out)
+        return EXIT_OK
+
+    def hash_(args: argparse.Namespace) -> int:
+        got = _load(args)
+        if got is None:
+            return EXIT_USAGE
+        body, shash = _hashes(got[1])
+        print(f"rule_body_hash: {body}")
+        print(f"strategy_hash: {shash}")
+        return EXIT_OK
+
+    def explain(args: argparse.Namespace) -> int:
+        got = _load(args)
+        if got is None:
+            return EXIT_USAGE
+        print(got[1].explain())  # type: ignore[attr-defined]
+        return EXIT_OK
+
+    def backtest(args: argparse.Namespace) -> int:
+        from trdl.data.paths import atomic_write_bytes
+        from trdl.dsl.indicators.events import EventDataUnavailable
+
+        got = _load(args)
+        if got is None:
+            return EXIT_USAGE
+        text, cs = got
+
+        def keep_source(res: object) -> None:
+            settings = load_settings()
+            run_dir = res.run_dir  # type: ignore[attr-defined]
+            atomic_write_bytes(run_dir / "rule.trdl", text.encode("utf-8"), settings)
+            full = cs.canonical_full.encode("utf-8")  # type: ignore[attr-defined]
+            atomic_write_bytes(run_dir / "rule.canonical.trdl", full, settings)
+
+        try:
+            return _run_backtest(cs, args, args.family or cs.display_name, keep_source)  # type: ignore[attr-defined]
+        except EventDataUnavailable as e:
+            print(f"event data unavailable: {e}", file=sys.stderr)
+            return EXIT_USAGE
+
+    rule = top.add_parser("rule", help="TRDL rule files").add_subparsers(dest="sub", required=True)
+    specs: list[tuple[str, Handler, str, bool]] = [
+        ("check", check, "diagnostics, hashes, warmup, param grid", True),
+        ("fmt", fmt, "canonical form to stdout (or --write)", False),
+        ("hash", hash_, "rule_body_hash and strategy_hash", True),
+        ("explain", explain, "compiled plan", True),
+        ("backtest", backtest, "backtest a rule file", True),
+    ]
+    for name, handler, help_, takes_params in specs:
+        p = _add(rule, name, f"rule {name}", handler, help_)
+        p.add_argument("file")
+        if takes_params:
+            p.add_argument("--param", action="append", metavar="K=V", help="param override")
+            p.add_argument("--off-grid", action="store_true",
+                           help="allow off-grid overrides (recorded as _off_grid)")  # fmt: skip
+        if name == "fmt":
+            p.add_argument("--write", action="store_true", help="rewrite the file in place")
+        if name == "backtest":
+            _period_args(p)
+
+
+def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl minutes cache [--from D --to D] [--workers N] [--status] [--prune]` (per-day
+    cache) and `trdl minutes rth-verify [--force]` (minute-rebuilt RTH bars + seam check;
+    a verification artefact only since D-055). Delegates to the module entry points."""
+
+    def cache(args: argparse.Namespace) -> int:
+        from trdl.minute.cache import main as cache_main
+
+        argv = [*(["--from", args.lo] if args.lo else []), *(["--to", args.hi] if args.hi else [])]
+        argv += ["--workers", str(args.workers)] if args.workers is not None else []
+        argv += ["--status"] * args.status + ["--prune"] * args.prune
+        return cache_main(argv)
+
+    def rth_verify(args: argparse.Namespace) -> int:
+        from trdl.minute.rth_bars import main as rth_main
+
+        return rth_main(["--force"] if args.force else [])
+
+    minutes = top.add_parser("minutes", help="minute bars (M5)").add_subparsers(
+        dest="sub", required=True
+    )
+    p = _add(minutes, "cache", "minutes cache", cache, "prefill / status / prune the cache")
+    p.add_argument("--from", dest="lo", help="prefill from session (YYYY-MM-DD)")
+    p.add_argument("--to", dest="hi", help="prefill to session (YYYY-MM-DD)")
+    p.add_argument("--workers", type=int)
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--prune", action="store_true")
+    p = _add(minutes, "rth-verify", "minutes rth-verify", rth_verify,
+             "rebuild RTH bars from minutes and run the seam check")  # fmt: skip
+    p.add_argument("--force", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trdl", description="TRDL backtesting toolkit")
     top = parser.add_subparsers(dest="command", required=True)
@@ -475,11 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="sub", required=True
     )
     sma = _add(backtest, "sma-dip", "backtest sma-dip", _backtest_sma_dip, "run the M1 rule")
-    sma.add_argument("--period", choices=["dev", "val", "holdout"])
-    sma.add_argument("--start")
-    sma.add_argument("--end")
-    sma.add_argument("--family")
-    sma.add_argument("--no-costs", action="store_true")
+    _period_args(sma)
 
     strategy = top.add_parser("strategy", help="strategy utilities").add_subparsers(
         dest="sub", required=True
@@ -506,7 +763,10 @@ def build_parser() -> argparse.ArgumentParser:
     rverify = _add(runs, "verify", "runs verify", _runs_verify, "check run-log hash chains")
     rverify.add_argument("--deep", action="store_true", help="also re-hash run dirs and reports")
     _register_trials(top)
+    _register_cache(top)
     _register_dashboard(top)
+    _register_rule(top)
+    _register_minutes(top)
 
     return parser
 
