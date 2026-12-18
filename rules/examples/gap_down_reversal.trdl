@@ -1,0 +1,9 @@
+# gap_down_reversal.trdl — large gap down that closes strong; next-open entry
+name: gap_down_reversal
+params:
+  g = -4% range -8%..-2% step 1%
+universe: price > 5 and avg_dollar_volume(20) > 10M
+entry: gap < g and close > open and close > lowest(low, 20)[1]
+  rank by gap asc
+exit: gain > 5% or loss > 4% or held >= 3d
+size: 10% of equity

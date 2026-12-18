@@ -1,0 +1,18 @@
+# momentum_12_1.trdl — cross-sectional momentum, monthly rebalance, market regime filter
+name: momentum_12_1
+params:
+  lookback = 252 range 189..315 step 21
+  skip     = 21  range 0..42 step 21
+  n        = 20  range 10..40 step 10
+universe:
+  where: price > 5 and avg_dollar_volume(20) > 20M
+entry:
+  when: of("SPY", close > sma(200))
+  rank: return(lookback) - return(skip) desc top n
+exit:
+  stop: 15%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 40

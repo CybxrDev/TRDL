@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -22,71 +23,10 @@ BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "test-csrf-token-rules-0123456789"
 HDR = {"X-CSRF-Token": TOKEN}
 
-# M2 §12 example rules (synthetic copies; the real files arrive with rule CLI).
-EXAMPLES = {
-    "sma_dip.trdl": """name: sma_dip
-params:
-  dip = 0.95 range 0.90..0.98 step 0.01
-  tp  = 6%   range 4%..10% step 1%
-  sl  = 3%   range 2%..5% step 0.5%
-universe: price > 5 and avg_dollar_volume(20) > 10M
-entry: close < sma(20) * dip
-  rank by close / sma(20) asc
-exit: gain > tp or loss > sl or held >= 5d
-size: 10% of equity
-portfolio:
-  max_positions: 10
-""",
-    "momentum_12_1.trdl": """name: momentum_12_1
-params:
-  lookback = 252 range 189..315 step 21
-  skip     = 21  range 0..42 step 21
-  n        = 20  range 10..40 step 10
-universe:
-  where: price > 5 and avg_dollar_volume(20) > 20M
-entry:
-  when: of("SPY", close > sma(200))
-  rank: return(lookback) - return(skip) desc top n
-exit:
-  stop: 15%
-size: equal weight
-portfolio:
-  max_positions: n
-  rebalance: monthly
-  hold_rank: 40
-""",
-    "rsi2_meanrev.trdl": """name: rsi2_meanrev
-params:
-  lo   = 10  range 5..20 step 5
-  hold = 10d range 5d..15d step 5d
-universe: price > 10 and avg_dollar_volume(20) > 25M
-entry: rsi(2) < lo and close > sma(200)
-  rank by rsi(2) asc
-exit:
-  stop: 2 * atr(14)
-  max_hold: hold
-  when: close > sma(5)
-size: risk 1% of equity
-portfolio:
-  max_positions: 10
-  max_position: 20%
-""",
-    "gap_down_reversal.trdl": """name: gap_down_reversal
-params:
-  g = -4% range -8%..-2% step 1%
-universe: price > 5 and avg_dollar_volume(20) > 10M
-entry: gap < g and close > open and close > lowest(low, 20)[1]
-  rank by gap asc
-exit: gain > 5% or loss > 4% or held >= 3d
-size: 10% of equity
-""",
-    "event_8k_stub.trdl": """name: event_8k_stub
-universe: price > 5 and avg_dollar_volume(20) > 10M
-entry: filed("8-K", within=2d, items=["2.02"]) and gap > 2%
-exit: gain > 8% or loss > 4% or held >= 5d
-size: 10% of equity
-""",
-}
+# The real M2 §12 example rules. The editor reads `<project>/rules/examples`; the tests
+# copy these files into a temp project so that `rules/user` writes stay out of the repo.
+EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "rules" / "examples"
+EXAMPLES = {p.name: p.read_text() for p in sorted(EXAMPLES_DIR.glob("*.trdl"))}
 
 # M2 §7 rendering example: E301 at line 3, col 16 ('smaa').
 BAD = "name: x\n\nentry: close < smaa(20) * 0.95\nexit: held >= 5d\nsize: 10% of equity\n"
@@ -94,10 +34,7 @@ BAD = "name: x\n\nentry: close < smaa(20) * 0.95\nexit: held >= 5d\nsize: 10% of
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
-    ex = tmp_path / "rules" / "examples"
-    ex.mkdir(parents=True)
-    for name, text in EXAMPLES.items():
-        (ex / name).write_text(text)
+    shutil.copytree(EXAMPLES_DIR, tmp_path / "rules" / "examples")
     return tmp_path
 
 
@@ -179,6 +116,39 @@ def test_examples_check_ok_with_canonical_hash(client: TestClient, name: str) ->
     report = check_source(text)
     assert body["warmup_bars"] == report.warmup_bars
     assert body["params"] == report.resolved_params()
+
+
+def test_examples_are_the_repo_files() -> None:
+    assert {
+        "sma_dip.trdl",
+        "momentum_12_1.trdl",
+        "rsi2_meanrev.trdl",
+        "gap_down_reversal.trdl",
+        "event_8k_stub.trdl",
+        "short_overextended.trdl",
+    } <= set(EXAMPLES)
+
+
+@pytest.mark.parametrize("name", [*sorted(EXAMPLES), "bad.trdl"])
+def test_dashboard_diagnostics_match_cli_rule_check(
+    client: TestClient, tmp_path: Path, capsys: pytest.CaptureFixture, name: str
+) -> None:
+    """Golden: the editor's `rendered` text is what `trdl rule check` prints on stderr."""
+    from trdl.cli import main
+
+    text = EXAMPLES.get(name, BAD)
+    path = tmp_path / name
+    path.write_text(text)
+    capsys.readouterr()
+    rc = main(["rule", "check", str(path)])
+    err = capsys.readouterr().err
+    body = client.post("/api/check", json={"text": text}, headers=HDR).json()
+    assert (rc == 0) is body["ok"]
+    rendered = body["rendered"].replace("<rule>:", f"{path}:")
+    if body["ok"]:
+        assert err == rendered
+    else:
+        assert err == rendered + f"{path}: 1 error\n"
 
 
 def test_event_stub_reports_w104(client: TestClient) -> None:

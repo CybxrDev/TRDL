@@ -1,0 +1,17 @@
+# sma_dip.trdl — must reproduce M1 SmaDip trades exactly (acceptance test)
+name: sma_dip
+params:
+  dip = 0.95 range 0.90..0.98 step 0.01
+  tp  = 6%   range 4%..10% step 1%
+  sl  = 3%   range 2%..5% step 0.5%
+universe: price > 5 and avg_dollar_volume(20) > 10M
+entry: close < sma(20) * dip
+  rank by close / sma(20) asc
+exit: gain > tp or loss > sl or held >= 5d
+size: 10% of equity
+portfolio:
+  max_positions: 10
+  # M1 has no gross limit (entries are cut by cash at the fill). The DSL default of 100 %
+  # drops entries once held positions have gained. 200 % can never
+  # bind here: held value <= equity (long, cash >= 0) and queued targets <= 10 x 10 %.
+  max_gross: 200%

@@ -490,3 +490,14 @@ def test_short_run_is_deterministic(settings: Settings) -> None:
     b, _ = simulate_store(Store(settings, code_version=clean), load_rule(SHORT_RULE), CFG,
                           m.d(START), m.d(-1))  # fmt: skip
     assert results_hash(a) == results_hash(b) and a.trades
+
+
+def test_metrics_trade_count_not_clobbered_by_short_cost_loop() -> None:
+    """Regression (rule CLI report): the short-cost loop reused `n`, corrupting
+    n_trades/win_rate."""
+    import inspect
+
+    from trdl.engine import metrics
+
+    src = inspect.getsource(metrics)
+    assert "n = -t.shares_entry" not in src

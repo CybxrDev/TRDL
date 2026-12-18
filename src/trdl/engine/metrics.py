@@ -109,8 +109,8 @@ def compute_metrics(
         spread["entry"] += t.shares_entry * (t.entry_fill - t.entry_open_raw)
         spread["exit"] += t.shares_exit * (t.exit_ref_raw - t.exit_fill)
         if t.side == "short":  # sale at entry (commission + sell fee), buy-to-cover at exit
-            n = -t.shares_entry
-            c = costs.commission(n, n * t.entry_fill, "sell", cfg)
+            short_sh = -t.shares_entry
+            c = costs.commission(short_sh, short_sh * t.entry_fill, "sell", cfg)
             comm["entry"] += t.entry_commission - c.sell_fee
             fees += c.sell_fee
             comm["exit"] += t.exit_commission_and_fees

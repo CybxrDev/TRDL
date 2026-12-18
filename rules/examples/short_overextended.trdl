@@ -1,0 +1,12 @@
+# short_overextended.trdl — short a broken-trend stock after a sharp bounce (§12)
+name: short_overextended
+direction: short
+universe: price > 5 and avg_dollar_volume(20) > 10M
+entry: rsi(2) > 95 and close < sma(200)
+  rank by rsi(2) desc
+exit:
+  stop: 2 * atr(14)
+  max_hold: 5d
+size: risk 0.5% of equity
+portfolio:
+  max_positions: 10

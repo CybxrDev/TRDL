@@ -1,0 +1,16 @@
+# rsi2_meanrev.trdl — short-term mean reversion in an uptrend, ATR stop, 1% risk sizing
+name: rsi2_meanrev
+params:
+  lo   = 10  range 5..20 step 5
+  hold = 10d range 5d..15d step 5d
+universe: price > 10 and avg_dollar_volume(20) > 25M
+entry: rsi(2) < lo and close > sma(200)
+  rank by rsi(2) asc
+exit:
+  stop: 2 * atr(14)
+  max_hold: hold
+  when: close > sma(5)
+size: risk 1% of equity
+portfolio:
+  max_positions: 10
+  max_position: 20%
