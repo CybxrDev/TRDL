@@ -41,6 +41,8 @@ ENGINE_EVENTS = (
     "gross_limited",
     "rebalance_out",
 )
+SHORT_EVENTS = ("not_shortable", "margin_call", "negative_cash")
+"""Events, reported (under `short`) only for runs with short trades or these events."""
 
 
 def _f(x: float | None) -> float | None:
@@ -92,7 +94,8 @@ def compute_metrics(
         if init > 0 and years > 0 and final_cash > 0
         else None
     )
-    pv = [r.positions_value for r in rows]
+    # gross exposure Σ|value| (== positions_value for a long-only book, bit for bit)
+    pv = [r.gross_value if r.gross_value is not None else r.positions_value for r in rows]
 
     net_ret = sorted(t.net_return_pct for t in trades)
     n = len(trades)
@@ -101,9 +104,18 @@ def compute_metrics(
     spread = {"entry": 0.0, "exit": 0.0}
     comm = {"entry": 0.0, "exit": 0.0}
     fees = 0.0
+    borrow = 0.0
     for t in trades:
         spread["entry"] += t.shares_entry * (t.entry_fill - t.entry_open_raw)
         spread["exit"] += t.shares_exit * (t.exit_ref_raw - t.exit_fill)
+        if t.side == "short":  # sale at entry (commission + sell fee), buy-to-cover at exit
+            n = -t.shares_entry
+            c = costs.commission(n, n * t.entry_fill, "sell", cfg)
+            comm["entry"] += t.entry_commission - c.sell_fee
+            fees += c.sell_fee
+            comm["exit"] += t.exit_commission_and_fees
+            borrow += t.borrow_fee_cash
+            continue
         comm["entry"] += t.entry_commission
         if t.shares_exit > 0 and t.exit_fill > 0:
             c = costs.commission(t.shares_exit, t.shares_exit * t.exit_fill, "sell", cfg)  # type: ignore[arg-type]
@@ -119,6 +131,37 @@ def compute_metrics(
     unknown = [t for t in forced if t.delist_class == "unknown"]
 
     ev = Counter(e.event for e in state.events)
+    shorts = [t for t in trades if t.side == "short"]
+    short_block: dict[str, Any] = {}
+    if shorts or any(ev.get(k) for k in SHORT_EVENTS):  # absent for long-only runs
+        short_block = {
+            "short": {
+                "n_trades": len(shorts),
+                "borrow_fees_usd": borrow,
+                "dividends_paid_usd": -math.fsum(t.dividends_cash for t in shorts),
+                "events": {k: ev.get(k, 0) for k in SHORT_EVENTS},
+                "avg_exposure_net": _f(
+                    em.exposure(
+                        [r.net_value if r.net_value is not None else r.positions_value
+                         for r in rows],
+                        eq,
+                    )
+                )
+                if eq
+                else None,
+            }
+        }  # fmt: skip
+    costs_usd = {
+        "spread_slippage_impact_entry": spread["entry"],
+        "spread_slippage_impact_exit": spread["exit"],
+        "commission_entry": comm["entry"],
+        "commission_exit": comm["exit"],
+        "sell_fees": fees,
+        "total": spread["entry"] + spread["exit"] + comm["entry"] + comm["exit"] + fees,
+    }
+    if shorts:
+        costs_usd["borrow_fees"] = borrow
+        costs_usd["total"] += borrow
     return {
         "n_sessions": len(rows),
         "n_trades": n,
@@ -136,14 +179,7 @@ def compute_metrics(
         "sharpe_daily_ann": _f(em.sharpe(rets)) if rets else None,
         "avg_exposure": _f(em.exposure(pv, eq)) if eq else None,
         "turnover_ann": _f(em.turnover_ann(trades, eq)) if eq else None,
-        "costs_usd": {
-            "spread_slippage_impact_entry": spread["entry"],
-            "spread_slippage_impact_exit": spread["exit"],
-            "commission_entry": comm["entry"],
-            "commission_exit": comm["exit"],
-            "sell_fees": fees,
-            "total": spread["entry"] + spread["exit"] + comm["entry"] + comm["exit"] + fees,
-        },
+        "costs_usd": costs_usd,
         "events": {k: ev.get(k, 0) for k in ENGINE_EVENTS},
         "signals": state.counters.get("signals", 0),
         "signals_dropped_for_slots": state.counters.get("signals_dropped_for_slots", 0),
@@ -163,4 +199,5 @@ def compute_metrics(
         "suspect_corporate_action": suspect_ca_metrics(trades, init),
         "universe_exclusions": dict(sorted(state.exclusions.items())),
         "data": dict(sorted((data_stats or {}).items())),
+        **short_block,
     }

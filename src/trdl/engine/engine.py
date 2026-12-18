@@ -59,6 +59,16 @@ Timeline per session d (strict order, §8):
    Sizing (§3.4): fixed/equal fraction, target_vol (`size_frac` of the signal row), risk
    (shares = floor(risk·equity(d)/stop distance at the fill)), all capped by `max_position`
    (`position_capped`); a null/non-positive input skips the entry (`size_unavailable`).
+   *Shorts* (`direction: short`, M2 §9.4, P-4): entries are short sales at open d+1 with
+   sell costs (shares negative), exits buy to cover with buy costs; levels mirrored (stop
+   above, target below; `high ≥ stop` wins a same-bar tie — the adverse side), trailing from
+   the trough of lows through d−1. A candidate whose cost tier at the signal close has no
+   borrow rate (T5/T6) or whose raw close < `short_min_price` is skipped (`not_shortable`).
+   At the close: borrow fee `|shares|·close·rate/252` (rate frozen at signal) is debited,
+   dividends are paid on ex-dates (step 1), and if equity ≤ 0 or short value >
+   `short_margin_max_ratio`·equity every short gets a pending `margin_call` cover for the
+   next open (no new entries that session). Delistings cover at `last_close ×
+   short_cover_mult(class)` (unknown × 1.30).
 7. `finish`: open positions close at the last session's close (`end_of_period`); D-051: a
    position with no bar on the last session is closed via the stale rule instead. Pending
    orders are dropped (counted).
@@ -140,6 +150,7 @@ EXIT_REASONS: tuple[str, ...] = (
     "time",
     "rule_exit",
     "rebalance_out",
+    "margin_call",
     "end_of_period",
     "delist_<class>",
     "stale_<class>",
@@ -261,6 +272,7 @@ class PendingEntry:
     target_dist: float | None = None
     trail_dist: float | None = None
     max_hold: int | None = None  # per-row override at signal, else ExitSpec.max_hold
+    borrow_rate: float = 0.0  # shorts: annual rate of the cost tier at the signal close
 
 
 @dataclass
@@ -382,8 +394,8 @@ def engine_strategy(strategy: StrategyLike) -> PanelStrategy:
 
 @dataclass(frozen=True)
 class Plan:
-    """Resolved static rules of a panel strategy (long only; short-selling shorts raise
-    `EngineError`). Exits: pct or frozen price-distance stop/target/trailing, `max_hold`
+    """Resolved static rules of a panel strategy (long, or short with mirrored levels — M2
+    §9.4). Exits: pct or frozen price-distance stop/target/trailing, `max_hold`
     (per-row override at signal), rule exits from `x` / `state_exit` (§9.2). Sizing: fixed /
     equal (`fraction`), risk (`risk`), target_vol (per-row `size_frac`), all capped by
     `max_position` (§3.4)."""
@@ -408,6 +420,7 @@ class Plan:
     risk: float | None = None
     max_position: float = 1.0
     raw_fraction: float | None = None  # fixed/equal fraction before the max_position cap
+    short: bool = False  # direction: short
 
     @property
     def exits_v2(self) -> bool:
@@ -459,8 +472,9 @@ class Plan:
     @classmethod
     def of(cls, strategy: PanelStrategy) -> Plan:
         ex, sz, pf = strategy.exit_spec(), strategy.sizing_spec(), strategy.portfolio_spec()
-        if pf.direction != "long":
-            raise EngineError("direction 'short' is not supported yet")
+        short = pf.direction == "short"
+        if short and ex.target_pct is not None and not ex.target_pct < 1:
+            raise EngineError(f"short target pct must be < 1, got {ex.target_pct!r}")
         assert pf.max_position is not None
         frac: float | None = None
         if sz.kind == "fixed":
@@ -494,6 +508,7 @@ class Plan:
             risk=sz.risk,
             max_position=pf.max_position,
             raw_fraction=frac,
+            short=short,
         )
 
 
@@ -772,6 +787,7 @@ def simulate(
                 pos.levels.target,
                 pos.trail,
                 is_entry_session=pos.entry_session == d,
+                short=pos.is_short,
             )
             if hit is not None:
                 pf.close_position(
@@ -811,8 +827,11 @@ def simulate(
                     mdv20_usd=_num(r["mdv20_usd"]),
                     adv_sh_raw=_adv_raw(r),
                 )
-                pf.raise_trail(sid, float(r["high"]))
+                pf.raise_trail(sid, float(r["high"]), float(r["low"]))
+        if plan.short:
+            pf.accrue_borrow(d, getattr(cfg, "cost_multiplier", 1.0))
         state.equity.append(pf.mark_equity(d))
+        margin = plan.short and _margin_call(state, d, cfg)
         for sid in pf.held_sids():
             pos = pf.positions[sid]
             if (
@@ -825,7 +844,7 @@ def simulate(
             _rule_exits(state, pstrat, plan, sig_parts.get(d), rows, d, i)
         for sid in [s for s in state.exit_reasons if s not in pf.positions]:
             del state.exit_reasons[sid]  # closed otherwise (stop, delisting, …)
-        if day.height and is_rebalance_session(prev, d, plan.rebalance):
+        if day.height and not margin and is_rebalance_session(prev, d, plan.rebalance):
             sig_d = sig_parts.get(d)
             if plan.rebalance == "daily":
                 _signal_mode(state, inputs, sig_d, day, d, plan)
@@ -836,6 +855,28 @@ def simulate(
     if finalize:
         finish(state)
     return state
+
+
+def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
+    """M2 §9.4 at the close of d: if equity ≤ 0 or short value > `short_margin_max_ratio` ×
+    equity, every open short not already exiting gets a pending `margin_call` cover for the
+    next open (event `margin_call`). Returns True when triggered (no new entries at d)."""
+    pf = state.portfolio
+    shorts = [s for s in pf.held_sids() if pf.positions[s].is_short]
+    if not shorts:
+        return False
+    eq, sv = pf.equity(), pf.short_value()
+    if eq > 0 and sv <= cfg.short_margin_max_ratio * eq:
+        return False
+    state.counters["margin_call"] += 1
+    for s in shorts:
+        pos = pf.positions[s]
+        _engine_event(pf, d, s, pos.ticker_last, "margin_call",
+                      f"equity={eq!r} short_value={sv!r}")  # fmt: skip
+        if pos.exit_signal_session is None:
+            pf.set_exit_pending(s, d)
+        state.exit_reasons[s] = "margin_call"
+    return True
 
 
 def _fill_entry(
@@ -863,6 +904,9 @@ def _fill_entry(
     # D-019b: frozen distances (raw $ at the signal session) into the fill session's basis
     sd, td, trd = (None if x is None else x / ratio for x in (pe.stop_dist, pe.target_dist,
                                                                pe.trail_dist))  # fmt: skip
+    if plan.short:
+        _fill_short(state, pe, r, d, i, plan, cfg, ref, adv, cap, sd, td, trd)
+        return
     want: int | None = None
     capped = False
     if plan.size_kind == "risk":
@@ -944,6 +988,120 @@ def _fill_entry(
     _engine_event(
         pf, d, pe.sid, r["ticker"], "entry", f"shares={shares} fill={fill!r} tier={cb.tier}"
     )
+
+
+def _fill_short(
+    state: SimState,
+    pe: PendingEntry,
+    r: Mapping[str, Any],
+    d: dt.date,
+    i: int,
+    plan: Plan,
+    cfg: EngineConfig,
+    ref: float,
+    adv: float | None,
+    cap: int,
+    sd: float | None,
+    td: float | None,
+    trd: float | None,
+) -> None:
+    """Short sale at the open of d (M2 §9.4): sell-side costs, shares sized on the raw open
+    (`floor(target/open)`, or risk shares `floor(risk·equity/stop distance)`), capped by
+    `max_position·equity/open` and the volume cap. No cash cap (the sale credits cash); the
+    sell commission + fee comes out of the proceeds."""
+    pf = state.portfolio
+    want: int | None = None
+    capped = False
+    if plan.size_kind == "risk":
+        assert plan.risk is not None
+        dist = sd if sd is not None else ref * plan.stop_pct  # type: ignore[operator]
+        want = math.floor(plan.risk * pe.equity_signal / dist)
+        pos_cap = math.floor(plan.max_position * pe.equity_signal / ref)
+        if want > pos_cap:
+            want, capped = pos_cap, True
+
+    def comm(n: int, notional: float) -> float:
+        return costs.commission(n, notional, "sell", cfg).total
+
+    shares, evs = fills.size_entry(
+        pe.target_notional, ref, adv, math.inf, comm, cfg, shares_wanted=want
+    )
+    detail = (
+        f"side=short target_notional={pe.target_notional!r} open={ref!r} adv_sh_raw={adv!r} "
+        f"shares={shares} volume_cap={cap}"
+    )
+    if want is not None:
+        detail += f" risk_shares={want}"
+    if capped:
+        state.counters["position_capped"] += 1
+        _engine_event(pf, d, pe.sid, r["ticker"], "position_capped",
+                      f"max_position={plan.max_position!r} {detail}")  # fmt: skip
+    for e in evs:
+        _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
+    if shares < 1:
+        return
+    cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg)
+    fill = costs.fill_price(ref, "sell", cb.total)
+    if not fill > 0:
+        _engine_event(pf, d, pe.sid, r["ticker"], "too_small", f"sell fill {fill!r} {detail}")
+        return
+    commission = comm(shares, shares * fill)
+    levels = None
+    if sd is not None or td is not None:
+        levels = fills.dist_levels(ref, plan.stop_pct, plan.target_pct, sd, td, short=True)
+    trail = None
+    if plan.trail_pct is not None:
+        trail = fills.Trail(ref, pct=plan.trail_pct, short=True)
+    elif trd is not None:
+        trail = fills.Trail(ref, dist=trd, short=True)
+    pos = pf.open_position(
+        sid=pe.sid,
+        ticker=r["ticker"],
+        signal_session=pe.signal_session,
+        signal_close_raw=pe.signal_close_raw,
+        signal_sma20_raw_equiv=pe.signal_sma20_raw_equiv,
+        entry_session=d,
+        entry_sidx=i,
+        entry_open_raw=ref,
+        entry_fill=fill,
+        shares=int(shares),
+        entry_cost_bps=cb.total,
+        entry_commission=commission,
+        entry_src=r["src"],
+        stop_loss=plan.stop_pct,
+        take_profit=plan.target_pct,
+        identity_uncertain=pe.identity_uncertain,
+        signal_src=pe.signal_src,
+        levels=levels,
+        trail=trail,
+        max_hold=pe.max_hold,
+        exit_levels_kind=plan.levels_kind(),
+        size_kind=plan.size_kind if plan.exits_v2 else None,
+        side="short",
+        borrow_rate=pe.borrow_rate,
+    )
+    pos.last_mdv20_usd = pe.mdv20_usd
+    pos.last_adv_sh_raw = adv
+    _engine_event(
+        pf, d, pe.sid, r["ticker"], "entry",
+        f"side=short shares={-shares} fill={fill!r} tier={cb.tier} "
+        f"borrow_rate={pe.borrow_rate!r}",
+    )  # fmt: skip
+
+
+def shortable(
+    close_raw: float | None, mdv20_usd: float | None, cfg: EngineConfig
+) -> tuple[float | None, str]:
+    """M2 §9.4 at the signal close: (annual borrow rate, tier) if shortable, else (None,
+    reason). Not shortable: cost tier without a borrow rate (T5/T6, incl. unknown mdv20) or
+    raw close < `cfg.short_min_price`."""
+    tier = costs.tier_for(mdv20_usd, cfg).name
+    rate = cfg.borrow_rate(tier)
+    if rate is None:
+        return None, f"tier={tier} mdv20_usd={mdv20_usd!r}"
+    if close_raw is None or close_raw < cfg.short_min_price:
+        return None, f"close={close_raw!r} < {cfg.short_min_price!r}"
+    return rate, f"tier={tier}"
 
 
 def _signal_mode(
@@ -1071,7 +1229,16 @@ def _queue_entries(
         assert sig_d is not None
         info = info.join(sig_d.select("sid", *extra), on="sid", how="left")
     info = info.join(day.drop("score", *extra, strict=False), on="sid", how="left").sort("rank")
+    cfg = pf.cfg
     for r in info.iter_rows(named=True):
+        rate = 0.0
+        if plan.short:
+            got, why = shortable(_num(r["close"]), _num(r["mdv20_usd"]), cfg)
+            if got is None:
+                _engine_event(pf, d, r["sid"], r["ticker"], "not_shortable", why)
+                state.counters["not_shortable"] += 1
+                continue
+            rate = got
         target, why, capped = _signal_target(plan, r, eq)
         if target is None:
             _engine_event(pf, d, r["sid"], r["ticker"], "size_unavailable", why)
@@ -1109,6 +1276,7 @@ def _queue_entries(
                 target_dist=_num(r.get("target_dist")) if plan.uses_target_dist else None,
                 trail_dist=_num(r.get("trail_dist")) if plan.uses_trail_dist else None,
                 max_hold=int(mh) if mh is not None else plan.max_hold,
+                borrow_rate=rate,
             )
         )
 
@@ -1170,7 +1338,10 @@ def _rule_exits(
             def adj(x: float | None, k: float | None = k) -> float | None:
                 return None if x is None or k is None or k <= 0 else x / k
 
-            recs.append((s, None if close is None else close / ref - 1.0, i - pos.entry_sidx,
+            gain = None if close is None else close / ref - 1.0
+            if gain is not None and pos.is_short:
+                gain = -gain  # M2 §9.4: gain = −(close/entry_ref − 1)
+            recs.append((s, gain, i - pos.entry_sidx,
                          adj(ref), adj(pos.peak_close), adj(pos.trough_close)))  # fmt: skip
         st = pl.DataFrame(
             recs,
@@ -1253,14 +1424,24 @@ def _cell(v: object) -> str:
     return s
 
 
+def has_short_exposure(rows: Sequence[EquityRow]) -> bool:
+    """True iff some row's gross value differs from its net value (a short was held)."""
+    return any(r.gross_value is not None and r.gross_value != r.positions_value for r in rows)
+
+
 def equity_csv_bytes(rows: Sequence[EquityRow]) -> bytes:
     """Canonical `equity.csv` (`session, cash, positions_value, equity, n_positions`; repr
-    floats) — input to `results_hash_of`."""
-    out = ["session,cash,positions_value,equity,n_positions"]
-    out += [
-        ",".join(_cell(v) for v in (r.session, r.cash, r.positions_value, r.equity, r.n_positions))
-        for r in rows
-    ]
+    floats) — input to `results_hash_of`. When a short was held (`has_short_exposure`), the
+    columns `gross_value, net_value` (M3 §4) are appended; a long-only book has gross == net
+    == positions_value, so its bytes (and `results_hash`) are unchanged."""
+    extra = has_short_exposure(rows)
+    head = "session,cash,positions_value,equity,n_positions"
+    out = [head + (",gross_value,net_value" if extra else "")]
+    for r in rows:
+        vals: tuple[object, ...] = (r.session, r.cash, r.positions_value, r.equity, r.n_positions)
+        if extra:
+            vals += (r.gross_value, r.net_value)
+        out.append(",".join(_cell(v) for v in vals))
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
@@ -1436,7 +1617,7 @@ def run_backtest(
             run_kind=kind,
         )
         strategy.validate(cfg)
-        Plan.of(engine_strategy(strategy))
+        plan = Plan.of(engine_strategy(strategy))
         if spec.touches_holdout and kind not in HOLDOUT_KINDS:
             raise ValueError(f"run_kind {kind!r} not allowed on a holdout period")
         if not spec.touches_holdout and kind.startswith("holdout"):
@@ -1506,6 +1687,7 @@ def run_backtest(
             events=state.events,
             exclusions=dict(sorted(state.exclusions.items())),
             warnings=_warnings(cfg, data_stats),
+            assumptions=short_assumptions(cfg) if plan.short else (),
         )
         write_summary(staging, text, settings)
         run_dir = paths.run_dir(rec.run_id)
@@ -1529,6 +1711,29 @@ def run_backtest(
                 )
             )
         raise
+
+
+def short_assumptions(cfg: EngineConfig) -> list[str]:
+    """Labelled short-side assumptions for `summary.md` (M2 §9.4, P-4): no borrow, locate or
+    rebate data exists, so each line is a stated, costed assumption."""
+    mult = getattr(cfg, "cost_multiplier", 1.0)
+    rates = ", ".join(f"{t} {r * 100:g} %" for t, r in cfg.borrow_rates)
+    listed = {t for t, _ in cfg.borrow_rates}
+    blocked = ", ".join(t.name for t in cfg.cost_tiers if t.name not in listed) or "none"
+    return [
+        f"ASSUMPTION borrow fee: annual rate by cost tier at signal ({rates}), accrued daily at "
+        f"each close on |shares|·close/252, ×{mult!r} cost multiplier; no locate data",
+        f"ASSUMPTION not shortable: tiers {blocked} or raw signal close < "
+        f"${cfg.short_min_price:g} (event not_shortable)",
+        "ASSUMPTION no short rebate: short-sale proceeds earn 0; dividends are paid by the "
+        "short on the ex-date",
+        f"ASSUMPTION short delistings: buyout/merger cover at last close, failure at 0, unknown "
+        f"at last close ×{cfg.short_cover_mult_unknown:g} (sensitivity line "
+        f"×{cfg.short_cover_mult_unknown_sensitivity:g})",
+        f"ASSUMPTION same bar touching stop and target: stop first (adverse side); margin call "
+        f"(cover all shorts next open) when equity ≤ 0 or short value > "
+        f"{cfg.short_margin_max_ratio:g}× equity at a close",
+    ]
 
 
 def _warnings(cfg: EngineConfig, data_stats: Mapping[str, int]) -> list[str]:

@@ -436,7 +436,8 @@ def test_t_eng_1_monthly_first_session_and_no_entries_between(settings: Settings
 @pytest.mark.parametrize(
     ("kw", "msg"),
     [
-        ({"pf": PortfolioSpec(direction="short")}, "short-selling"),
+        # Implemented shorts; a short target of 100 % or more is invalid
+        ({"pf": PortfolioSpec(direction="short"), "ex": ExitSpec(target_pct=1.0)}, "short target"),
         # Implemented trailing / rule exits / risk sizing; risk without a stop is invalid
         ({"sz": SizingSpec("risk", risk=0.01)}, "needs an exit stop"),
     ],

@@ -43,6 +43,8 @@ def cost_totals(trades: Sequence[TradeRecord]) -> dict[str, float]:
         out["entry_commission"] += t.entry_commission
         out["exit_spread_slip_impact"] += t.shares_exit * (t.exit_ref_raw - t.exit_fill)
         out["exit_commission_and_fees"] += t.exit_commission_and_fees
+    if any(t.side == "short" for t in trades):  # M2 §9.4; key absent for long-only runs
+        out["borrow_fees"] = sum((t.borrow_fee_cash for t in trades), 0.0)
     out["total"] = sum(out.values())
     return out
 
@@ -137,10 +139,13 @@ def render_summary(
     exclusions: Mapping[str, int] | None = None,
     warnings: Sequence[str] = (),
     roots: Sequence[Path] = (),
+    assumptions: Sequence[str] = (),
 ) -> str:
     """Render `summary.md`. `hashes` e.g. strategy/data_snapshot/results/code; `metrics` is the
     engine's metrics dict (rendered as-is); `exclusions` e.g. `{"null_type": n,
-    "identity_uncertain": n}`; `warnings` are appended to the automatic trade warnings."""
+    "identity_uncertain": n}`; `warnings` are appended to the automatic trade warnings.
+    `assumptions` (short runs, M2 §9.4) render as a labelled "Short-side assumptions" section,
+    with the borrow fees and dividends paid by the shorts; omitted when empty."""
     out = [
         f"# Run {run_id}",
         "",
@@ -175,6 +180,16 @@ def render_summary(
 
     out += ["", "## Cost totals (from trade list, $)", ""]
     out += [f"- {k}: {fmt(v)}" for k, v in cost_totals(trades).items()]
+
+    if assumptions:
+        sh = [t for t in trades if t.side == "short"]
+        out += ["", "## Short-side assumptions (M2 §9.4)", ""]
+        out += [f"- {a}" for a in assumptions]
+        out.append(
+            f"- borrow fees accrued: ${fmt(sum((t.borrow_fee_cash for t in sh), 0.0))}; "
+            f"dividends paid: ${fmt(-sum((t.dividends_cash for t in sh), 0.0))} "
+            f"({len(sh)} short trades)"
+        )
 
     out += ["", "## Universe exclusions", ""]
     out += [f"- {k}: {v}" for k, v in sorted((exclusions or {}).items())] or ["- (none)"]

@@ -40,8 +40,9 @@ TOP_N_TRADES = 10
 class EquitySeries:
     """Column view of a run's equity curve, one entry per session in session order.
 
-    `gross_value`/`net_value` default to `|positions_value|`/`positions_value` when the source
-    has no such columns (the M1 engine is long-only, so both equal `positions_value`).
+    `gross_value`/`net_value` come from the engine (`EquityRow.gross_value/net_value`,
+    or the `equity.csv` columns written once a short was held); they default to
+    `|positions_value|`/`positions_value` when absent (correct for a long-only book).
     """
 
     sessions: tuple[dt.date, ...]
@@ -76,8 +77,13 @@ def equity_series(equity: pl.DataFrame | Sequence[EquityRow] | EquitySeries) -> 
     return EquitySeries(
         tuple(r.session for r in rows),
         tuple(float(r.equity) for r in rows),
-        tuple(abs(float(r.positions_value)) for r in rows),
-        tuple(float(r.positions_value) for r in rows),
+        tuple(
+            abs(float(r.positions_value)) if r.gross_value is None else float(r.gross_value)
+            for r in rows
+        ),
+        tuple(
+            float(r.positions_value) if r.net_value is None else float(r.net_value) for r in rows
+        ),
     )
 
 

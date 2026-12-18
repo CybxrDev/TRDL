@@ -1,8 +1,15 @@
 """Portfolio: cash, positions, corporate actions, delisting/stale exits, marking (§8.1/§10/§12).
 
 Invariants:
-- Long only, no leverage: `cash` is never negative. Every cash debit is checked and raises
+- Longs: no leverage, `cash` is never negative. Every long cash debit is checked and raises
   `AssertionError` (explicit check, survives `python -O`) instead of going below zero.
+- Shorts (M2 §9.4): `shares` (and `shares_entry`/`shares_exit` of the trade) are NEGATIVE.
+  The short sale credits `|n|·sell fill − commission − sell fee`; the cover debits `|n|·buy
+  fill + commission`. Dividends are paid (`shares·c` < 0 credited), borrow fees accrue at each
+  close on `|shares|·close·rate/252` (`accrue_borrow`). These debits are mandatory, so cash MAY
+  go negative in a short run (event `negative_cash`); the engine's margin rule then forces a
+  cover. A run is either all long or all short (P-4), so long debits never meet negative cash.
+  Unknown short delistings cover at `last_close × short_cover_mult_unknown` (pessimistic).
 - All prices held here are RAW (unadjusted) prices in the *current* raw basis of the security.
   On a split ex-date `apply_split` multiplies shares by `ratio` and divides `entry_ref`, stop,
   target and `last_close` by it, so price P&L is continuous across a split and a split can
@@ -72,7 +79,8 @@ def load_delisting_classes(path: Path | None) -> dict[str, str]:
 
 @dataclass
 class Position:
-    """One open long position. Price fields are raw prices in the current split basis."""
+    """One open position (long, or short with negative `shares`). Price fields are raw
+    prices in the current split basis."""
 
     sid: str
     ticker_entry: str
@@ -112,10 +120,17 @@ class Position:
     exit_levels_kind: str | None = None  # exits-and-sizing report: e.g. "stop=dist;trail=pct"
     size_kind: str | None = None  # exits-and-sizing report: fixed / equal / risk / target_vol
     rename_basis_mismatch: bool = False  # D-050
+    side: str = "long"  # "long" | "short" (M2 §9.4)
+    borrow_rate: float = 0.0  # annual, frozen from the cost tier at signal (shorts)
+    borrow_cash: float = 0.0  # borrow fees paid so far (>= 0)
+
+    @property
+    def is_short(self) -> bool:
+        return self.side == "short"
 
     @property
     def cost_basis(self) -> float:
-        """Dollars paid at entry, commission included."""
+        """Dollars paid at entry, commission included (negative for a short: net proceeds)."""
         return self.shares_entry * self.entry_fill + self.entry_commission
 
 
@@ -126,8 +141,9 @@ class TradeRecord:
     - `gross_pnl` = `shares_exit·exit_ref_raw − shares_entry·entry_open_raw + dividends_cash`
       (pre-cost; continuous across splits).
     - `net_pnl` = `shares_exit·exit_fill − exit_commission_and_fees − cost_basis +
-      dividends_cash`, `cost_basis = shares_entry·entry_fill + entry_commission`.
-    - `net_return_pct` = `100 · net_pnl / cost_basis`.
+      dividends_cash − borrow_fee_cash`, `cost_basis = shares_entry·entry_fill +
+      entry_commission` (shares negative for shorts, so the same formulas hold).
+    - `net_return_pct` = `100 · net_pnl / |cost_basis|`.
     - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
     - `delist_class` is set for `delist_*`/`stale_*` exits; `net_pnl_unknown_full_loss` is
       `net_pnl` recomputed with the sensitivity haircut for `unknown` delistings (D-019d),
@@ -197,6 +213,13 @@ class TradeRecord:
     rename_basis_mismatch: bool = False
     """D-050: the successor's first open was not within ±20 % of the last close (after any
     split between them), so the position was closed via the stale rule, not continued."""
+    side: str = "long"
+    """M2 §9.4: `short` → shares negative, entry = short sale (sell costs), exit = cover (buy
+    costs), `dividends_cash` ≤ 0 (paid), `net_return_pct = 100·net_pnl/|cost_basis|`."""
+    borrow_rate: float | None = None
+    """Shorts: annual borrow rate (assumption, by cost tier at signal)."""
+    borrow_fee_cash: float = 0.0
+    """Shorts: borrow fees accrued over the hold (subtracted in `net_pnl`, not `gross_pnl`)."""
 
 
 @dataclass(frozen=True)
@@ -212,13 +235,20 @@ class PortfolioEvent:
 
 @dataclass(frozen=True)
 class EquityRow:
-    """One row of `equity.csv`, marked at raw closes (last available close if no bar)."""
+    """One row of `equity.csv`, marked at raw closes (last available close if no bar).
+
+    `positions_value` = Σ shares·close (net; shorts negative). `gross_value` = Σ |value|,
+    `net_value` = `positions_value` (M3 §4); for a long-only book gross == net ==
+    positions_value bit for bit, and `equity.csv` writes the two columns only when they differ
+    somewhere (keeps long-only `results_hash`)."""
 
     session: dt.date
     cash: float
     positions_value: float
     equity: float
     n_positions: int
+    gross_value: float | None = None
+    net_value: float | None = None
 
 
 @dataclass
@@ -239,6 +269,14 @@ class Portfolio:
         self.cash = float(self.cfg.initial_cash)
 
     # --- helpers -----------------------------------------------------------------------------
+
+    def _debit_short(self, session: dt.date, pos: Position, amount: float, what: str) -> None:
+        """Mandatory short-side debit (cover, borrow, dividend): may take cash below zero
+        (event `negative_cash`, once per crossing)."""
+        was = self.cash
+        self.cash -= amount
+        if self.cash < 0 <= was:
+            self._event(session, pos, "negative_cash", f"{what}: cash={self.cash!r}")
 
     def _debit(self, amount: float, what: str) -> None:
         if amount > self.cash:
@@ -281,12 +319,17 @@ class Portfolio:
         max_hold: int | None = None,
         exit_levels_kind: str | None = None,
         size_kind: str | None = None,
+        side: str = "long",
+        borrow_rate: float = 0.0,
     ) -> Position:
         """Book a filled entry: debit `shares·entry_fill + entry_commission` (must be ≤ cash).
 
         Levels are anchored at `entry_open_raw` (pre-cost raw open, D-019b); `levels` (e.g.
         frozen price distances, `fills.dist_levels`) replaces the pct levels. The position is
         marked at `entry_open_raw` until the caller's `mark_bar` for the session.
+        `side="short"`: `shares` (positive count sold) is stored negative; `entry_fill` is the
+        sell fill and `entry_commission` includes the sell fee; cash is credited with
+        `shares·entry_fill − entry_commission`.
         """
         if sid in self.positions:
             raise ValueError(f"already holding {sid!r}")
@@ -294,7 +337,16 @@ class Portfolio:
             raise ValueError(f"shares must be a positive int, got {shares!r}")
         if not entry_fill > 0:
             raise ValueError(f"entry_fill must be > 0, got {entry_fill!r}")
-        self._debit(shares * entry_fill + entry_commission, f"open {sid}")
+        if side not in ("long", "short"):
+            raise ValueError(f"side must be long|short, got {side!r}")
+        short = side == "short"
+        if short:
+            if entry_commission > shares * entry_fill:
+                raise CashError(f"open short {sid}: fees exceed proceeds")
+            self.cash += shares * entry_fill - entry_commission
+            shares = -shares
+        else:
+            self._debit(shares * entry_fill + entry_commission, f"open {sid}")
         pos = Position(
             sid=sid,
             ticker_entry=ticker,
@@ -311,7 +363,7 @@ class Portfolio:
             entry_commission=entry_commission,
             entry_src=entry_src,
             identity_uncertain=identity_uncertain,
-            levels=levels or exit_levels(entry_open_raw, stop_loss, take_profit),
+            levels=levels or exit_levels(entry_open_raw, stop_loss, take_profit, short=short),
             shares=float(shares),
             last_close=entry_open_raw,
             last_bar_session=entry_session,
@@ -321,6 +373,8 @@ class Portfolio:
             max_hold=max_hold,
             exit_levels_kind=exit_levels_kind,
             size_kind=size_kind,
+            side=side,
+            borrow_rate=borrow_rate if short else 0.0,
         )
         self.positions[sid] = pos
         return pos
@@ -351,14 +405,18 @@ class Portfolio:
 
     def apply_dividend(self, sid: str, cash_per_share: float, session: dt.date) -> float:
         """Ex-date cash dividend for a held sid: `cash += shares · c` (shares after any same-day
-        split — call `apply_split` first). Returns the amount credited (0 if not held)."""
+        split — call `apply_split` first). Returns the amount credited (0 if not held). A
+        short pays it (`shares` < 0 → negative amount, M2 §9.4)."""
         pos = self.positions.get(sid)
         if pos is None:
             return 0.0
         if not cash_per_share >= 0:
             raise ValueError(f"dividend must be >= 0, got {cash_per_share!r}")
         amount = pos.shares * cash_per_share
-        self.cash += amount
+        if pos.is_short:
+            self._debit_short(session, pos, -amount, f"dividend {sid}")
+        else:
+            self.cash += amount
         pos.dividends_cash += amount
         self._event(session, pos, "dividend", f"per_share={cash_per_share!r} amount={amount!r}")
         return amount
@@ -400,12 +458,41 @@ class Portfolio:
         if adv_sh_raw is not None:
             pos.last_adv_sh_raw = adv_sh_raw
 
-    def raise_trail(self, sid: str, high_raw: float) -> None:
-        """Close of a session with a bar: the trailing peak takes that bar's high, so it is
-        used from the NEXT session on (M2 §9.2: highs through d−1 only)."""
+    def raise_trail(self, sid: str, high_raw: float, low_raw: float | None = None) -> None:
+        """Close of a session with a bar: the trailing peak takes that bar's high (a short's
+        trough its low), so it is used from the NEXT session on (M2 §9.2: through d−1 only)."""
         pos = self.positions.get(sid)
-        if pos is not None and pos.trail is not None:
+        if pos is None or pos.trail is None:
+            return
+        if pos.trail.short:
+            if low_raw is None:
+                raise ValueError(f"short trail of {sid} needs the bar's low")
+            pos.trail = pos.trail.extended(high_raw, low_raw)
+        else:
             pos.trail = pos.trail.raised(high_raw)
+
+    def accrue_borrow(self, session: dt.date, multiplier: float = 1.0) -> float:
+        """Borrow fee at the close of `session` for every open short (M2 §9.4):
+        `|shares|·last_close·rate/252·multiplier` (last close if no bar today), debited from
+        cash and added to `borrow_cash`. Returns the total; 0 (no-op) without shorts."""
+        total = 0.0
+        for s in self.held_sids():
+            pos = self.positions[s]
+            if not pos.is_short or pos.borrow_rate <= 0:
+                continue
+            fee = abs(pos.shares) * pos.last_close * pos.borrow_rate / 252.0 * multiplier
+            pos.borrow_cash += fee
+            self._debit_short(session, pos, fee, f"borrow {s}")
+            total += fee
+        return total
+
+    def short_value(self) -> float:
+        """Σ |shares|·last_close over open shorts (margin rule, M2 §9.4)."""
+        return math.fsum(
+            -self.positions[s].shares * self.positions[s].last_close
+            for s in self.held_sids()
+            if self.positions[s].is_short
+        )
 
     def positions_value(self) -> float:
         return sum(
@@ -415,9 +502,17 @@ class Portfolio:
     def equity(self) -> float:
         return self.cash + self.positions_value()
 
+    def gross_value(self) -> float:
+        """Σ |shares·last_close| in the same order as `positions_value` (equal for longs)."""
+        return sum(
+            abs(self.positions[s].shares * self.positions[s].last_close) for s in self.held_sids()
+        )
+
     def mark_equity(self, session: dt.date) -> EquityRow:
         pv = self.positions_value()
-        return EquityRow(session, self.cash, pv, self.cash + pv, len(self.positions))
+        return EquityRow(
+            session, self.cash, pv, self.cash + pv, len(self.positions), self.gross_value(), pv
+        )
 
     def rename(self, old_sid: str, new_sid: str, session: dt.date, detail: str) -> Position:
         """D-032: continue the position of `old_sid` under its successor `new_sid` (a rename,
@@ -461,12 +556,18 @@ class Portfolio:
         `exit_ref_raw ≤ 0` (a −100 % delisting) → proceeds 0, no costs. Credits net proceeds
         to cash, removes the position and appends/returns its `TradeRecord`. A NaN/inf
         `exit_ref_raw` raises `ValueError` (never booked as a silent −100 % exit) and the
-        position stays open.
+        position stays open. A short is covered (bought back) with BUY costs; the debit may
+        take cash below zero (`negative_cash`).
         """
         if not math.isfinite(exit_ref_raw):
             raise ValueError(f"close {sid}: exit_ref_raw must be finite, got {exit_ref_raw!r}")
         pos = self.positions[sid]
         shares = pos.shares
+        if pos.is_short:
+            return self._cover(
+                pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_src, mdv20_usd,
+                adv_sh_raw, delist_class, haircut, rename_basis_mismatch,
+            )  # fmt: skip
         if exit_ref_raw > 0:
             cb = costs.cost_bps(exit_ref_raw, mdv20_usd, shares, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
             exit_cost_bps = cb.total
@@ -496,6 +597,77 @@ class Portfolio:
                 fee = costs.commission(shares, shares * fill, "sell", self.cfg).total  # type: ignore[arg-type]
                 net_full_loss = shares * fill - fee - pos.cost_basis + pos.dividends_cash
 
+        return self._record(
+            pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_fill, exit_cost_bps, fees,
+            exit_src, gross, net, net_full_loss, delist_class, haircut, rename_basis_mismatch,
+        )  # fmt: skip
+
+    def _cover(
+        self,
+        pos: Position,
+        exit_session: dt.date,
+        exit_sidx: int,
+        reason: str,
+        exit_ref_raw: float,
+        exit_src: str,
+        mdv20_usd: float | None,
+        adv_sh_raw: float | None,
+        delist_class: str | None,
+        haircut: float | None,
+        rename_basis_mismatch: bool,
+    ) -> TradeRecord:
+        """Buy-to-cover a short at `exit_ref_raw` with buy costs (M2 §9.4)."""
+        n = -pos.shares  # shares to buy back (> 0)
+
+        def cover_cost(ref: float) -> tuple[float, float, float]:
+            if ref <= 0:
+                return 0.0, 0.0, 0.0
+            cb = costs.cost_bps(ref, mdv20_usd, n, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
+            fill = costs.fill_price(ref, "buy", cb.total)
+            fee = costs.commission(n, n * fill, "buy", self.cfg).total  # type: ignore[arg-type]
+            return cb.total, fill, fee
+
+        if exit_ref_raw <= 0:
+            exit_ref_raw = 0.0
+        exit_cost_bps, exit_fill, fees = cover_cost(exit_ref_raw)
+        del self.positions[pos.sid]
+        self._debit_short(exit_session, pos, n * exit_fill + fees, f"cover {pos.sid}")
+
+        shares = pos.shares
+        gross = shares * exit_ref_raw - pos.shares_entry * pos.entry_open_raw + pos.dividends_cash
+        net = shares * exit_fill - fees - pos.cost_basis + pos.dividends_cash - pos.borrow_cash
+        net_full_loss = net
+        if delist_class == "unknown":
+            # D-019d mirrored: sensitivity line covers at last close × the sensitivity multiple.
+            ref = pos.last_close * self.cfg.short_cover_mult_unknown_sensitivity
+            _, fill, fee = cover_cost(ref)
+            net_full_loss = (
+                shares * fill - fee - pos.cost_basis + pos.dividends_cash - pos.borrow_cash
+            )
+        return self._record(
+            pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_fill, exit_cost_bps, fees,
+            exit_src, gross, net, net_full_loss, delist_class, haircut, rename_basis_mismatch,
+        )  # fmt: skip
+
+    def _record(
+        self,
+        pos: Position,
+        exit_session: dt.date,
+        exit_sidx: int,
+        reason: str,
+        exit_ref_raw: float,
+        exit_fill: float,
+        exit_cost_bps: float,
+        fees: float,
+        exit_src: str,
+        gross: float,
+        net: float,
+        net_full_loss: float,
+        delist_class: str | None,
+        haircut: float | None,
+        rename_basis_mismatch: bool,
+    ) -> TradeRecord:
+        shares = pos.shares
         forced = delist_class is not None or reason == "end_of_period"
         r_after = pos.split_since_last_bar
         note = None
@@ -504,6 +676,7 @@ class Portfolio:
                 f"split ratio {r_after!r} applied after the last bar: exit_ref_raw is in the "
                 f"post-split basis (last_raw_close / {r_after!r})"
             )
+        short = pos.is_short
         rec = TradeRecord(
             trade_id=self._next_trade_id,
             sid=pos.sid,
@@ -535,7 +708,7 @@ class Portfolio:
             holding_sessions=exit_sidx - pos.entry_sidx,
             gross_pnl=gross,
             net_pnl=net,
-            net_return_pct=100.0 * net / pos.cost_basis,
+            net_return_pct=100.0 * net / abs(pos.cost_basis),
             identity_uncertain=pos.identity_uncertain,
             delist_class=delist_class,
             net_pnl_unknown_full_loss=net_full_loss,
@@ -550,6 +723,9 @@ class Portfolio:
             trail_level_raw=None if pos.trail is None else pos.trail.level,
             size_kind=pos.size_kind,
             rename_basis_mismatch=rename_basis_mismatch or pos.rename_basis_mismatch,
+            side=pos.side,
+            borrow_rate=pos.borrow_rate if short else None,
+            borrow_fee_cash=pos.borrow_cash,
         )
         self._next_trade_id += 1
         self.trades.append(rec)
@@ -602,16 +778,24 @@ class Portfolio:
         `unknown` unless the hand-curated file classifies the sid), sell costs from the last
         recorded liquidity, `exit_src` = src of the last bar. Used by `check_missing`, D-050
         (rename basis mismatch) and D-051 (period/fold end without a bar on the last session).
+        A short is covered at `last_close · cfg.short_cover_mult(class)` (unknown × 1.30,
+        failure × 0, buyout/merger × 1; M2 §9.4) with buy costs; `haircut` is reported as
+        `1 − multiple` so `exit_ref_raw = last_close·(1 − haircut)` holds for both sides.
         """
         pos = self.positions[sid]
         cls = self.delist_class(sid)
-        haircut = self.cfg.delist_haircut(cls)
+        if pos.is_short:
+            mult = self.cfg.short_cover_mult(cls)
+            ref, haircut = pos.last_close * mult, 1.0 - mult
+        else:
+            haircut = self.cfg.delist_haircut(cls)
+            ref = pos.last_close * (1.0 - haircut)
         return self.close_position(
             sid,
             exit_session=session,
             exit_sidx=sidx,
             reason=f"{kind}_{cls}",
-            exit_ref_raw=pos.last_close * (1.0 - haircut),
+            exit_ref_raw=ref,
             exit_src=pos.last_src,
             mdv20_usd=pos.last_mdv20_usd,
             adv_sh_raw=pos.last_adv_sh_raw,

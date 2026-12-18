@@ -14,6 +14,8 @@ Invariants:
   rename_basis_mismatch`) are appended ONLY when some trade uses them (`uses_extras`): runs
   with M1 exits/sizing and no D-050 close keep byte-identical `trades.csv` (and
   `results_hash`). The choice depends only on the trades, so it stays deterministic.
+- `SHORT_COLUMNS` (`side, borrow_rate, borrow_fee_cash`) are appended last ONLY when
+  some trade is a short; shorts have negative `shares_entry`/`shares_exit`.
 - Markdown rounds floats to 4 dp at render time only; nothing is rounded in the CSV.
 - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
 - Writers go through `atomic_write_bytes`, so nothing is ever written under `raw_root`.
@@ -84,6 +86,8 @@ EXTRA_COLUMNS: tuple[str, ...] = (
     "rename_basis_mismatch",  # D-050
 )
 """Columns, written after `TRADE_COLUMNS` only when `uses_extras(trades)`."""
+SHORT_COLUMNS: tuple[str, ...] = ("side", "borrow_rate", "borrow_fee_cash")
+"""Columns, written last only when some trade is a short (`uses_shorts`)."""
 SPEC_COLUMNS: tuple[str, ...] = TRADE_COLUMNS[: TRADE_COLUMNS.index("identity_uncertain") + 1]
 """The §12 columns, in spec order (a prefix of `TRADE_COLUMNS`)."""
 
@@ -142,6 +146,8 @@ def exit_basis(reason: str) -> str:
         return "target level hit intraday; check `high` >= target_level_raw and `open` < target"
     if reason.startswith("time"):
         return "open of exit session (time exit signalled at prior close); check column `open`"
+    if reason == "margin_call":
+        return "open of exit session (margin call at prior close, short covered); check `open`"
     if reason == "end_of_period":
         return "close of the last session of the period; check column `close`"
     if reason.startswith(("delist_", "stale_")):
@@ -206,9 +212,16 @@ def uses_extras(trades: Iterable[TradeRecord]) -> bool:
     )
 
 
+def uses_shorts(trades: Iterable[TradeRecord]) -> bool:
+    """True iff some trade is a short (M2 §9.4)."""
+    return any(t.side == "short" for t in trades)
+
+
 def trade_columns(trades: Sequence[TradeRecord]) -> tuple[str, ...]:
-    """`TRADE_COLUMNS`, plus `EXTRA_COLUMNS` when `uses_extras(trades)`."""
-    return TRADE_COLUMNS + EXTRA_COLUMNS if uses_extras(trades) else TRADE_COLUMNS
+    """`TRADE_COLUMNS`, plus `EXTRA_COLUMNS` when `uses_extras(trades)`, plus `SHORT_COLUMNS`
+    when `uses_shorts(trades)` (long-only runs keep byte-identical `trades.csv`)."""
+    cols = TRADE_COLUMNS + EXTRA_COLUMNS if uses_extras(trades) else TRADE_COLUMNS
+    return cols + SHORT_COLUMNS if uses_shorts(trades) else cols
 
 
 def trade_row(trade: TradeRecord, columns: Sequence[str] = TRADE_COLUMNS) -> list[object]:
@@ -302,6 +315,15 @@ def _check_card(
         f"- **Costs total:** ${fmt(total_costs)}",
         f"- **During hold** ({t.holding_sessions} sessions): split ratio "
         f"{fmt(t.split_ratio_during_hold)}, dividends ${fmt(t.dividends_cash)}",
+        *(
+            [
+                f"  SHORT: sold at entry (sell costs), covered at exit (buy costs); borrow "
+                f"{fmt(t.borrow_rate)} /yr (assumption) → fees ${fmt(t.borrow_fee_cash)}; "
+                f"dividends paid by the short"
+            ]
+            if t.side == "short"
+            else []
+        ),
     ]
     lines += [f"  - {fmt(e.session)} {e.event} `{e.ticker}`: {e.detail}" for e in corp]
     lines.append(
