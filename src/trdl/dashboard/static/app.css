@@ -149,3 +149,22 @@ input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible
 .diag-hint { color: var(--muted); margin-left: 1rem; font-size: 0.9rem; }
 .rendered pre, .canonical pre { background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 0.5rem; overflow: auto; }
 code.hash { word-break: break-all; }
+
+/* Charts: server-rendered SVG; colours by class so light/dark both apply.
+   Series 1 solid, 2 dashed, 3 dotted; band = neutral shade + dotted median. */
+.trdl-chart { --c-s1: #257de0; --c-s2: #f47230; --c-s3: #00a888; --c-band: #666666; display: block; max-width: 100%; height: auto; }
+@media (prefers-color-scheme: dark) {
+  .trdl-chart { --c-s1: #338ced; --c-s2: #e76624; --c-s3: #00a888; --c-band: #9c9c9c; }
+}
+.trdl-chart text { fill: var(--muted); }
+.trdl-chart .grid, .trdl-chart .tickmark { stroke: var(--border); }
+.trdl-chart .grid.zero, .trdl-chart .axisline { stroke: var(--muted); }
+.trdl-chart .series.s1 { stroke: var(--c-s1); }
+.trdl-chart .series.s2 { stroke: var(--c-s2); }
+.trdl-chart .series.s3 { stroke: var(--c-s3); }
+.trdl-chart .area.s1, .trdl-chart .bar.s1 { fill: var(--c-s1); }
+.trdl-chart .bar.s2 { fill: var(--c-s2); }
+.trdl-chart .bar.s3 { fill: var(--c-s3); }
+.trdl-chart .band { fill: var(--c-band); }
+.trdl-chart .band-mid { stroke: var(--c-band); }
+.trdl-chart .hover rect:hover { fill: var(--border); fill-opacity: 0.35; }

@@ -7,6 +7,8 @@ Invariants:
   `allowlisted_settings`; error pages show the exception class + a scrubbed message only.
 - Tracebacks go only to the local log file `<data_dir>/dashboard/dashboard.log`, scrubbed.
 - The dashboard writes only under `<data_dir>/dashboard/` (checked against `raw_root`).
+- Background jobs: `app.state.jobs` (`JobManager`, one spawned worker), shut down with the
+  app lifespan.
 - View modules under `trdl.dashboard.views` are mounted when present; each exposes `router`.
 """
 
@@ -16,7 +18,8 @@ import importlib
 import logging
 import threading
 import webbrowser
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -162,12 +165,21 @@ def create_app(
     """Build the dashboard app. `environ` (tests) defaults to `os.environ`."""
     scrubber = Scrubber(secret_values(settings, environ))
     token = csrf_token or new_csrf_token()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            app.state.jobs.shutdown()
+
     app = FastAPI(
         title="TRDL dashboard",
         version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.environ = environ
@@ -175,6 +187,10 @@ def create_app(
     app.state.csrf_token = token
     app.state.port = port
     app.state.log_path = _setup_log(settings, scrubber, log_path)
+    # Job queue: marks jobs a previous server left queued/running as interrupted.
+    from trdl.dashboard.jobs import JobManager
+
+    app.state.jobs = JobManager.for_settings(settings, environ=environ, scrub=scrubber)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     app.state.templates = templates
 
