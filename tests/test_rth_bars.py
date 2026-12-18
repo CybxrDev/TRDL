@@ -7,14 +7,13 @@ import gzip
 from pathlib import Path
 
 import polars as pl
-import pytest
 from test_store import H, _write, clean, store_data, unlock  # noqa: F401  (fixture)
 
 from trdl.config import Settings
 from trdl.data.calendar import CALENDAR_SCHEMA
 from trdl.data.ingest import BARS_SCHEMA
 from trdl.data.paths import DataPaths, read_manifest
-from trdl.data.store import DAILY_DATA_END, Store, StoreError, effective_daily_end, snapshot_hash
+from trdl.data.store import Store, effective_daily_end, snapshot_hash
 from trdl.minute.read import minute_relpath, read_minute_file
 from trdl.minute.rth_bars import (
     BARS_RTH_SCHEMA,
@@ -152,12 +151,13 @@ def _extend(settings: Settings, raw_root: Path, seam_close_shift: float = 0.0) -
     _write(settings, p.bars_raw_year(2026), bars, "bars_raw/year=2026/data.parquet")
 
 
-def test_store_serves_bars_rth_after_seam(store_data: Settings, raw_root: Path) -> None:  # noqa: F811
+def test_store_serves_day_files_not_bars_rth(store_data: Settings, raw_root: Path) -> None:  # noqa: F811
+    """D-055: bars_rth is a verification artefact; the store serves day files on all dates."""
     _extend(store_data, raw_root)
     p = DataPaths.from_settings(store_data)
     before = Store(store_data, code_version=clean)
-    assert before.latest_session() == DAILY_DATA_END
-    old_chunk = next(before.iter_chunks(SEAM[0], SEAM[-1], 3, unlock(), H))
+    assert before.latest_session() == AFTER[-1]
+    (old_chunk,) = before.iter_chunks(SEAM[0], AFTER[-1], 3, unlock(), H)
     h0 = snapshot_hash(p)
 
     res = build_rth_bars(store_data)
@@ -175,30 +175,25 @@ def test_store_serves_bars_rth_after_seam(store_data: Settings, raw_root: Path) 
     (ch,) = s.iter_chunks(SEAM[0], AFTER[-1], 3, unlock(), H)
     b = ch.bars.sort("sid", "session")
     a = b.filter(pl.col("sid") == "S_A")
-    assert a["src"].to_list()[-2:] == ["minute_rth", "minute_rth"]
+    assert "minute_rth" not in a["src"].to_list()
     last = a.filter(pl.col("session") == AFTER[-1]).row(0, named=True)
-    assert last["open"] == 35.0 and last["close"] == 35.25 and last["volume"] == 3600.0
-    assert b.filter((pl.col("sid") == "S_B") & (pl.col("session") >= AFTER[0])).height == 0
-    # day-file path unchanged for sessions <= 2026-12-04
-    seam_part = ch.bars.filter(pl.col("session") <= SEAM[-1]).select(old_chunk.bars.columns)
-    assert seam_part.select("sid", "session", "open", "high", "low", "close", "volume", "src") \
-        .sort("sid", "session").equals(
-            old_chunk.bars.select("sid", "session", "open", "high", "low", "close", "volume",
-                                  "src").sort("sid", "session"))  # fmt: skip
+    assert last["close"] == 35.25 and last["volume"] == 3680.0  # day-file values
+    assert b.filter((pl.col("sid") == "S_B") & (pl.col("session") >= AFTER[0])).height == 2
+    cols = ["sid", "session", "open", "high", "low", "close", "volume", "src"]
+    assert ch.bars.select(cols).sort("sid", "session").equals(
+        old_chunk.bars.select(cols).sort("sid", "session"))  # fmt: skip
 
     again = build_rth_bars(store_data)  # incremental: nothing rebuilt, same hash
     assert again.built == [] and len(again.reused) == 6
     assert snapshot_hash(p) == h1
 
 
-def test_seam_failure_blocks_lift(store_data: Settings, raw_root: Path) -> None:  # noqa: F811
+def test_seam_failure_does_not_cap_store(store_data: Settings, raw_root: Path) -> None:  # noqa: F811
     _extend(store_data, raw_root, seam_close_shift=5.0)  # day close far outside minute range
     res = build_rth_bars(store_data)
     assert not res.info["lift_ok"] and res.served == []
     assert "seam check failed" in res.info["blocked_reason"]
-    p = DataPaths.from_settings(store_data)
-    assert effective_daily_end(p) == DAILY_DATA_END
     s = Store(store_data, code_version=clean)
-    assert s.latest_session() == DAILY_DATA_END
-    with pytest.raises(StoreError, match="seam check failed"):
-        list(s.iter_chunks(SEAM[0], AFTER[-1], 0, unlock(), H))
+    assert s.latest_session() == AFTER[-1]  # D-055: serving no longer depends on bars_rth
+    (ch,) = s.iter_chunks(SEAM[0], AFTER[-1], 0, unlock(), H)
+    assert ch.sessions[-1] == AFTER[-1]

@@ -1,4 +1,4 @@
-"""Store: year chunks, holdout guard (T-HO-2, D-022), data end (D-028), PIT attributes
+"""Store: year chunks, holdout guard (T-HO-2, D-022), data end (D-055), PIT attributes
 (D-031), applied corporate actions (D-034), snapshot hash, `trdl build all`."""
 
 from __future__ import annotations
@@ -282,20 +282,32 @@ def test_invalid_requests(store: Store) -> None:
         list(store.iter_chunks(D(2024, 12, 2), DEC31, -1, None, None))
 
 
-# --------------------------------------------------------------------------- D-028
+# --------------------------------------------------------------------------- D-055
 
 
-def test_d028_data_end_cap(store_data: Settings, store: Store) -> None:
-    assert D(2026, 12, 4) == DAILY_DATA_END
-    with pytest.raises(StoreError, match="D-028"):
-        list(store.iter_chunks(D(2026, 12, 1), D(2026, 12, 7), 0, unlock(), H))
+def test_d055_data_end_is_latest_session(store_data: Settings, store: Store) -> None:
+    """D-055 supersedes D-028: no 2026-12-04 cap; the data end is the latest calendar session
+    and day files are served for every session (incl. >= 2026-12-07)."""
+    assert D(2026, 12, 4) == DAILY_DATA_END  # informational constant only
+    assert store.latest_session() == SESS[-1]
     p = DataPaths.from_settings(store_data)
     later = [*SESS, D(2026, 12, 4), D(2026, 12, 7), D(2026, 12, 8)]
     cal = pl.DataFrame([(d, "f", 1, "h", 3) for d in later], schema=CALENDAR_SCHEMA, orient="row")
     atomic_write_bytes(p.calendar, parquet_bytes(cal), store_data)
+    rows = [(d, "AAA", 20.0 + k, 21.0 + k, 19.0 + k, 20.5 + k, 1e6, 10, 0, f"day/{d}")
+            for k, d in enumerate(later[-3:])]  # fmt: skip
+    bars = pl.DataFrame(rows, schema=BARS_SCHEMA, orient="row")
+    _write(store_data, p.bars_raw_year(2026), bars, "bars_raw/year=2026/data.parquet")
     s = Store(store_data, code_version=clean)
-    assert s.latest_session() == D(2026, 12, 4)
-    assert s.sessions()[-1] == D(2026, 12, 4)
+    assert s.latest_session() == D(2026, 12, 8) == s.data_end
+    assert s.sessions()[-3:] == (D(2026, 12, 4), D(2026, 12, 7), D(2026, 12, 8))
+    (ch,) = s.iter_chunks(D(2026, 12, 1), D(2026, 12, 8), 0, unlock(), H)
+    got = ch.bars.filter(pl.col("sid") == "S_A").sort("session")
+    assert got["session"].to_list() == [D(2026, 12, 4), D(2026, 12, 7), D(2026, 12, 8)]
+    assert got["close"].to_list() == [20.5, 21.5, 22.5]  # day-file values, not rebuilt
+    assert got["src"].to_list()[-1] == "day/2026-12-08"
+    with pytest.raises(StoreError, match="D-055"):
+        list(s.iter_chunks(D(2026, 12, 1), D(2026, 12, 9), 0, unlock(), H))
 
 
 # --------------------------------------------------------------------------- corp actions

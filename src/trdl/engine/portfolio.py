@@ -550,8 +550,12 @@ class Portfolio:
         delist_class: str | None = None,
         haircut: float | None = None,
         rename_basis_mismatch: bool = False,
+        extra_cost_bps: float = 0.0,
     ) -> TradeRecord:
         """Sell the whole position at raw reference `exit_ref_raw` with sell costs (§7).
+
+        `extra_cost_bps` (minute-mode stop exits, M5 §6.2 step 3) is added to the M1 cost bps
+        of the exit; 0 leaves the daily-mode arithmetic untouched.
 
         `exit_ref_raw ≤ 0` (a −100 % delisting) → proceeds 0, no costs. Credits net proceeds
         to cash, removes the position and appends/returns its `TradeRecord`. A NaN/inf
@@ -566,11 +570,11 @@ class Portfolio:
         if pos.is_short:
             return self._cover(
                 pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_src, mdv20_usd,
-                adv_sh_raw, delist_class, haircut, rename_basis_mismatch,
+                adv_sh_raw, delist_class, haircut, rename_basis_mismatch, extra_cost_bps,
             )  # fmt: skip
         if exit_ref_raw > 0:
             cb = costs.cost_bps(exit_ref_raw, mdv20_usd, shares, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
-            exit_cost_bps = cb.total
+            exit_cost_bps = cb.total + extra_cost_bps if extra_cost_bps else cb.total
             exit_fill = costs.fill_price(exit_ref_raw, "sell", exit_cost_bps)
             proceeds = shares * exit_fill
             fees = costs.commission(shares, proceeds, "sell", self.cfg).total  # type: ignore[arg-type]
@@ -615,21 +619,23 @@ class Portfolio:
         delist_class: str | None,
         haircut: float | None,
         rename_basis_mismatch: bool,
+        extra_cost_bps: float = 0.0,
     ) -> TradeRecord:
         """Buy-to-cover a short at `exit_ref_raw` with buy costs (M2 §9.4)."""
         n = -pos.shares  # shares to buy back (> 0)
 
-        def cover_cost(ref: float) -> tuple[float, float, float]:
+        def cover_cost(ref: float, extra: float = 0.0) -> tuple[float, float, float]:
             if ref <= 0:
                 return 0.0, 0.0, 0.0
             cb = costs.cost_bps(ref, mdv20_usd, n, adv_sh_raw, self.cfg)  # type: ignore[arg-type]
-            fill = costs.fill_price(ref, "buy", cb.total)
+            bps = cb.total + extra if extra else cb.total
+            fill = costs.fill_price(ref, "buy", bps)
             fee = costs.commission(n, n * fill, "buy", self.cfg).total  # type: ignore[arg-type]
-            return cb.total, fill, fee
+            return bps, fill, fee
 
         if exit_ref_raw <= 0:
             exit_ref_raw = 0.0
-        exit_cost_bps, exit_fill, fees = cover_cost(exit_ref_raw)
+        exit_cost_bps, exit_fill, fees = cover_cost(exit_ref_raw, extra_cost_bps)
         del self.positions[pos.sid]
         self._debit_short(exit_session, pos, n * exit_fill + fees, f"cover {pos.sid}")
 

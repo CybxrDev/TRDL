@@ -501,6 +501,66 @@ def _register_cache(top: argparse._SubParsersAction) -> None:  # type: ignore[ty
     p.add_argument("--kind", choices=("inputs", "panel"), default=None)
 
 
+def _register_baselines(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl eval baselines FILE [--param K=V] [--seeds K] [--period dev|val | --start --end]
+    [--validate N]`: SPY, EW-universe and random-entry baselines (run_kind=baseline).
+    Reuses an existing `eval` command group if one is already registered."""
+
+    def run(args: argparse.Namespace) -> int:
+        from pathlib import Path
+
+        from trdl.dsl.errors import RuleErrors
+        from trdl.eval.baselines import format_report, run_baselines
+        from trdl.eval.runner import Evaluator
+        from trdl.safeguards.holdout import HoldoutError
+
+        params: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return EXIT_USAGE
+            params[key.strip()] = value.strip()
+        period: object = args.period or "dev"
+        if args.start or args.end:
+            if not (args.start and args.end):
+                print("--start and --end go together", file=sys.stderr)
+                return EXIT_USAGE
+            period = (args.start, args.end)
+        try:
+            ev = Evaluator(Path(args.file), load_settings())
+            rep = run_baselines(ev, params, period, seeds=args.seeds, validate=args.validate)
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        except RuleErrors as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
+        except HoldoutError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_HOLDOUT
+        print(format_report(rep))
+        return EXIT_OK
+
+    group = top.choices.get("eval") if hasattr(top, "choices") else None
+    sub = None
+    if group is not None:
+        sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
+    if sub is None:
+        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
+            dest="sub", required=True
+        )
+    p = _add(sub, "baselines", "eval baselines", run, "SPY / EW / random-entry baselines")
+    p.add_argument("file")
+    p.add_argument("--param", action="append", metavar="K=V", help="param override")
+    p.add_argument("--seeds", type=int, default=200)
+    p.add_argument("--validate", type=int, default=0,
+                   help="also run the first N seeds per kind through the full engine")  # fmt: skip
+    p.add_argument("--period", choices=["dev", "val", "research"])
+    p.add_argument("--start")
+    p.add_argument("--end")
+
+
 def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl rule check|fmt|hash|explain|backtest FILE` (M2 §13).
 
@@ -669,6 +729,51 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             _period_args(p)
 
 
+def _register_walkforward(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl walkforward FILE [--mode rolling|anchored]` (eval CLI may move it under
+    `trdl eval`). Walk-forward inside R with in-sample grid selection; prints the fold table."""
+
+    def run(args: argparse.Namespace) -> int:
+        from trdl.eval.runner import Evaluator
+        from trdl.eval.walkforward import WFConfig, walk_forward
+        from trdl.safeguards.holdout import HoldoutError
+
+        try:
+            ev = Evaluator(args.file, load_settings(), eval_id=args.eval_id)
+            res = walk_forward(
+                ev,
+                WFConfig(mode=args.mode, min_is_trades=args.min_is_trades),
+                workers=args.workers,
+            )
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        except HoldoutError as e:
+            print(f"holdout: {e}", file=sys.stderr)
+            return EXIT_HOLDOUT
+        for r in res.fold_rows():
+            print(
+                f"OOS {r['oos_year']}  IS {r['is_start']}..{r['is_end']}  "
+                f"chosen={r['chosen'] or 'CASH'}  IS sharpe={r['is_sharpe']}  "
+                f"OOS sharpe={r['oos_sharpe']} return={r['oos_return']:.4f} "
+                f"trades={r['oos_trades']}"
+            )
+        print(
+            f"wf_sharpe={res.wf_sharpe}  wf_efficiency={res.wf_efficiency}  "
+            f"positive_folds={res.positive_folds}/{len(res.folds)}  "
+            f"summary_run={res.summary_run.run_id if res.summary_run else None}  "
+            f"{res.seconds:.0f}s"
+        )
+        return EXIT_OK
+
+    p = _add(top, "walkforward", "walkforward", run, "walk-forward inside R (M3 §8.2)")
+    p.add_argument("file")
+    p.add_argument("--mode", choices=("rolling", "anchored"), default="rolling")
+    p.add_argument("--min-is-trades", type=int, default=30)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--eval-id", default=None)
+
+
 def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl minutes cache [--from D --to D] [--workers N] [--status] [--prune]` (per-day
     cache) and `trdl minutes rth-verify [--force]` (minute-rebuilt RTH bars + seam check;
@@ -767,6 +872,8 @@ def build_parser() -> argparse.ArgumentParser:
     _register_dashboard(top)
     _register_rule(top)
     _register_minutes(top)
+    _register_baselines(top)
+    _register_walkforward(top)
 
     return parser
 

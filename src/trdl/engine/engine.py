@@ -81,6 +81,23 @@ accepted by D-038(b) (it can continue a position, never create a signal).
 
 Deterministic: every iteration is over sorted sids or rank order; no clocks or randomness in
 `simulate`.
+
+**Fill model (M5 §6).** `minute=None` (`fill_model="daily"`, the default) runs exactly
+the rules above. With a `MinuteMode` (`fill_model="minute"`), per session d after steps 0–1
+ONE `MinuteMode.frames(d, sids)` call loads the regular minutes of d for the candidate sids
+only: held sids with a bar on d that have a pending open exit or an active stop/target/
+trailing level, and pending entries with a bar on d. Then:
+- steps 2–3 use the opening reference of the first K minutes (`minute_fills.open_fill`:
+  worse of first open / VWAP_K by default) instead of the day open; entries are also capped
+  at `open_participation`·Σ window volume (event `open_participation_capped`; exits are not
+  capped, as in daily mode). No minute by 10:00 ⇒ day open (`minute_fallback`,
+  reason=no_open_minutes).
+- step 4 walks the minutes of d (`minute_fills.resolve_exit`, longs and shorts mirrored; on
+  the entry session only minutes after the opening window); stop-type exits pay
+  `stop_extra_bps` on top of M1 costs. Thin (< `min_minutes`) or missing minutes ⇒ the daily
+  D-009 rule on the day bar (`minute_fallback`, reason=thin|missing).
+Trailing levels still update once per day from the day bar (step 6). Minutes of d are never
+seen by the signals of d.
 """
 
 from __future__ import annotations
@@ -106,6 +123,8 @@ from trdl.data.store import Chunk, Store
 from trdl.engine import costs, fills
 from trdl.engine.bars import FEATURE_COLUMNS
 from trdl.engine.metrics import compute_metrics
+from trdl.engine.minute_fills import Fallback, open_fill, resolve_exit, stop_extra_bps
+from trdl.engine.minute_mode import MinuteMode
 from trdl.engine.portfolio import EquityRow, Portfolio, PortfolioEvent, TradeRecord
 from trdl.hashing import canonical_json
 from trdl.report.summary import render_summary, write_summary
@@ -647,6 +666,42 @@ def _engine_event(
     pf.events.append(PortfolioEvent(session, sid, ticker, event, detail))
 
 
+_ANY_SHARES = 1 << 62  # `open_fill` shares_wanted to read the bare participation cap
+
+
+def _has_levels(pos: Any) -> bool:
+    lv = pos.levels
+    return pos.trail is not None or lv.stop is not None or lv.target is not None
+
+
+def _minute_fallback(
+    state: SimState, d: dt.date, sid: str, ticker: str, reason: str, step: str
+) -> None:
+    state.counters[f"minute_fallback_{reason}"] += 1
+    _engine_event(
+        state.portfolio, d, sid, ticker, "minute_fallback", f"reason={reason} step={step}"
+    )
+
+
+def _minute_open(
+    state: SimState,
+    minute: MinuteMode,
+    m: pl.DataFrame | None,
+    side: str,
+    d: dt.date,
+    sid: str,
+    ticker: str,
+    day_open: float,
+    step: str,
+) -> tuple[float, int | None]:
+    """Opening reference (§6.1) and participation cap; daily open + no cap on fallback."""
+    ref, cap, why = open_fill(m, side, _ANY_SHARES, minute.cfg)  # type: ignore[arg-type]
+    if why is not None or ref is None:
+        _minute_fallback(state, d, sid, ticker, why or "no_open_minutes", step)
+        return day_open, None
+    return ref, cap
+
+
 # --------------------------------------------------------------------------- simulate
 
 
@@ -658,9 +713,11 @@ def simulate(
     *,
     finalize: bool = True,
     delist_classes: Mapping[str, str] | None = None,
+    minute: MinuteMode | None = None,
 ) -> SimState:
     """Run §8 steps 0–6 over `inputs.sessions`, mutating and returning `state` (a fresh one if
-    None). With `finalize`, `finish` is called after the last session (§8.7)."""
+    None). With `finalize`, `finish` is called after the last session (§8.7). `minute` selects
+    the minute fill model (M5 §6; None = daily, unchanged)."""
     if state is None:
         state = new_state(cfg, delist_classes)
     if state.finished:
@@ -751,18 +808,37 @@ def simulate(
                 else:
                     pf.apply_dividend(sid, value, d)
 
+        # M5 §6.3 candidate-day loading: one minute read for the sids that need it on d
+        mins: dict[str, pl.DataFrame] = {}
+        if minute is not None:
+            cands = [
+                s
+                for s in pf.held_sids()
+                if s in rows
+                and (
+                    pf.positions[s].exit_signal_session is not None or _has_levels(pf.positions[s])
+                )
+            ]
+            cands += [p.sid for p in state.pending if p.sid in rows]
+            mins = minute.frames(d, cands)
+
         # 2. pending exits (time, rebalance_out) at the open
         for sid in pf.held_sids():
             pos = pf.positions[sid]
             if pos.exit_signal_session is None or sid not in rows:
                 continue
             r = rows[sid]
+            ref = float(r["open"])
+            if minute is not None:
+                side = "buy" if pos.is_short else "sell"
+                ref, _ = _minute_open(state, minute, mins.get(sid), side, d, sid, r["ticker"],
+                                      ref, "open_exit")  # fmt: skip
             pf.close_position(
                 sid,
                 exit_session=d,
                 exit_sidx=i,
                 reason=state.exit_reasons.pop(sid, "time"),
-                exit_ref_raw=float(r["open"]),
+                exit_ref_raw=ref,
                 exit_src=r["src"],
                 mdv20_usd=pos.last_mdv20_usd,
                 adv_sh_raw=pos.last_adv_sh_raw,
@@ -771,7 +847,8 @@ def simulate(
         # 3. pending entries at the open, in rank order
         pending, state.pending = state.pending, []
         for pe in pending:
-            _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan, cfg)
+            _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan, cfg,
+                        minute, mins.get(pe.sid))  # fmt: skip
 
         # 4. stop / target (incl. positions entered at today's open)
         for sid in pf.held_sids():
@@ -779,16 +856,31 @@ def simulate(
             if r is None:
                 continue
             pos = pf.positions[sid]
-            hit = fills.evaluate_exit_bar_trailing(
-                float(r["open"]),
-                float(r["high"]),
-                float(r["low"]),
-                pos.levels.stop,
-                pos.levels.target,
-                pos.trail,
-                is_entry_session=pos.entry_session == d,
-                short=pos.is_short,
-            )
+            res: fills.ExitHit | Fallback | None = None
+            extra = 0.0
+            if minute is not None:
+                if not _has_levels(pos):
+                    continue
+                side = "short" if pos.is_short else "long"
+                res = resolve_exit(mins.get(sid), pos.levels, side, pos.entry_session == d,
+                                   minute.cfg, trail=pos.trail)  # type: ignore[arg-type]  # fmt: skip
+                if isinstance(res, Fallback):
+                    _minute_fallback(state, d, sid, r["ticker"], res.reason, "exit_walk")
+                elif res is not None:
+                    hs = costs.tier_for(pos.last_mdv20_usd, cfg).half_spread_bps
+                    extra = stop_extra_bps(res, hs, minute.cfg) if cfg.costs_enabled else 0.0
+            if minute is None or isinstance(res, Fallback):
+                res = fills.evaluate_exit_bar_trailing(
+                    float(r["open"]),
+                    float(r["high"]),
+                    float(r["low"]),
+                    pos.levels.stop,
+                    pos.levels.target,
+                    pos.trail,
+                    is_entry_session=pos.entry_session == d,
+                    short=pos.is_short,
+                )
+            hit = res
             if hit is not None:
                 pf.close_position(
                     sid,
@@ -799,6 +891,7 @@ def simulate(
                     exit_src=r["src"],
                     mdv20_usd=pos.last_mdv20_usd,
                     adv_sh_raw=pos.last_adv_sh_raw,
+                    extra_cost_bps=extra,
                 )
 
         # 5. missing bars: delisting / stale (§10), deferred for a pending rename (D-032)
@@ -888,8 +981,11 @@ def _fill_entry(
     i: int,
     plan: Plan,
     cfg: EngineConfig,
+    minute: MinuteMode | None = None,
+    m: pl.DataFrame | None = None,
 ) -> None:
-    """§8.3 for one pending entry (no state change other than the portfolio/events)."""
+    """§8.3 for one pending entry (no state change other than the portfolio/events). Minute
+    mode: opening reference and participation cap from the minutes `m` (M5 §6.1)."""
     pf = state.portfolio
     if pe.sid in pf.positions:  # became held meanwhile (rename continuation)
         _engine_event(pf, d, pe.sid, pe.ticker, "skipped_already_held", "")
@@ -898,14 +994,20 @@ def _fill_entry(
         _engine_event(pf, d, pe.sid, pe.ticker, "unfilled_no_bar", f"signal={pe.signal_session}")
         return
     ref = float(r["open"])
+    mcap: int | None = None
+    if minute is not None:
+        side = "sell" if plan.short else "buy"
+        ref, mcap = _minute_open(state, minute, m, side, d, pe.sid, r["ticker"], ref, "entry")
     ratio = math.prod(v for k, v in acts if k == "split")  # split effective on the fill day
     adv = None if pe.adv_sh_raw_signal is None else pe.adv_sh_raw_signal * ratio
     cap = math.floor(cfg.max_participation * adv) if adv is not None and adv > 0 else 0
+    if mcap is not None:
+        cap = min(cap, mcap)
     # D-019b: frozen distances (raw $ at the signal session) into the fill session's basis
     sd, td, trd = (None if x is None else x / ratio for x in (pe.stop_dist, pe.target_dist,
                                                                pe.trail_dist))  # fmt: skip
     if plan.short:
-        _fill_short(state, pe, r, d, i, plan, cfg, ref, adv, cap, sd, td, trd)
+        _fill_short(state, pe, r, d, i, plan, cfg, ref, adv, cap, sd, td, trd, mcap)
         return
     want: int | None = None
     capped = False
@@ -941,6 +1043,7 @@ def _fill_entry(
                       f"max_position={plan.max_position!r} {detail}")  # fmt: skip
     for e in evs:
         _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
+    shares = _open_cap(state, pe, r, d, shares, mcap, detail)
     if shares < 1:
         return
     # Final cost at the actual size: shares ≤ n0 ⇒ impact (and so fill, commission) ≤ the
@@ -1004,6 +1107,7 @@ def _fill_short(
     sd: float | None,
     td: float | None,
     trd: float | None,
+    mcap: int | None = None,
 ) -> None:
     """Short sale at the open of d (M2 §9.4): sell-side costs, shares sized on the raw open
     (`floor(target/open)`, or risk shares `floor(risk·equity/stop distance)`), capped by
@@ -1038,6 +1142,7 @@ def _fill_short(
                       f"max_position={plan.max_position!r} {detail}")  # fmt: skip
     for e in evs:
         _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
+    shares = _open_cap(state, pe, r, d, shares, mcap, detail)
     if shares < 1:
         return
     cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg)
@@ -1087,6 +1192,24 @@ def _fill_short(
         f"side=short shares={-shares} fill={fill!r} tier={cb.tier} "
         f"borrow_rate={pe.borrow_rate!r}",
     )  # fmt: skip
+
+
+def _open_cap(
+    state: SimState,
+    pe: PendingEntry,
+    r: Mapping[str, Any],
+    d: dt.date,
+    shares: int,
+    mcap: int | None,
+    detail: str,
+) -> int:
+    """Minute mode: shares ≤ `open_participation`·Σ window volume (M5 §6.1; not carried)."""
+    if mcap is None or shares <= mcap:
+        return shares
+    state.counters["open_participation_capped"] += 1
+    _engine_event(state.portfolio, d, pe.sid, r["ticker"], "open_participation_capped",
+                  f"open_cap={mcap} {detail}")  # fmt: skip
+    return mcap
 
 
 def shortable(
@@ -1516,6 +1639,7 @@ def simulate_store(
     shash: str | None = None,
     *,
     chunks: Iterable[Chunk] | None = None,
+    minute: MinuteMode | None = None,
 ) -> tuple[SimState, dict[str, int]]:
     """Stream the store's year chunks of `[start, end]` through `simulate` (state carried)
     and `finish`. Returns the finished state and summed chunk data counts. `chunks` overrides
@@ -1542,7 +1666,7 @@ def simulate_store(
             chunk, cfg, delisted=delisted, successors=succ, uncertain_sids=uncertain
         )
         del chunk
-        simulate(inputs, strategy, cfg, state, finalize=False)
+        simulate(inputs, strategy, cfg, state, finalize=False, minute=minute)
         del inputs
     if state.last_session is None:
         raise EngineError(f"no sessions in {start}..{end}")
@@ -1564,6 +1688,7 @@ def run_backtest(
     runlog: RunLog | None = None,
     code_version: Callable[[], CodeVersion] | None = None,
     clock: Callable[[], dt.datetime] = _utcnow,
+    minute: MinuteMode | None = None,
 ) -> RunResult:
     """Resolve the period, gate the holdout, stream year chunks through `simulate` (state
     carried), write `data/runs/<run_id>/{trades.csv,trades.md,equity.csv,events.csv,
@@ -1573,6 +1698,10 @@ def run_backtest(
     Holdout (D-006/D-022/D-037): a period touching the holdout needs an unlock row for exactly
     this strategy hash, a clean tree at the unlock's git sha, and — for `run_kind="holdout"` —
     no earlier `ok` holdout run under that unlock. A passed `unlock` must be that row.
+
+    `minute` (M5 §6): minute fill model. Its parameters and the hash of the minute files read
+    are recorded under `fill_model` in the logged engine config, the metrics and the summary
+    hashes; the strategy hash does not change. `None` (daily) writes exactly as before.
     """
     started = clock()
     log = runlog or RunLog.from_settings(settings)
@@ -1588,7 +1717,7 @@ def run_backtest(
         strategy_hash=shash,
         rule_text=strategy.rule_text,
         params_json=canonical_json(dict(strategy.params)),
-        engine_config_json=canonical_json(cfg.to_dict()),
+        engine_config_json=canonical_json(_engine_config_record(cfg, minute)),
         period_name=label,
         code_git_sha=cv.sha,
         code_dirty=cv.dirty,
@@ -1645,12 +1774,19 @@ def run_backtest(
             ):
                 raise refuse(f"unlock {found.unlock_id} already has an ok holdout run (D-022)")
         snapshot = st.snapshot_hash()
-        state, data_stats = simulate_store(st, strategy, cfg, spec.start, spec.end, found, shash)
+        state, data_stats = simulate_store(
+            st, strategy, cfg, spec.start, spec.end, found, shash, minute=minute
+        )
 
         trades_csv = trades_csv_bytes(state.trades)
         equity_csv = equity_csv_bytes(state.equity)
         rh = results_hash_of(trades_csv, equity_csv)
         metrics = compute_metrics(state, cfg, data_stats=data_stats)
+        if minute is not None:
+            metrics["fill_model"] = minute_report(state, minute)
+            base = dataclasses.replace(
+                base, engine_config_json=canonical_json(_engine_config_record(cfg, minute))
+            )
         paths = DataPaths.from_settings(settings)
         staging = paths.runs / f".staging-{utc_stamp(started)}-{secrets.token_hex(4)}"
         write_trades(staging, state.trades, settings, state.events)
@@ -1670,18 +1806,22 @@ def run_backtest(
             )
         )
         logged = True
+        hashes = {
+            "strategy": shash,
+            "data_snapshot": snapshot,
+            "results": rh,
+            "code_git_sha": f"{cv.sha}{' (dirty)' if cv.dirty else ''}",
+        }
+        if minute is not None:
+            hashes["fill_model"] = fill_model_label(minute)
+            hashes["minute_source"] = minute.source_hash()
         text = render_summary(
             run_id=rec.run_id,
             strategy_name=strategy.name,
             period_name=spec.name,
             start=spec.start,
             end=spec.end,
-            hashes={
-                "strategy": shash,
-                "data_snapshot": snapshot,
-                "results": rh,
-                "code_git_sha": f"{cv.sha}{' (dirty)' if cv.dirty else ''}",
-            },
+            hashes=hashes,
             metrics=metrics,
             trades=state.trades,
             events=state.events,
@@ -1711,6 +1851,42 @@ def run_backtest(
                 )
             )
         raise
+
+
+def _engine_config_record(cfg: EngineConfig, minute: MinuteMode | None) -> dict[str, Any]:
+    """Logged engine config: `cfg.to_dict()` (daily, unchanged) plus `fill_model` in minute
+    mode (M5 §6.3: params + hash of the minute files read so far)."""
+    out = cfg.to_dict()
+    if minute is not None:
+        out["fill_model"] = minute.describe()
+    return out
+
+
+def fill_model_label(minute: MinuteMode | None) -> str:
+    if minute is None:
+        return "daily"
+    c = minute.cfg
+    return (
+        f"minute (open_ref={c.open_ref} K={c.open_window_min} "
+        f"open_participation={c.open_participation!r} min_minutes={c.min_minutes} "
+        f"stop_extra_slippage_bps={c.stop_extra_slippage_bps!r})"
+    )
+
+
+def minute_report(state: SimState, minute: MinuteMode) -> dict[str, Any]:
+    """Minute-mode counters for reports: `minute_fallback` by reason, capped entries, number
+    of sessions with a minute read, and the minute source hash."""
+    fb = {
+        k.removeprefix("minute_fallback_"): v
+        for k, v in sorted(state.counters.items())
+        if k.startswith("minute_fallback_")
+    }
+    return {
+        **minute.describe(),
+        "minute_fallback": fb,
+        "open_participation_capped": state.counters.get("open_participation_capped", 0),
+        "minute_sessions_read": len(minute.calls),
+    }
 
 
 def short_assumptions(cfg: EngineConfig) -> list[str]:
