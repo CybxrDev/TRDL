@@ -109,10 +109,10 @@ import os
 import secrets
 import shutil
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import polars as pl
 
@@ -268,6 +268,72 @@ class SimInputs:
             warmup=tuple(chunk.warmup),
             frame=with_pit_attrs(full, all_attrs),
         )
+
+    @classmethod
+    def from_frame(
+        cls,
+        frame: pl.DataFrame,
+        *,
+        sessions: Sequence[dt.date],
+        warmup: Sequence[dt.date],
+        actions: pl.DataFrame,
+        attrs: pl.DataFrame,
+        delisted: Mapping[str, dt.date] | None = None,
+        successors: Mapping[str, str] | None = None,
+        uncertain_sids: Iterable[str] = (),
+    ) -> SimInputs:
+        """Inputs from an already prepared strategy frame (D-058 hook): `frame` must be the
+        `SimInputs.frame` that `from_chunk` built for this chunk (warm-up + own sessions,
+        point-in-time attributes joined, sorted by (session, sid)); `attrs` the store-wide
+        `security_attrs` rows. Equals `from_chunk` on the original chunk without re-running
+        the feature join and the as-of attribute join."""
+        lo, hi = sessions[0], sessions[-1]
+        panel = (
+            frame.filter(pl.col("session").is_between(lo, hi))
+            .select(*FEATURE_COLUMNS, *PANEL_EXTRA)
+            .sort(["session", "sid"])
+        )
+        sids = panel.select(pl.col("sid").unique())
+        own_attrs = (
+            attrs.filter(pl.col("as_of") <= hi)
+            .select("sid", "as_of", "type", "identity_uncertain")
+            .join(sids, on="sid", how="semi")
+            .sort(["sid", "as_of"])
+        )
+        return cls(
+            sessions=tuple(sessions),
+            panel=panel,
+            actions=actions,
+            attrs=own_attrs,
+            delisted=dict(delisted or {}),
+            successors=dict(successors or {}),
+            uncertain_sids=frozenset(uncertain_sids),
+            warmup=tuple(warmup),
+            frame=frame,
+        )
+
+
+class InputSource(Protocol):
+    """Supplier of prepared engine inputs (D-058; e.g. the evaluator's `CachingStore`).
+
+    `iter_inputs` must run the store's holdout guard before reading anything, use the same
+    year windows and warm-up as `Store.iter_chunks`, and yield per chunk the `SimInputs` that
+    `SimInputs.from_chunk` would build plus that chunk's data counts (`ChunkStats` fields and
+    `corp_action_flags`). `simulate_store` results are then identical to the chunk path."""
+
+    def iter_inputs(
+        self,
+        start: dt.date,
+        end: dt.date,
+        warmup_sessions: int,
+        unlock: HoldoutUnlock | None,
+        strategy_hash: str | None,
+        *,
+        cfg: EngineConfig,
+        delisted: Mapping[str, dt.date],
+        successors: Mapping[str, str],
+        uncertain_sids: frozenset[str],
+    ) -> Iterator[tuple[SimInputs, Mapping[str, int]]]: ...
 
 
 @dataclass(frozen=True)
@@ -1640,11 +1706,15 @@ def simulate_store(
     *,
     chunks: Iterable[Chunk] | None = None,
     minute: MinuteMode | None = None,
+    inputs: InputSource | None = None,
 ) -> tuple[SimState, dict[str, int]]:
     """Stream the store's year chunks of `[start, end]` through `simulate` (state carried)
     and `finish`. Returns the finished state and summed chunk data counts. `chunks` overrides
-    the chunking (tests: one multi-year chunk must give identical results). Writes nothing
+    the chunking (tests: one multi-year chunk must give identical results). `inputs` (D-058)
+    supplies prepared `SimInputs` per chunk instead (exclusive with `chunks`). Writes nothing
     (no run log row): also the non-logging path for comparisons on real data."""
+    if chunks is not None and inputs is not None:
+        raise ValueError("pass at most one of chunks / inputs")
     shash = shash or strategy_hash(strategy, cfg)  # type: ignore[arg-type]
     strategy = engine_strategy(strategy)
     Plan.of(strategy)  # unsupported features fail before any data is read
@@ -1653,25 +1723,52 @@ def simulate_store(
     succ = successor_map(store.successors())
     uncertain = _hindsight_uncertain(store.paths)
     warm = max(strategy.warmup_sessions, cfg.warmup_sessions)
-    if chunks is None:
-        chunks = store.iter_chunks(
-            start, end, warm, unlock, shash, min_factor=cfg.dividend_min_factor
-        )
     data_stats: Counter[str] = Counter()
-    for chunk in chunks:
-        for k, v in dataclasses.asdict(chunk.stats).items():
-            data_stats[k] += v
-        data_stats["corp_action_flags"] += chunk.flags.height
-        inputs = SimInputs.from_chunk(
-            chunk, cfg, delisted=delisted, successors=succ, uncertain_sids=uncertain
-        )
-        del chunk
-        simulate(inputs, strategy, cfg, state, finalize=False, minute=minute)
-        del inputs
+    for sim_inputs, counts in _prepared_inputs(
+        store, cfg, start, end, warm, unlock, shash, chunks, inputs, delisted, succ, uncertain
+    ):
+        data_stats.update(counts)
+        simulate(sim_inputs, strategy, cfg, state, finalize=False, minute=minute)
+        del sim_inputs
     if state.last_session is None:
         raise EngineError(f"no sessions in {start}..{end}")
     finish(state)
     return state, dict(sorted(data_stats.items()))
+
+
+def _prepared_inputs(
+    store: Store,
+    cfg: EngineConfig,
+    start: dt.date,
+    end: dt.date,
+    warm: int,
+    unlock: HoldoutUnlock | None,
+    shash: str,
+    chunks: Iterable[Chunk] | None,
+    inputs: InputSource | None,
+    delisted: Mapping[str, dt.date],
+    succ: Mapping[str, str],
+    uncertain: frozenset[str],
+) -> Iterator[tuple[SimInputs, Mapping[str, int]]]:
+    """(SimInputs, data counts) per chunk, from `inputs` (D-058) or from store chunks."""
+    if inputs is not None:
+        yield from inputs.iter_inputs(
+            start, end, warm, unlock, shash,
+            cfg=cfg, delisted=delisted, successors=succ, uncertain_sids=uncertain,
+        )  # fmt: skip
+        return
+    if chunks is None:
+        chunks = store.iter_chunks(
+            start, end, warm, unlock, shash, min_factor=cfg.dividend_min_factor
+        )
+    for chunk in chunks:
+        counts = dataclasses.asdict(chunk.stats)
+        counts["corp_action_flags"] = chunk.flags.height
+        sim_inputs = SimInputs.from_chunk(
+            chunk, cfg, delisted=delisted, successors=succ, uncertain_sids=uncertain
+        )
+        del chunk
+        yield sim_inputs, counts
 
 
 def run_backtest(
@@ -1689,6 +1786,9 @@ def run_backtest(
     code_version: Callable[[], CodeVersion] | None = None,
     clock: Callable[[], dt.datetime] = _utcnow,
     minute: MinuteMode | None = None,
+    inputs: InputSource | None = None,
+    eval_id: str | None = None,
+    rule_body_hash: str | None = None,
 ) -> RunResult:
     """Resolve the period, gate the holdout, stream year chunks through `simulate` (state
     carried), write `data/runs/<run_id>/{trades.csv,trades.md,equity.csv,events.csv,
@@ -1702,6 +1802,10 @@ def run_backtest(
     `minute` (M5 §6): minute fill model. Its parameters and the hash of the minute files read
     are recorded under `fill_model` in the logged engine config, the metrics and the summary
     hashes; the strategy hash does not change. `None` (daily) writes exactly as before.
+
+    `inputs` (D-058): prepared per-chunk engine inputs (`InputSource`, e.g. the evaluator's
+    cache) handed to `simulate_store`; results are identical to the store-chunk path.
+    `eval_id` / `rule_body_hash` tag the run log row(s) this call appends (evaluator, M3).
     """
     started = clock()
     log = runlog or RunLog.from_settings(settings)
@@ -1722,6 +1826,8 @@ def run_backtest(
         code_git_sha=cv.sha,
         code_dirty=cv.dirty,
         run_kind=run_kind or "backtest",
+        eval_id=eval_id,
+        rule_body_hash=rule_body_hash,
     )
     logged = False
 
@@ -1775,7 +1881,7 @@ def run_backtest(
                 raise refuse(f"unlock {found.unlock_id} already has an ok holdout run (D-022)")
         snapshot = st.snapshot_hash()
         state, data_stats = simulate_store(
-            st, strategy, cfg, spec.start, spec.end, found, shash, minute=minute
+            st, strategy, cfg, spec.start, spec.end, found, shash, minute=minute, inputs=inputs
         )
 
         trades_csv = trades_csv_bytes(state.trades)

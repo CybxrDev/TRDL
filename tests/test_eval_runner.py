@@ -155,6 +155,74 @@ def test_cached_chunk_gives_identical_sim_inputs(settings: Settings, mkt) -> Non
     assert store.stats == {"inputs_miss": 2, "inputs_hit": 2}
 
 
+def test_d058_iter_inputs_equal_from_chunk(settings: Settings, mkt) -> None:
+    """The engine hook: `CachingStore.iter_inputs` (cached frame → `SimInputs.from_frame`)
+    yields exactly the `SimInputs` and data counts of the plain store-chunk path."""
+    cfg = EngineConfig()
+    store = C.CachingStore(settings, C.DiskCache.from_settings(settings), cfg, code_version=clean)
+    plain = Store(settings, code_version=clean)
+    lo, hi = _period(mkt)
+    kw = {
+        "cfg": cfg,
+        "delisted": {"X": lo},
+        "successors": {"A": "B"},
+        "uncertain_sids": frozenset({"U"}),
+    }
+    for _pass in range(2):  # miss, then hit
+        got = list(store.iter_inputs(lo, hi, 40, None, None, **kw))
+        ref = list(plain.iter_chunks(lo, hi, 40, None, None))
+        assert len(got) == len(ref) == 2
+        for (a, counts), r in zip(got, ref, strict=True):
+            b = SimInputs.from_chunk(r, cfg, delisted=kw["delisted"],
+                                     successors=kw["successors"], uncertain_sids={"U"})  # fmt: skip
+            assert a.frame is not None and b.frame is not None
+            assert a.frame.equals(b.frame) and a.frame.columns == b.frame.columns
+            assert a.panel.equals(b.panel) and a.panel.columns == b.panel.columns
+            assert a.attrs.equals(b.attrs) and a.actions.equals(b.actions)
+            assert (a.sessions, a.warmup) == (b.sessions, b.warmup)
+            assert (a.delisted, a.successors, a.uncertain_sids) == (
+                b.delisted, b.successors, b.uncertain_sids)  # fmt: skip
+            assert counts == {**dataclasses.asdict(r.stats), "corp_action_flags": r.flags.height}
+
+
+def test_d058_warm_run_skips_from_chunk_same_hash_and_tags_rows(
+    settings: Settings, mkt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev = _ev(settings)
+    a = ev.run({}, _period(mkt))
+    calls = [0]
+    orig = SimInputs.from_chunk.__func__  # type: ignore[attr-defined]
+
+    def counted(cls, *args, **kw):
+        calls[0] += 1
+        return orig(cls, *args, **kw)
+
+    monkeypatch.setattr(SimInputs, "from_chunk", classmethod(counted))
+    b = ev.run({}, _period(mkt))
+    assert b.cache == {"inputs_hit": 2, "panel_hit": 2}
+    assert calls[0] == 0, "a warm evaluator run must not re-derive inputs via from_chunk"
+    assert b.results_hash == a.results_hash
+    plain = run_backtest(load_rule(SMA_DIP), _period(mkt), EngineConfig(), settings,
+                         code_version=clean)  # fmt: skip
+    assert plain.results_hash == a.results_hash
+    rows = {r.run_id: r for r in RunLog.from_settings(settings).list_runs()}
+    assert rows[plain.run.run_id].eval_id is None
+    for out in (a, b):
+        row = rows[out.run_id]
+        assert row.eval_id == "ev-test"
+        assert row.rule_body_hash == load_rule(SMA_DIP).rule_body_hash
+
+
+def test_d058_simulate_store_rejects_chunks_and_inputs(settings: Settings, mkt) -> None:
+    from trdl.engine.engine import simulate_store
+
+    cfg = EngineConfig()
+    store = C.CachingStore(settings, C.DiskCache.from_settings(settings), cfg, code_version=clean)
+    lo, hi = _period(mkt)
+    with pytest.raises(ValueError, match="at most one"):
+        simulate_store(store, load_rule(SMA_DIP), cfg, lo, hi, chunks=[], inputs=store)
+
+
 def test_corrupt_entry_recomputed_with_warning(settings: Settings, mkt) -> None:
     ev = _ev(settings)
     a = ev.run({}, _period(mkt))

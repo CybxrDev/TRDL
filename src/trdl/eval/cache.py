@@ -375,6 +375,40 @@ class CachingStore(Store):
             warm = cal[max(0, idx[0] - warmup_sessions) : idx[0]]
             yield self._cached_chunk(snapshot, year, lo, hi, own, warm, mf)
 
+    def iter_inputs(
+        self,
+        start: Any,
+        end: Any,
+        warmup_sessions: int,
+        unlock: Any,
+        strategy_hash: str | None,
+        *,
+        cfg: EngineConfig,
+        delisted: Mapping[str, dt.date],
+        successors: Mapping[str, str],
+        uncertain_sids: frozenset[str],
+    ) -> Iterator[tuple[SimInputs, dict[str, int]]]:
+        """Engine `InputSource` (D-058): `iter_chunks` (guard first) turned into `SimInputs`
+        straight from the cached frame (`SimInputs.from_frame`), skipping `from_chunk`'s
+        feature join and as-of attribute join; equal to `from_chunk` on the chunk."""
+        for ch in self.iter_chunks(
+            start, end, warmup_sessions, unlock, strategy_hash, min_factor=cfg.dividend_min_factor
+        ):
+            counts = dataclasses.asdict(ch.stats)
+            counts["corp_action_flags"] = ch.flags.height
+            inputs = SimInputs.from_frame(
+                ch.bars,
+                sessions=ch.sessions,
+                warmup=ch.warmup,
+                actions=ch.actions,
+                attrs=ch.attrs,
+                delisted=delisted,
+                successors=successors,
+                uncertain_sids=uncertain_sids,
+            )
+            del ch
+            yield inputs, counts
+
     def _cached_chunk(
         self,
         snapshot: str,

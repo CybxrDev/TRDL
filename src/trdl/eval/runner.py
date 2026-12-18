@@ -5,14 +5,15 @@ Invariants.
 
 * **Every run goes through `engine.run_backtest`** (holdout gate, run log row, run dir
   artifacts). Rows are tagged with this evaluation's `eval_id` and the rule's
-  `rule_body_hash` by a thin run-log wrapper; `counts_as_trial` stays derived from `run_kind`
-  by the run log (D-023), never set here.
+  `rule_body_hash` (`run_backtest(eval_id=, rule_body_hash=)`, D-058); `counts_as_trial`
+  stays derived from `run_kind` by the run log (D-023), never set here.
 * **Holdout.** `resolve` refuses (raises `HoldoutError`, before any data is read) any period
   touching the holdout unless the evaluator was built with `allow_holdout=True`, which only
   the holdout workflow may pass. A `PeriodSpec` passed in is re-checked against the
   lock boundary, so a forged `touches_holdout=False` does not get through.
 * **Cache transparency.** Cached and uncached runs give the same `results_hash` (see
-  `eval.cache`); the cache only changes wall time.
+  `eval.cache`); the cache only changes wall time. With the cache, the engine takes its
+  inputs straight from the cached frames (`run_backtest(inputs=CachingStore)`, D-058).
 * **Variants** (`run_kind="variant"`, or `holdout_baseline` under the holdout flow) differ only
   in the engine config: `cost_multiplier=m` scales every cost component (tier half-spread and
   slippage, half-tick floor, impact, commission incl. its min and cap, sell fee, borrow rates)
@@ -60,7 +61,7 @@ from trdl.safeguards.periods import (
     holdout_lock_start,
     resolve_period,
 )
-from trdl.safeguards.runlog import CodeVersion, RunInput, RunLog, RunRecord
+from trdl.safeguards.runlog import CodeVersion, RunLog
 
 RESEARCH = "research"
 MAX_WORKERS = 3  # 8 GB RAM (spec §7)
@@ -208,20 +209,6 @@ class RunJob:
     variant: Mapping[str, float] | None = None
 
 
-class _TaggedRunLog:
-    """Run-log proxy adding `eval_id` / `rule_body_hash` to every appended run row."""
-
-    def __init__(self, inner: RunLog, eval_id: str | None, rule_body_hash: str | None) -> None:
-        self._inner = inner
-        self._tags = {"eval_id": eval_id, "rule_body_hash": rule_body_hash}
-
-    def append_run(self, run: RunInput) -> RunRecord:
-        return self._inner.append_run(dataclasses.replace(run, **self._tags))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
 # --------------------------------------------------------------------------- evaluator
 
 
@@ -278,8 +265,11 @@ class Evaluator:
     def load(self, params: Mapping[str, Any]) -> Any:
         """The compiled rule with `params` overrides (`CompiledStrategy`)."""
         from trdl.dsl.strategy import load_rule
+        from trdl.edgar.provider import attach_provider
 
-        return load_rule(self.source, overrides=dict(params), allow_off_grid=self.allow_off_grid)
+        cs = load_rule(self.source, overrides=dict(params), allow_off_grid=self.allow_off_grid)
+        attach_provider(cs, self.settings)  # event rules read the EDGAR tables
+        return cs
 
     def _store(self, cfg: EngineConfig) -> Store:
         knobs = FeatureKnobs.of(cfg)
@@ -368,7 +358,6 @@ class Evaluator:
                 knobs=FeatureKnobs.of(cfg),
                 stats=panel_stats,
             )
-        log = _TaggedRunLog(self.runlog, self.eval_id, getattr(strategy, "rule_body_hash", None))
         res: RunResult = run_backtest(
             strat,
             spec,
@@ -377,8 +366,11 @@ class Evaluator:
             family=self.family or getattr(strategy, "display_name", None),
             run_kind=run_kind,
             store=store,
-            runlog=log,  # type: ignore[arg-type]
+            runlog=self.runlog,
             code_version=self.code_version,
+            inputs=store if isinstance(store, CachingStore) else None,
+            eval_id=self.eval_id,
+            rule_body_hash=getattr(strategy, "rule_body_hash", None),
         )
         cache = Counter(getattr(store, "stats", Counter())) - before
         cache.update(panel_stats)

@@ -492,12 +492,21 @@ def test_short_run_is_deterministic(settings: Settings) -> None:
     assert results_hash(a) == results_hash(b) and a.trades
 
 
-def test_metrics_trade_count_not_clobbered_by_short_cost_loop() -> None:
-    """Regression (rule CLI report): the short-cost loop reused `n`, corrupting
-    n_trades/win_rate."""
-    import inspect
-
-    from trdl.engine import metrics
-
-    src = inspect.getsource(metrics)
-    assert "n = -t.shares_entry" not in src
+def test_metrics_trade_count_and_win_rate_on_short_run(settings: Settings) -> None:
+    """Regression (rule CLI report, D-061): the short-cost loop in `compute_metrics` reused `n`
+    (the trade count) for the short share count, corrupting `n_trades` / `win_rate` on any run
+    with shorts. Behavioural: a compiled short run with several winners and losers."""
+    m = random_mkt(LA_SESS, seed=11)
+    build(settings, m)
+    st, _ = simulate_store(Store(settings, code_version=clean), load_rule(SHORT_RULE), CFG,
+                           m.d(START), m.d(-1))  # fmt: skip
+    trades = st.trades
+    wins = sum(1 for t in trades if t.net_pnl > 0)
+    assert len(trades) >= 3 and all(t.side == "short" for t in trades)
+    assert 0 < wins < len(trades)  # win_rate is neither 0 nor 1: the count really matters
+    # the corrupted count was the last short's share count: make sure it differs here
+    assert abs(trades[-1].shares_entry) != len(trades)
+    met = compute_metrics(st, CFG)
+    assert met["n_trades"] == len(trades)
+    assert met["win_rate"] == pytest.approx(wins / len(trades))
+    assert met["short"]["n_trades"] == len(trades)
