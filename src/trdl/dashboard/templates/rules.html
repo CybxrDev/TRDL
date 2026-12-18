@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Rules{% endblock %}
+{% block content %}
+<h1>Rules</h1>
+<p class="muted">Example rules are read-only; open one and use "Save as" to make an editable copy in <code>rules/user/</code>.</p>
+{% if rules %}
+<table>
+  <thead><tr><th>Rule</th><th>Kind</th><th>Check</th><th>Rule hash</th></tr></thead>
+  <tbody>
+  {% for r in rules %}
+  <tr>
+    <td><a href="/rules/{{ r.name }}">{{ r.name }}</a></td>
+    <td>{% if r.kind == "examples" %}<span class="tag">example</span>{% else %}<span class="tag tag-good">user</span>{% endif %}</td>
+    <td>{% if r.ok %}<span class="tag tag-good">ok</span>{% else %}<span class="tag tag-bad">{{ r.errors }} error{{ "s" if r.errors != 1 }}</span>{% endif %}{% if r.warnings %} <span class="tag tag-warn">{{ r.warnings }} warning{{ "s" if r.warnings != 1 }}</span>{% endif %}</td>
+    <td>{% if r.hash %}<code title="{{ r.hash }}">{{ r.hash[:12] }}</code>{% else %}<span class="muted">-</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No rules found in <code>rules/examples/</code> or <code>rules/user/</code>.</p>
+{% endif %}
+
+<section>
+  <h2>New rule</h2>
+  <form method="post" action="/rules/new" class="inline-form">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <label for="new-name">File name</label>
+    <input type="text" id="new-name" name="name" required pattern="[a-z0-9_]{1,64}(\.trdl)?" placeholder="my_rule">
+    <span class="muted">.trdl</span>
+    <button type="submit">Create</button>
+  </form>
+</section>
+{% endblock %}

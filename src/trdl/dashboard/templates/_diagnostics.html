@@ -1,0 +1,31 @@
+{% set n_err = c.diagnostics | selectattr("severity", "equalto", "error") | list | length %}
+<div class="check-result" data-error-lines="{{ c.diagnostics | selectattr('severity', 'equalto', 'error') | map(attribute='line') | join(',') }}" data-warning-lines="{{ c.diagnostics | selectattr('severity', 'equalto', 'warning') | map(attribute='line') | join(',') }}">
+  {% if c.ok %}
+  <div class="banner banner-good" role="status">Check passed{% if c.diagnostics %} with {{ c.diagnostics | length }} warning{{ "s" if c.diagnostics | length != 1 }}{% endif %}.</div>
+  {% else %}
+  <div class="banner banner-bad" role="alert">{{ n_err }} error{{ "s" if n_err != 1 }}.</div>
+  {% endif %}
+  {% if c.diagnostics %}
+  <ol class="diagnostics">
+    {% for d in c.diagnostics %}
+    <li class="diag diag-{{ d.severity }}">
+      {% if d.line %}<button type="button" class="diag-jump secondary" data-line="{{ d.line }}" data-col="{{ d.col }}" data-end-line="{{ d.end_line }}" data-end-col="{{ d.end_col }}">{{ d.line }}:{{ d.col }}</button>{% endif %}
+      <span class="tag {{ 'tag-bad' if d.severity == 'error' else 'tag-warn' }}">{{ d.severity }}[{{ d.code }}]</span>
+      <span class="diag-msg">{{ d.message }}</span>
+      {% if d.hint %}<div class="diag-hint">hint: {{ d.hint }}</div>{% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  <details class="rendered"><summary>As printed by <code>trdl rule check</code></summary><pre>{{ c.rendered }}</pre></details>
+  {% endif %}
+  {% if c.ok %}
+  <table class="kv">
+    <tbody>
+      <tr><th scope="row">Rule hash</th><td><code class="hash">{{ c.canonical_hash }}</code></td></tr>
+      <tr><th scope="row">Warmup bars</th><td class="num">{{ c.warmup_bars }}</td></tr>
+      {% for k, v in c.params.items() %}<tr><th scope="row">param {{ k }}</th><td class="num">{{ v }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <details class="canonical" open><summary>Canonical form</summary><pre>{{ c.canonical }}</pre></details>
+  {% endif %}
+</div>

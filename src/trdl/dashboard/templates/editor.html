@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ rule.name }}{% endblock %}
+{% block content %}
+<p><a href="/rules">&larr; Rules</a></p>
+<h1>{{ rule.name }} {% if rule.read_only %}<span class="tag">example, read-only</span>{% else %}<span class="tag tag-good">user</span>{% endif %}</h1>
+{% if saved %}<div class="banner banner-good" role="status">Saved to <code>rules/{{ rule.kind }}/{{ rule.name }}</code>.</div>{% endif %}
+
+<div class="editor-layout">
+  <form method="post" action="{{ '/rules/new' if rule.read_only else '/rules/' ~ rule.name }}" id="rule-form" class="editor-form">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <div class="editor">
+      <div class="gutter" id="gutter" aria-hidden="true"></div>
+      <textarea id="rule-text" name="text" rows="24" wrap="off" spellcheck="false" autocomplete="off" aria-label="Rule text"
+        hx-post="/api/check" hx-trigger="input changed delay:400ms" hx-target="#diagnostics" hx-swap="innerHTML" hx-include="#params">{{ rule.text }}</textarea>
+    </div>
+    <div class="editor-actions">
+      {% if rule.read_only %}
+      <label for="save-name">Save as</label>
+      <input type="text" id="save-name" name="name" required pattern="[a-z0-9_]{1,64}(\.trdl)?" placeholder="my_{{ rule.name[:-5] }}">
+      <button type="submit">Save copy to rules/user</button>
+      {% else %}
+      <button type="submit">Save</button>
+      {% endif %}
+    </div>
+  </form>
+  <aside class="editor-side">
+    <label for="params">Param overrides <span class="muted">(k=v, k=v; check only)</span></label>
+    <input type="text" id="params" name="params" placeholder="dip=0.93" autocomplete="off"
+      hx-post="/api/check" hx-trigger="input changed delay:400ms" hx-target="#diagnostics" hx-swap="innerHTML" hx-include="#rule-text">
+    <div id="diagnostics" aria-live="polite">{% include "_diagnostics.html" %}</div>
+  </aside>
+</div>
+{% endblock %}
