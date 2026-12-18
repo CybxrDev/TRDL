@@ -774,6 +774,87 @@ def _register_walkforward(top: argparse._SubParsersAction) -> None:  # type: ign
     p.add_argument("--eval-id", default=None)
 
 
+def _register_stability_regimes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl eval stability FILE [--param K=V] [--workers N]` (neighbourhood sweep on R,
+    every point a counted `sweep` trial) and `trdl eval regimes FILE [--param K=V] [--period]`
+    (one logged run + PIT regime / per-year tables). Both print markdown."""
+
+    def common(args: argparse.Namespace) -> tuple[object, dict[str, str]] | int:
+        from pathlib import Path
+
+        from trdl.eval.runner import Evaluator
+
+        params: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return EXIT_USAGE
+            params[key.strip()] = value.strip()
+        return Evaluator(Path(args.file), load_settings(), eval_id=args.eval_id), params
+
+    def guarded(body: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+        def run(args: argparse.Namespace) -> int:
+            from trdl.dsl.errors import RuleErrors
+            from trdl.safeguards.holdout import HoldoutError
+
+            try:
+                return body(args)
+            except ConfigError as e:
+                print(f"config error: {e}", file=sys.stderr)
+                return EXIT_OTHER
+            except RuleErrors as e:
+                print(str(e), file=sys.stderr)
+                return EXIT_USAGE
+            except HoldoutError as e:
+                print(f"refused: {e}", file=sys.stderr)
+                return EXIT_HOLDOUT
+
+        return run
+
+    def stability_cmd(args: argparse.Namespace) -> int:
+        from trdl.eval.stability import stability
+
+        got = common(args)
+        if isinstance(got, int):
+            return got
+        ev, params = got
+        res = stability(ev, params, workers=args.workers)  # type: ignore[arg-type]
+        print(res.markdown())
+        return EXIT_OK
+
+    def regimes_cmd(args: argparse.Namespace) -> int:
+        from trdl.eval.regimes import evaluate_regimes
+
+        got = common(args)
+        if isinstance(got, int):
+            return got
+        ev, params = got
+        out = ev.run(params, args.period)  # type: ignore[attr-defined]
+        print(evaluate_regimes(ev, out).markdown())  # type: ignore[arg-type]
+        return EXIT_OK
+
+    group = top.choices.get("eval") if hasattr(top, "choices") else None
+    sub = None
+    if group is not None:
+        sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
+    if sub is None:
+        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
+            dest="sub", required=True
+        )
+    p = _add(sub, "stability", "eval stability", guarded(stability_cmd),
+             "parameter-neighbourhood stability on R")  # fmt: skip
+    p.add_argument("file")
+    p.add_argument("--param", action="append", metavar="K=V", help="centre param override")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--eval-id", default=None)
+    r = _add(sub, "regimes", "eval regimes", guarded(regimes_cmd), "PIT regime / per-year split")
+    r.add_argument("file")
+    r.add_argument("--param", action="append", metavar="K=V", help="param override")
+    r.add_argument("--period", choices=["dev", "val", "research"], default="research")
+    r.add_argument("--eval-id", default=None)
+
+
 def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl minutes cache [--from D --to D] [--workers N] [--status] [--prune]` (per-day
     cache) and `trdl minutes rth-verify [--force]` (minute-rebuilt RTH bars + seam check;
@@ -874,6 +955,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_minutes(top)
     _register_baselines(top)
     _register_walkforward(top)
+    _register_stability_regimes(top)
 
     return parser
 
