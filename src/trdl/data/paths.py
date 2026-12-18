@@ -68,6 +68,19 @@ class DataPaths:
     def bars_raw_year(self, year: int) -> Path:
         return self.bars_raw / f"year={year:04d}" / "data.parquet"
 
+    @property
+    def bars_rth(self) -> Path:
+        """Regular-session daily bars rebuilt from minutes (sessions >= 2026-12-07)."""
+        return self.parquet / "bars_rth"
+
+    def bars_rth_year(self, year: int) -> Path:
+        return self.bars_rth / f"year={year:04d}" / "data.parquet"
+
+    @property
+    def minute_cache(self) -> Path:
+        """Per-day regular-minute Parquet cache: `YYYY/YYYY-MM-DD.parquet` + index."""
+        return self.data_dir / "cache" / "minutes"
+
     def reference(self, table: str) -> Path:
         if table not in REFERENCE_TABLES:
             raise ValueError(f"unknown reference table: {table!r}")
@@ -77,6 +90,11 @@ class DataPaths:
         if table not in IDENTITY_TABLES:
             raise ValueError(f"unknown identity table: {table!r}")
         return self.parquet / "identity" / f"{table}.parquet"
+
+    @property
+    def edgar(self) -> Path:
+        """Derived EDGAR tables (M4 spec §4): `filings/`, `companies.parquet`, `cik_sid.parquet`."""
+        return self.parquet / "edgar"
 
     @property
     def manifest(self) -> Path:

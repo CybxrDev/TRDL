@@ -9,8 +9,11 @@ Invariants:
   reaches the boundary needs an unlock for exactly the running strategy hash, AND the current
   code must be the clean git sha recorded on that unlock. Warm-up reads before `start` are
   allowed; rows after `end` are never returned (not even in warm-up or adjustment input).
-- **Data end (D-028).** Daily bars after `DAILY_DATA_END` (2026-12-04) are not served: later
-  day-bar opens include the overnight session. `sessions()`/`latest_session()` are capped.
+- **Data end (D-028, P-M5-4).** Day-file bars are served up to `DAILY_DATA_END` (2026-12-04)
+  exactly as before. Sessions ≥ `RTH_START` (2026-12-07) are served from `bars_rth` (rebuilt
+  regular-session bars) up to `effective_daily_end()`: the last session of the
+  contiguous `bars_rth` run, only if the seam check passed (else 2026-12-04, and reads past it
+  raise with the seam reason). `sessions()`/`latest_session()` are capped there.
 - **Raw vs adjusted.** `Chunk.bars` keeps raw `open, high, low, close, volume` as traded and
   adds the back-adjusted columns of `bars.adjust`. Absolute adjusted levels depend on later
   splits (each chunk gets the full split table, D-034); only ratios of adjusted values dated
@@ -59,7 +62,27 @@ from trdl.safeguards.periods import effective_periods, holdout_lock_start
 from trdl.safeguards.runlog import CodeVersion, UnlockLike, code_git_sha
 
 DAILY_DATA_END = dt.date(2026, 12, 4)
-"""Last session served for daily backtests (D-028)."""
+"""Last session served from day files (D-028); later sessions only via `bars_rth`."""
+RTH_START = dt.date(2026, 12, 7)
+"""First session served from `bars_rth`."""
+
+
+def _rth_info(paths: DataPaths) -> dict[str, object] | None:
+    info = read_manifest(paths)["build"].get("bars_rth") if paths.manifest.is_file() else None
+    return info if isinstance(info, dict) else None
+
+
+def effective_daily_end(paths: DataPaths) -> dt.date:
+    """Last session served for daily backtests: the last contiguous `bars_rth` session (if
+    the seam check passed and the file is registered), else `DAILY_DATA_END`."""
+    info = _rth_info(paths)
+    if not info or not info.get("lift_ok") or not info.get("served_last"):
+        return DAILY_DATA_END
+    rel = f"bars_rth/year={RTH_START.year:04d}/data.parquet"
+    if rel not in read_manifest(paths)["files"]:
+        return DAILY_DATA_END
+    return dt.date.fromisoformat(str(info["served_last"]))
+
 
 BAR_COLUMNS: tuple[str, ...] = (
     "sid", "session", "ticker", "open", "high", "low", "close", "volume", "src",
@@ -194,10 +217,15 @@ class Store:
     @cached_property
     def _calendar(self) -> tuple[dt.date, ...]:
         cal = self._read(self.paths.calendar).get_column("session").sort()
-        return tuple(d for d in cal.to_list() if d <= DAILY_DATA_END)
+        return tuple(d for d in cal.to_list() if d <= self.data_end)
+
+    @cached_property
+    def data_end(self) -> dt.date:
+        """`effective_daily_end` (D-028 lifted by bars_rth when the seam check passed)."""
+        return effective_daily_end(self.paths)
 
     def sessions(self) -> tuple[dt.date, ...]:
-        """Calendar sessions (dates with a day flat file), capped at `DAILY_DATA_END`."""
+        """Calendar sessions (dates with a day flat file), capped at `data_end`."""
         return self._calendar
 
     def latest_session(self) -> dt.date:
@@ -280,8 +308,16 @@ class Store:
         e = _check_date(end, "end")
         if e < s:
             raise StoreError(f"empty read: end {e} < start {s}")
-        if e > DAILY_DATA_END:
-            raise StoreError(f"read end {e} is after the daily data end {DAILY_DATA_END} (D-028)")
+        if e > self.data_end:
+            info = _rth_info(self.paths)
+            why = (
+                f"; bars_rth: {info.get('blocked_reason')}"
+                if info and not info.get("lift_ok")
+                else ""
+            )
+            raise StoreError(
+                f"read end {e} is after the daily data end {self.data_end} (D-028){why}"
+            )
         boundary = self.lock_start
         assert_read_allowed(e, unlock, strategy_hash, lock_start=boundary)
         if e >= boundary:
@@ -346,16 +382,33 @@ class Store:
     # ------------------------------------------------------------------ loading
 
     def _scan_bars(self, first: dt.date, last: dt.date) -> pl.DataFrame:
-        files = [self.paths.bars_raw_year(y) for y in range(first.year, last.year + 1)]
-        missing = [f for f in files if not f.is_file()]
-        if missing:
-            raise StoreError(f"bars_raw missing (run `trdl build all`): {missing[0]}")
-        return (
-            pl.scan_parquet(files)
-            .filter(pl.col("session").is_between(first, last))
-            .select("session", "ticker", "open", "high", "low", "close", "volume", "src")
-            .collect()
-        )
+        cols = ("session", "ticker", "open", "high", "low", "close", "volume", "src")
+        raw_last = min(last, DAILY_DATA_END)
+        parts = []
+        if first <= raw_last:
+            files = [self.paths.bars_raw_year(y) for y in range(first.year, raw_last.year + 1)]
+            missing = [f for f in files if not f.is_file()]
+            if missing:
+                raise StoreError(f"bars_raw missing (run `trdl build all`): {missing[0]}")
+            parts.append(
+                pl.scan_parquet(files)
+                .filter(pl.col("session").is_between(first, raw_last))
+                .select(cols)
+                .collect()
+            )
+        rth_first = max(first, RTH_START)
+        if rth_first <= last:  # only reachable when data_end > DAILY_DATA_END
+            files = [self.paths.bars_rth_year(y) for y in range(rth_first.year, last.year + 1)]
+            missing = [f for f in files if not f.is_file()]
+            if missing:
+                raise StoreError(f"bars_rth missing (run regular-session bar build): {missing[0]}")
+            parts.append(
+                pl.scan_parquet(files)
+                .filter(pl.col("session").is_between(rth_first, last))
+                .select(cols)
+                .collect()
+            )
+        return pl.concat(parts) if len(parts) > 1 else parts[0]
 
     def _map_sids(self, bars: pl.DataFrame) -> tuple[pl.DataFrame, int]:
         tm = self._ticker_map.sort(["ticker", "start"])

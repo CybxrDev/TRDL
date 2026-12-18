@@ -23,6 +23,7 @@ DEFAULT_SEC_USER_AGENT = "TRDL-research-bot example@example.com"
 SEC_MAX_RPS_DEFAULT = 8.0  # 20 % below SEC's published 10 req/s (M4 spec §1)
 SEC_MAX_RPS_CEILING = 10.0  # hard ceiling enforced in code
 MIN_FREE_GIB_DEFAULT = 20.0  # disk floor (D-053)
+MINUTE_CACHE_GIB_DEFAULT = 6.0  # minute cache LRU cap (P-M5-3)
 _UA_SHAPE = re.compile(r"^\S.*\s\S+@\S+\.\S+$")
 LEGACY_API_SUBDIR = Path("legacy/massive-api")
 
@@ -111,6 +112,7 @@ class Settings:
     sec_user_agent_set: bool = False  # True only if SEC_USER_AGENT came from env/.env
     sec_max_rps: float = SEC_MAX_RPS_DEFAULT
     min_free_gib: float = MIN_FREE_GIB_DEFAULT
+    minute_cache_gib: float = MINUTE_CACHE_GIB_DEFAULT
 
     def ensure_writable(self, path: Path) -> Path:
         return ensure_writable(path, self.raw_root)
@@ -134,6 +136,7 @@ class Settings:
             "sec_user_agent": self.sec_user_agent,
             "sec_max_rps": str(self.sec_max_rps),
             "min_free_gib": str(self.min_free_gib),
+            "minute_cache_gib": str(self.minute_cache_gib),
             "massive_api_key": state(self.massive_api_key),
             "massive_s3_access_key": state(self.massive_s3_access_key),
             "massive_s3_secret_key": state(self.massive_s3_secret_key),
@@ -202,6 +205,7 @@ def load_settings(
         sec_user_agent_set=bool(merged.get("SEC_USER_AGENT")),
         sec_max_rps=_float(merged, "TRDL_SEC_MAX_RPS", SEC_MAX_RPS_DEFAULT),
         min_free_gib=_float(merged, "TRDL_MIN_FREE_GIB", MIN_FREE_GIB_DEFAULT),
+        minute_cache_gib=_float(merged, "TRDL_MINUTE_CACHE_GIB", MINUTE_CACHE_GIB_DEFAULT),
     )
 
 

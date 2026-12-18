@@ -1083,6 +1083,17 @@ def build_report(
         if ws.height
         else 0,
     }
+    # Seam: bars_rth (minute-rebuilt) vs day files on 2026-12-01..04; lift status.
+    from trdl.minute.rth_bars import rth_build_info, seam_frame
+
+    rth = rth_build_info(paths)
+    counts["d028"]["rth_seam"] = (
+        {k: rth.get(k) for k in ("lift_ok", "blocked_reason", "served_first", "served_last",
+                                 "n_served", "seam", "seam_failed_liquid_tickers_spanning")}
+        if rth
+        else None
+    )  # fmt: skip
+    frames["d028_rth_seam"] = seam_frame(paths)
     counts["bar_sanity"] = {**tot, "fractional_volume_first_session": bp.fractional_first}
     frames["sessions_window_start_mismatch"] = ws
     frames["bar_sanity_by_year"] = pl.DataFrame(bp.sanity_by_year)
