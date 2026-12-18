@@ -1,0 +1,7 @@
+# insider_cluster.trdl — >= 2 officers/directors buying, >= $100k in total, within 10 sessions
+name: insider_cluster
+universe: price > 3 and avg_dollar_volume(20) > 1M
+entry: insider_buy(within=10d, min_value=100000, role="officer_or_director", min_insiders=2)
+  rank by insider_value("buy", within=10d, role="officer_or_director") desc
+exit: held >= 60d or loss > 15%
+size: 10% of equity

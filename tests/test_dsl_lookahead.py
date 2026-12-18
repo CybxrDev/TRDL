@@ -166,6 +166,10 @@ def synth_world(n_sids: int, n_sessions: int, cut: int, seed: int) -> World:
             "value": pl.Float64,
         },
         orient="row",
+    ).with_columns(  # insider role flags for role-filtered rules (insider_cluster example)
+        any_officer=pl.col("value") % 20_000 == 0,
+        any_director=pl.col("value") >= 40_000,
+        ceo_cfo=pl.col("value") == 70_000,
     )
     return World(cal, bars, sp, dv, attrs, events)
 

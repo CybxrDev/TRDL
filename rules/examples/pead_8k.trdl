@@ -1,0 +1,7 @@
+# pead_8k.trdl — post-earnings drift proxy (structured facts only: 8-K item 2.02 + price gap)
+name: pead_8k
+universe: price > 5 and avg_dollar_volume(20) > 5M
+entry: filed("8-K", within=1d, items=["2.02"]) and gap > 3% and close > open
+  rank by gap desc
+exit: held >= 20d or loss > 8%
+size: 10% of equity

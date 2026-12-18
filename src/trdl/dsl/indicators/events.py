@@ -224,8 +224,10 @@ class EventCalendar:
         if role != "any":
             need = _ROLE_COLS[role]
             missing = [c for c in need if c not in cols]
-            if missing:
+            if missing and ev.height:
                 raise ValueError(f"{kind}(role={role!r}): events lack columns {missing}")
+            if missing:  # no events of this kind: nothing to filter
+                return ev
             ev = ev.filter(pl.any_horizontal([pl.col(c).fill_null(False) for c in need]))
         if a.get("exclude_planned") and "planned" in cols:
             ev = ev.filter(~pl.col("planned").fill_null(False))

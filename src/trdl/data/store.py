@@ -280,9 +280,18 @@ class Store:
         return self._read(self.paths.identity("successors"))
 
     def delisting_classes(self) -> dict[str, str]:
+        """`{sid: class}`: the EDGAR-generated `edgar/delist_classes.parquet` merged
+        UNDER the hand-curated `reference_manual/delisting_classifications.csv` (manual wins).
+        Sids in neither are `unknown` (D-011, D-019d, D-046)."""
+        return self.delisting_classes_merged()[0]
+
+    def delisting_classes_merged(self) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+        """(merged classes, conflicts `(sid, generated, manual)`); see `delisting_classes`."""
+        from trdl.edgar.delist import classes_path, merge_classes, read_classes
         from trdl.engine.portfolio import load_delisting_classes
 
-        return load_delisting_classes(self.paths.delisting_classifications)
+        manual = load_delisting_classes(self.paths.delisting_classifications)
+        return merge_classes(read_classes(classes_path(self.paths)), manual)
 
     def snapshot_hash(self) -> str:
         return snapshot_hash(self.paths)

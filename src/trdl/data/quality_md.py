@@ -613,6 +613,10 @@ def render_markdown(doc: dict[str, Any], frames: dict[str, pl.DataFrame]) -> str
     else:
         w("_not available — run `trdl ingest reference --legacy-cross-check`._\n")
 
+    from trdl.edgar.quality import render_edgar  # EDGAR CLI EDGAR section
+
+    w(render_edgar(c.get("edgar")))
+
     w("\n## Method notes / caveats\n")
     w(
         "- Bars are mapped to sids through `ticker_map`; rows with non-positive prices or "

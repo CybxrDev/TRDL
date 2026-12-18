@@ -19,6 +19,7 @@ EXIT_OTHER = 1
 EXIT_USAGE = 2
 EXIT_HOLDOUT = 3
 EXIT_INTEGRITY = 4
+EXIT_VERDICT = 5  # M3 §11: verdict REJECT / PENDING (the evaluation itself succeeded)
 
 Handler = Callable[[argparse.Namespace], int]
 
@@ -426,9 +427,11 @@ def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[t
         print(f"N_eff: {n_eff} (informational; {ne.n_used} used, {ne.n_excluded} excluded, "
               f"{st.n_equity_missing} missing equity.csv)")  # fmt: skip
         floored = " (floored at 1/T)" if st.var_floored else ""
-        print(f"V[SR]: {st.var_sr:.6g}{floored}  floor={st.var_floor:.6g}  "
+        print(f"V[SR] (robust, D-063): {st.var_sr:.6g}{floored}  floor={st.var_floor:.6g}  "
               f"sharpe missing: {st.n_sharpe_missing}")  # fmt: skip
         print(f"SR0 hurdle (annualised, N=N_raw): {st.sr0_ann:.3f}  (per-session {st.sr0:.5f})")
+        print(f"raw V[SR] (sample variance, informational): {st.var_sr_raw:.6g}  "
+              f"raw SR0 hurdle (annualised): {st.sr0_raw_ann:.3f}")  # fmt: skip
         return EXIT_OK
 
     trials = top.add_parser("trials", help="trial registry").add_subparsers(
@@ -592,6 +595,15 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             print(f"{args.file}: not UTF-8 ({e})", file=sys.stderr)
             return None
 
+    def _events_available() -> bool:
+        """EDGAR event tables exist: W104 is then not emitted."""
+        from trdl.edgar.provider import edgar_events_available
+
+        try:
+            return edgar_events_available(load_settings())
+        except ConfigError:
+            return False
+
     def _load(args: argparse.Namespace) -> tuple[str, object] | None:
         """(source, CompiledStrategy) with diagnostics on stderr, or None (exit 2)."""
         from trdl.dsl import errors as E
@@ -602,7 +614,9 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
         text, overrides = _source(args), _overrides(args)
         if text is None or overrides is None:
             return None
-        report = check_source(text, overrides=overrides, off_grid=args.off_grid)
+        report = check_source(
+            text, overrides=overrides, off_grid=args.off_grid, events_available=_events_available()
+        )
         rendered = E.render(text, args.file, report.diagnostics)
         if rendered:
             print(rendered, file=sys.stderr, end="")
@@ -703,6 +717,13 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             atomic_write_bytes(run_dir / "rule.canonical.trdl", full, settings)
 
         try:
+            import contextlib
+
+            from trdl.edgar.provider import attach_provider
+
+            # event rules read the EDGAR tables; a config error surfaces below
+            with contextlib.suppress(ConfigError):
+                attach_provider(cs, load_settings())
             return _run_backtest(cs, args, args.family or cs.display_name, keep_source)  # type: ignore[attr-defined]
         except EventDataUnavailable as e:
             print(f"event data unavailable: {e}", file=sys.stderr)
@@ -727,6 +748,13 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             p.add_argument("--write", action="store_true", help="rewrite the file in place")
         if name == "backtest":
             _period_args(p)
+
+
+def _register_edgar(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl edgar sync|ingest|status|show` (M4 spec §10); see `trdl.edgar.cli`."""
+    from trdl.edgar.cli import register
+
+    register(top, _add)
 
 
 def _register_walkforward(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -855,6 +883,84 @@ def _register_stability_regimes(top: argparse._SubParsersAction) -> None:  # typ
     r.add_argument("--eval-id", default=None)
 
 
+def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl eval full FILE [--param K=V] [--seeds K] [--workers N] [--minute]
+    [--skip wf,anchored,stability,baselines,regimes]`: every M3 component on R,
+    criteria C1..C13, `data/evals/<eval_id>/report.{md,json}` + csvs, one `evals` row; prints a
+    one-line verdict. Exit 0 = PROMISING, 5 = REJECT / PENDING (spec §11)."""
+
+    def run(args: argparse.Namespace) -> int:
+        import time
+        from functools import partial
+        from pathlib import Path
+
+        from trdl.dsl.errors import RuleErrors
+        from trdl.eval.full import COMPONENTS, FullConfig, run_full
+        from trdl.eval.report import evals_dir_of, record_eval, write_report
+        from trdl.eval.verdict import PROMISING
+        from trdl.safeguards.holdout import HoldoutError
+        from trdl.safeguards.runlog import code_git_sha
+
+        params: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return EXIT_USAGE
+            params[key.strip()] = value.strip()
+        skip = frozenset(x.strip() for x in (args.skip or "").split(",") if x.strip())
+        if skip - set(COMPONENTS):
+            print(f"--skip: unknown {sorted(skip - set(COMPONENTS))}; known {COMPONENTS}",
+                  file=sys.stderr)  # fmt: skip
+            return EXIT_USAGE
+        t0 = time.perf_counter()
+        try:
+            settings = load_settings()
+            cv = partial(code_git_sha, settings.project_root)
+            conf = FullConfig(params=params, seeds=args.seeds, workers=args.workers,
+                              minute=args.minute, skip=skip)  # fmt: skip
+
+            def say(m: str) -> None:
+                print(f"  {m}", file=sys.stderr, flush=True)
+
+            fe = run_full(Path(args.file), settings, conf, code_version=cv, progress=say)
+            log = RunLog.from_settings(settings)
+            out = evals_dir_of(log) / fe.eval_id
+            sha = write_report(fe, out)
+            record_eval(log, fe, sha, cv)
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        except RuleErrors as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
+        except HoldoutError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_HOLDOUT
+        print(f"report: {out / 'report.md'}  (report_sha256 {sha[:16]}…, "
+              f"{time.perf_counter() - t0:.0f}s)")  # fmt: skip
+        print(f"verdict: {fe.verdict.one_line()}")
+        return EXIT_OK if fe.verdict.verdict == PROMISING else EXIT_VERDICT
+
+    group = top.choices.get("eval") if hasattr(top, "choices") else None
+    sub = None
+    if group is not None:
+        sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
+    if sub is None:
+        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
+            dest="sub", required=True
+        )
+    p = _add(sub, "full", "eval full", run, "full research evaluation + verdict (C1..C13)")
+    p.add_argument("file")
+    p.add_argument("--param", action="append", metavar="K=V", help="param override")
+    p.add_argument("--seeds", type=int, default=200)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--minute", action="store_true",
+                   help="also run the D-059 minute-mode check (C13), else pending")  # fmt: skip
+    p.add_argument("--skip", default="", help="comma list of " + ",".join(
+        ("baselines", "wf", "anchored", "stability", "regimes")))  # fmt: skip
+
+
 def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl minutes cache [--from D --to D] [--workers N] [--status] [--prune]` (per-day
     cache) and `trdl minutes rth-verify [--force]` (minute-rebuilt RTH bars + seam check;
@@ -952,10 +1058,12 @@ def build_parser() -> argparse.ArgumentParser:
     _register_cache(top)
     _register_dashboard(top)
     _register_rule(top)
+    _register_edgar(top)
     _register_minutes(top)
     _register_baselines(top)
     _register_walkforward(top)
     _register_stability_regimes(top)
+    _register_eval_full(top)
 
     return parser
 

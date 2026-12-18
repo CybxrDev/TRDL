@@ -1162,6 +1162,11 @@ def build_report(
     else:
         counts["vintage"] = None
 
+    from trdl.edgar.quality import edgar_section  # EDGAR CLI EDGAR section
+
+    c, f = edgar_section(paths)
+    counts["edgar"], frames = c, {**frames, **f}
+
     counts = _sanitize(counts)
     headline = headline_counts(counts)
     csv_names = []
