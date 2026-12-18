@@ -151,6 +151,9 @@ def render(
         "path": request.url.path,
         **(context or {}),
     }
+    header = getattr(app.state, "header_context", None)  # trials page header bar (views.trials)
+    if header is not None and "header" not in ctx:
+        ctx["header"] = header(request)
     return app.state.templates.TemplateResponse(request, name, ctx, status_code=status)
 
 
@@ -258,6 +261,9 @@ def _mount_views(app: FastAPI) -> list[str]:
                 continue
             raise
         app.include_router(mod.router)
+        install = getattr(mod, "install", None)  # optional per-view app hook (trials page header)
+        if install is not None:
+            install(app)
         mounted.append(name)
     return mounted
 

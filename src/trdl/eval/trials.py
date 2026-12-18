@@ -235,3 +235,45 @@ def trial_status(
         sr0=sr0,
         sr0_ann=sr0 * math.sqrt(ANN),
     )
+
+
+DSR_TARGET = 0.95
+
+
+def sharpe_hurdle_for_dsr(
+    n_trials: float,
+    var_sr: float,
+    t: int,
+    *,
+    skew: float = 0.0,
+    kurt: float = 3.0,
+    target: float = DSR_TARGET,
+) -> float:
+    """Per-session Sharpe at which DSR == `target` for `n_trials` trials of `t` sessions.
+
+    Solves ``PSR(SR; SR0) = target`` with ``SR0 = expected_max_sr(n_trials, var_sr)``
+    ([BLdP2014] Eq. 1-2), i.e. ``(SR − SR0)²·(T−1) = z²·(1 − γ3·SR + (γ4−1)/4·SR²)`` for the
+    root above SR0. Defaults assume normal returns (skew 0, non-excess kurtosis 3); the
+    dashboard header uses it with the GLOBAL `N_raw` (D-023). Annualise with `* sqrt(252)`.
+    Raises `ValueError` when no such SR exists (T too short for the target)."""
+    from scipy.stats import norm
+
+    if t < 2:
+        raise ValueError(f"need T >= 2 sessions, got {t}")
+    if not 0.0 < target < 1.0:
+        raise ValueError(f"target must be in (0, 1), got {target}")
+    sr0 = expected_max_sr(max(n_trials, 1), var_sr)
+    z = float(norm.ppf(target))
+    n1 = t - 1
+    a = n1 - z * z * (kurt - 1.0) / 4.0
+    b = -2.0 * sr0 * n1 + z * z * skew
+    c = sr0 * sr0 * n1 - z * z
+    if a <= 0.0:
+        raise ValueError(f"no Sharpe reaches DSR {target} with T={t}")
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        raise ValueError(f"no Sharpe reaches DSR {target} with T={t}")
+    root = (-b + math.sqrt(disc)) / (2.0 * a)
+    if root < sr0:
+        raise ValueError(f"no Sharpe above SR0 reaches DSR {target} with T={t}")
+    return float(root)

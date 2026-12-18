@@ -1,0 +1,7 @@
+{% if pages > 1 %}
+<nav class="pager" aria-label="Pages">
+  {% if page > 1 %}<a href="{{ path }}?{{ dict(base_q, page=page - 1)|urlencode }}" rel="prev">&larr; Previous</a>{% else %}<span class="disabled">&larr; Previous</span>{% endif %}
+  <span class="pager-pos">Page <strong>{{ page }}</strong> of {{ pages }}</span>
+  {% if page < pages %}<a href="{{ path }}?{{ dict(base_q, page=page + 1)|urlencode }}" rel="next">Next &rarr;</a>{% else %}<span class="disabled">Next &rarr;</span>{% endif %}
+</nav>
+{% endif %}

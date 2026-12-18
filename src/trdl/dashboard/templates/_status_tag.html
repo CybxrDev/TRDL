@@ -1,0 +1,1 @@
+{% set st = j.status %}<span class="tag {{ {'done': 'tag-good', 'failed': 'tag-bad', 'running': 'tag-accent', 'cancelled': 'tag-warn', 'interrupted': 'tag-warn'}.get(st, '') }}">{{ st }}</span>

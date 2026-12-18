@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Run{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Run a backtest or evaluation</h1>
+    <p class="muted">Jobs run one at a time in a background worker. Every run is logged; counted runs raise the bar for everything that follows.</p>
+  </div>
+</div>
+
+{% if error %}<div class="banner banner-bad" role="alert"><strong>Not queued.</strong> {{ error }}</div>{% endif %}
+
+<div class="run-layout">
+  <form method="post" action="/run" class="panel run-form">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <fieldset>
+      <legend>What to run</legend>
+      {% for value, label, help in kinds %}
+      <label class="choice">
+        <input type="radio" name="kind" value="{{ value }}"{% if form.kind == value %} checked{% endif %}>
+        <span><strong>{{ label }}</strong><br><span class="muted small">{{ help }}</span></span>
+      </label>
+      {% endfor %}
+    </fieldset>
+
+    <div class="field">
+      <label for="rule_name">Rule</label>
+      {% if rules %}
+      <select id="rule_name" name="rule_name" required>
+        {% for r in rules %}<option value="{{ r }}"{% if form.rule_name == r %} selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+      {% else %}
+      <p class="muted">No rules yet. <a href="/rules">Create one</a> first.</p>
+      {% endif %}
+    </div>
+
+    <div class="field">
+      <label for="period">Period</label>
+      <select id="period" name="period">
+        {% for p in periods %}<option value="{{ p.value }}"{% if form.period == p.value %} selected{% endif %}>{{ p.label }} ({{ p.start }} .. {{ p.end }})</option>{% endfor %}
+      </select>
+      <p class="muted small">Backtests take development or validation; a full eval always runs on R. The holdout is not offered here: it opens only through the typed unlock on the Holdout page.</p>
+    </div>
+
+    <div class="field">
+      <label for="params">Param overrides <span class="muted">(optional, <code>k=v, k=v</code>)</span></label>
+      <input type="text" id="params" name="params" value="{{ form.params }}" placeholder="dip=0.93" autocomplete="off">
+      <p class="muted small">Any param change is a new strategy hash, so it is a new trial.</p>
+    </div>
+
+    <div class="form-actions">
+      <button type="submit"{% if not rules %} disabled{% endif %}>Queue job</button>
+      {% if queued %}<span class="muted">{{ queued }} job{{ "s" if queued != 1 }} waiting</span>{% endif %}
+    </div>
+  </form>
+
+  <aside class="panel trial-preview" aria-label="Before you run">
+    <h2>Before you run</h2>
+    <p class="preview-line">This will be trial <strong>#{{ next_trial }}</strong>{% if s.ok and s.hurdle_ann is not none %}; hurdle now <strong>SR {{ "%.2f"|format(s.hurdle_ann) }}</strong>{% endif %}.</p>
+    <dl class="kv-list">
+      <dt>Global trials so far (N<sub>raw</sub>)</dt><dd>{{ s.n_raw }}</dd>
+      <dt>DSR hurdle (annualised SR)</dt><dd>{% if s.ok and s.hurdle_ann is not none %}{{ "%.2f"|format(s.hurdle_ann) }} <span class="muted">(DSR 0.95, T = {{ s.t_track }})</span>{% else %}n/a <span class="muted">{{ s.message }}</span>{% endif %}</dd>
+      <dt>Expected max SR under the null</dt><dd>{% if s.ok %}{{ "%.2f"|format(s.sr0_ann) }}{% else %}n/a{% endif %}</dd>
+    </dl>
+    <p class="muted small">Re-running an identical rule with identical params adds no trial. A full research eval logs several counted runs (walk-forward summaries, stability neighbours), so it adds more than one. The count is global across families (D-023).</p>
+  </aside>
+</div>
+
+<section>
+  <h2>Recent jobs</h2>
+  {% if jobs %}
+  <table class="data">
+    <thead><tr><th>Created (UTC)</th><th>Kind</th><th>Rule</th><th>Period</th><th>Status</th><th>Progress</th></tr></thead>
+    <tbody>
+    {% for j in jobs %}
+    <tr>
+      <td class="nowrap"><a href="/jobs/{{ j.job_id }}">{{ j.created }}</a></td>
+      <td>{{ j.kind }}</td>
+      <td>{{ j.rule_name or "" }}</td>
+      <td>{{ j.period or "" }}</td>
+      <td>{% include "_status_tag.html" %}</td>
+      <td>{% if j.terminal %}<span class="muted">{{ j.finished }}</span>{% elif j.pct is not none %}{{ j.pct }} %{% else %}<span class="muted">{{ j.phase }}</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">No jobs yet.</p>{% endif %}
+</section>
+{% endblock %}

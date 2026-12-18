@@ -1,0 +1,44 @@
+{% set j = job %}
+<div id="job-progress" class="progress-box"{% if not j.terminal %} hx-get="/jobs/{{ j.job_id }}/progress" hx-trigger="every 1s" hx-swap="outerHTML"{% endif %} aria-live="polite">
+  <div class="progress-head">
+    {% include "_status_tag.html" %}
+    {% if j.phase and not j.terminal %}<span class="muted">{{ j.phase }}{% if j.total %} · {{ j.done }}/{{ j.total }}{% endif %}</span>{% endif %}
+  </div>
+  {% if not j.terminal %}
+    {% if j.pct is not none %}<progress max="100" value="{{ j.pct }}">{{ j.pct }} %</progress>{% else %}<progress></progress>{% endif %}
+    {% if j.message %}<p class="muted small">{{ j.message }}</p>{% endif %}
+    <form hx-post="/jobs/{{ j.job_id }}/cancel" hx-swap="none" class="inline-form">
+      <button type="submit" class="secondary">Cancel</button>
+    </form>
+  {% elif j.status == "done" %}
+    {% set res = j.result or {} %}
+    {% if res.verdict_line %}<div class="banner {{ 'banner-good' if res.verdict == 'PROMISING' else 'banner-bad' }}"><strong>{{ res.verdict }}</strong> {{ res.verdict_line }}</div>{% endif %}
+    {% if j.kind == "runs_verify" %}
+      <div class="banner {{ 'banner-good' if res.ok else 'banner-bad' }}">{{ "Hash chains intact." if res.ok else "Verification FAILED." }}</div>
+      <table class="compact">
+        <thead><tr><th>Table</th><th class="num">Rows</th><th>Result</th></tr></thead>
+        <tbody>{% for c in res.chains or [] %}<tr><td>{{ c.table }}</td><td class="num">{{ c.rows }}</td><td>{% if c.problem %}<span class="tag tag-bad">broken</span> {{ c.problem }}{% else %}<span class="tag tag-good">ok</span>{% endif %}</td></tr>{% endfor %}</tbody>
+      </table>
+      {% for p in res.deep_problems or [] %}<p class="neg small">MISMATCH: {{ p }}</p>{% endfor %}
+      {% for w in res.deep_warnings or [] %}<p class="muted small">warning: {{ w }}</p>{% endfor %}
+    {% elif j.kind == "check_data" %}
+      <div class="banner {{ 'banner-good' if res.ok else 'banner-bad' }}">{{ "Manifest consistent." if res.ok else (res.problems|length) ~ " problem(s)." }}</div>
+    {% elif res.run_id %}
+      <dl class="kv-list">
+        <dt>Run</dt><dd><code>{{ res.run_id }}</code></dd>
+        {% if res.period %}<dt>Period</dt><dd>{{ res.period }}</dd>{% endif %}
+        {% if res.sharpe is number %}<dt>Sharpe</dt><dd>{{ "%.2f"|format(res.sharpe) }}</dd>{% endif %}
+        {% if res.cagr is number %}<dt>CAGR</dt><dd>{{ "%.2f"|format(res.cagr * 100) }} %</dd>{% endif %}
+      </dl>
+    {% else %}
+      <p class="good">Finished.</p>
+    {% endif %}
+    {% if j.links %}<p class="links">{% for label, href in j.links %}<a class="button" href="{{ href }}">{{ label }}</a> {% endfor %}</p>{% endif %}
+  {% elif j.status == "failed" %}
+    <div class="banner banner-bad" role="alert"><strong>{{ (j.error or {}).type or "Error" }}</strong> {{ (j.error or {}).message or "" }}</div>
+  {% elif j.status == "cancelled" %}
+    <p class="muted">Cancelled. Anything the library had already logged stays in the run log.</p>
+  {% elif j.status == "interrupted" %}
+    <p class="muted">Interrupted: the dashboard restarted while this job was queued or running.</p>
+  {% endif %}
+</div>

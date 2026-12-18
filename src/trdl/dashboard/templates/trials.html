@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}Trials{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Trial history</h1>
+    <p class="muted">Every logged run, newest first. The bar every new strategy must clear rises with the global trial count.</p>
+  </div>
+</div>
+
+{% if busy %}<div class="banner banner-warn" role="status">Run log busy (a job is writing it). Showing what could be read; reload in a moment.</div>{% endif %}
+
+<section class="tiles" aria-label="Trial registry">
+  <div class="tile tile-key">
+    <div class="tile-label">Trials, global (N<sub>raw</sub>)</div>
+    <div class="tile-value">{{ s.n_raw }}</div>
+    <div class="tile-note">distinct strategy hashes, all families (D-023)</div>
+  </div>
+  <div class="tile tile-key">
+    <div class="tile-label">DSR hurdle (annualised SR)</div>
+    <div class="tile-value">{% if s.ok and s.hurdle_ann is not none %}{{ "%.2f"|format(s.hurdle_ann) }}{% else %}n/a{% endif %}</div>
+    <div class="tile-note">{% if s.ok %}DSR = {{ dsr_target }} at N<sub>raw</sub>, T = {{ s.t_track }} sessions (median track){% else %}{{ s.message }}{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">Expected max SR under the null (SR<sub>0</sub>)</div>
+    <div class="tile-value">{% if s.ok %}{{ "%.2f"|format(s.sr0_ann) }}{% else %}n/a{% endif %}</div>
+    <div class="tile-note">annualised, as <code>trdl trials status</code></div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">V[SR] (per session)</div>
+    <div class="tile-value">{% if s.ok %}{{ "%.3g"|format(s.var_sr) }}{% else %}n/a{% endif %}</div>
+    <div class="tile-note">{% if s.ok %}{% if s.var_floored %}floored at 1/T, T = {{ s.t_r }} (R){% else %}across trials; floor 1/{{ s.t_r }}{% endif %}{% if s.n_sharpe_missing %}; {{ s.n_sharpe_missing }} without Sharpe{% endif %}{% endif %}</div>
+  </div>
+  <div class="tile">
+    <div class="tile-label">N<sub>eff</sub> <span class="tag">informational</span></div>
+    <div class="tile-value">{% if s.ok and s.n_eff is not none %}{{ "%.2f"|format(s.n_eff) }}{% else %}n/a{% endif %}</div>
+    <div class="tile-note">{% if s.ok %}{{ s.n_eff_used }} used, {{ s.n_eff_excluded }} excluded, {{ s.n_equity_missing }} missing equity{% endif %}</div>
+  </div>
+</section>
+{% if s.r_start %}<p class="muted small">Research sample R = {{ s.r_start }} .. {{ s.r_end }}. The verdict uses N<sub>raw</sub>, never N<sub>eff</sub> or a family count.</p>{% endif %}
+
+<div class="split">
+  <section>
+    <h2>Trials by family <span class="tag">informational</span></h2>
+    {% if s.by_family %}
+    <table class="compact">
+      <thead><tr><th>Family</th><th class="num">Trials</th></tr></thead>
+      <tbody>
+      {% for fam, n in s.by_family.items() %}<tr><td><a href="/trials?{{ {'family': fam}|urlencode }}">{{ fam }}</a></td><td class="num">{{ n }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small">A new family name never resets the bar: the hurdle above counts all families together.</p>
+    {% else %}<p class="muted">No counted trials yet.</p>{% endif %}
+  </section>
+  <section>
+    <h2>Run-log integrity</h2>
+    {% if verify is none %}
+    <p><span class="tag">not verified</span> <span class="muted">No <code>runs verify</code> has run from the dashboard yet.</span></p>
+    {% elif verify.ok %}
+    <p><span class="tag tag-good">hash chains intact</span> <span class="muted">{{ verify.finished_utc }} UTC{% if verify.deep %}, deep{% endif %}</span> · <a href="/jobs/{{ verify.job_id }}">details</a></p>
+    {% else %}
+    <p><span class="tag tag-bad">verify FAILED</span> <span class="muted">{{ verify.finished_utc }} UTC</span> · <a href="/jobs/{{ verify.job_id }}">details</a></p>
+    {% endif %}
+    <form method="post" action="/api/runs/verify" class="inline-form">
+      <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+      <label class="check"><input type="checkbox" name="deep" value="true"> deep (re-hash run dirs and reports)</label>
+      <button type="submit">Verify run log</button>
+    </form>
+  </section>
+</div>
+
+<section>
+  <h2>Runs <span class="muted count">{{ n_rows }} of {{ total_runs }}</span></h2>
+  <form method="get" action="/trials" class="filters" aria-label="Filter runs">
+    {% for name, label in [("kind", "Kind"), ("family", "Family"), ("status", "Status"), ("period", "Period")] %}
+    <label>{{ label }}
+      <select name="{{ name }}">
+        <option value="">all</option>
+        {% for o in options[name] %}<option value="{{ o }}"{% if q[name] == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endfor %}
+    <label>Counts as trial
+      <select name="counted">
+        <option value="">all</option>
+        <option value="yes"{% if q.counted == "yes" %} selected{% endif %}>yes</option>
+        <option value="no"{% if q.counted == "no" %} selected{% endif %}>no</option>
+      </select>
+    </label>
+    <button type="submit">Apply</button>
+    {% if base_q %}<a href="/trials" class="clear">Clear</a>{% endif %}
+  </form>
+
+  {% if rows %}
+  <div class="table-wrap">
+  <table class="data">
+    <thead><tr>
+      <th class="num">Seq</th><th>Finished (UTC)</th><th>Kind</th><th>Trial</th><th>Family</th><th>Strategy</th>
+      <th>Strategy hash</th><th>Rule hash</th><th>Period</th><th class="num">Sharpe</th><th class="num">Trades</th><th>Status</th><th>Links</th>
+    </tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr>
+      <td class="num">{{ r.seq if r.seq is not none else "-" }}</td>
+      <td class="nowrap">{{ r.time }}</td>
+      <td>{{ r.kind }}</td>
+      <td>{% if r.counted %}<span class="tag tag-accent" title="family trial #{{ r.trial_number }}">counted</span>{% else %}<span class="muted">no</span>{% endif %}</td>
+      <td>{{ r.family }}</td>
+      <td>{{ r.name }}</td>
+      <td><code title="{{ r.strategy_hash }}">{{ r.strategy_hash[:10] }}</code></td>
+      <td>{% if r.rule_hash %}<code title="{{ r.rule_hash }}">{{ r.rule_hash[:10] }}</code>{% else %}<span class="muted">-</span>{% endif %}</td>
+      <td class="nowrap">{{ r.period }}{% if r.dates %}<div class="muted small">{{ r.dates }}</div>{% endif %}</td>
+      <td class="num">{% if r.sharpe is not none %}<span class="{{ 'pos' if r.sharpe > 0 else 'neg' if r.sharpe < 0 }}">{{ "%.2f"|format(r.sharpe) }}</span>{% else %}<span class="muted">-</span>{% endif %}</td>
+      <td class="num">{{ r.n_trades if r.n_trades is not none else "-" }}</td>
+      <td>{% if r.status == "ok" %}<span class="tag tag-good">ok</span>{% else %}<span class="tag tag-bad" title="{{ r.error }}">{{ r.status }}</span>{% endif %}</td>
+      <td class="nowrap">
+        {% if r.has_trades %}<a href="/runs/{{ r.run_id }}/trades">trades</a>{% endif %}
+        {% if r.eval_id %}{% if results %}<a href="/evals/{{ r.eval_id }}">{{ r.verdict or "eval" }}</a>{% elif r.verdict %}<span class="tag">{{ r.verdict }}</span>{% endif %}{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% include "_pager.html" %}
+  {% elif not busy %}
+  <p class="muted">{% if base_q %}No runs match these filters.{% else %}No runs logged yet. Start one from <a href="/run">Run</a>.{% endif %}</p>
+  {% endif %}
+</section>
+{% endblock %}

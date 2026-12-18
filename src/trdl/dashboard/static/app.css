@@ -168,3 +168,107 @@ code.hash { word-break: break-all; }
 .trdl-chart .band { fill: var(--c-band); }
 .trdl-chart .band-mid { stroke: var(--c-band); }
 .trdl-chart .hover rect:hover { fill: var(--border); fill-opacity: 0.35; }
+
+/* Run, jobs, trades and trials pages. */
+:root { --accent-bg: #e8f0fc; --pos: var(--good); --neg: var(--bad); }
+@media (prefers-color-scheme: dark) { :root { --accent-bg: #1a2a45; } }
+.small { font-size: 0.85rem; }
+.nowrap { white-space: nowrap; }
+.pos { color: var(--pos); }
+.neg { color: var(--neg); }
+.good { color: var(--good); }
+.count { font-weight: 400; font-size: 0.9rem; margin-left: 0.4rem; }
+.crumbs { font-size: 0.88rem; color: var(--muted); margin: 0 0 0.5rem; }
+.crumbs code { font-size: 0.85rem; }
+.page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.page-head p { margin: 0.1rem 0 0; }
+h3 { font-size: 1rem; margin: 1rem 0 0.4rem; }
+.tag-accent { color: var(--accent); border-color: var(--accent); }
+.tag-lock { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); font-weight: 600; }
+a.tag:hover { text-decoration: none; }
+.button { display: inline-block; text-decoration: none; }
+.button:hover { text-decoration: none; filter: brightness(1.08); }
+
+/* Header status bar items */
+.statusbar { align-items: center; background: var(--bg); }
+.stat-item { display: inline-flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
+.stat-item code { font-size: 0.82rem; }
+.stat-push { margin-left: auto; }
+
+/* Stat tiles */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin: 1rem 0; }
+.tile, .pnl-badge { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 0.75rem 0.9rem; }
+.tile-key { border-top: 3px solid var(--accent); }
+.tile-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.tile-value { font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 0.15rem 0; }
+.tile-note { font-size: 0.8rem; color: var(--muted); }
+.tile-label .tag { text-transform: none; letter-spacing: 0; }
+
+/* Panels and layouts */
+.panel { border: 1px solid var(--border); border-radius: 8px; padding: 1rem 1.1rem; background: var(--bg); }
+.panel h2 { margin-top: 0; font-size: 1.02rem; display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.5rem; }
+.run-layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1.25rem; align-items: start; margin: 1rem 0; }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1rem; margin: 1rem 0; }
+@media (max-width: 900px) { .split, .run-layout { grid-template-columns: 1fr; } }
+.kv-list { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0; }
+.kv-list dt { color: var(--muted); }
+.kv-list dd { margin: 0; font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }
+code.path { font-size: 0.8rem; word-break: break-all; }
+ul.plain { list-style: none; padding: 0; margin: 0.25rem 0; }
+ul.plain li { padding: 0.2rem 0; border-bottom: 1px solid var(--border); }
+
+/* Run form */
+.run-form fieldset { border: 0; padding: 0; margin: 0 0 1rem; display: grid; gap: 0.5rem; }
+.run-form legend { font-weight: 600; margin-bottom: 0.4rem; }
+.choice { display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.6rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.choice:has(input:checked) { border-color: var(--accent); background: var(--accent-bg); }
+.choice input { margin-top: 0.3rem; }
+.field { margin: 0 0 1rem; display: grid; gap: 0.3rem; }
+.field label { font-weight: 600; }
+.field p { margin: 0; }
+.field select, .field input[type="text"] { width: 100%; }
+.form-actions { display: flex; gap: 0.75rem; align-items: center; }
+.trial-preview { border-left: 3px solid var(--accent); }
+.preview-line { font-size: 1.1rem; margin: 0 0 0.75rem; }
+label.check { display: inline-flex; gap: 0.35rem; align-items: center; }
+
+/* Job progress */
+.progress-box { display: grid; gap: 0.6rem; }
+.progress-head { display: flex; gap: 0.6rem; align-items: center; }
+progress { width: 100%; height: 0.8rem; accent-color: var(--accent); }
+.links { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.25rem 0 0; }
+
+/* Filters, tables, pager */
+.filters { display: flex; flex-wrap: wrap; gap: 0.6rem 1rem; align-items: flex-end; padding: 0.75rem 0.9rem; margin: 0.5rem 0 0.75rem; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.filters label { display: grid; gap: 0.15rem; font-size: 0.8rem; color: var(--muted); }
+.filters select, .filters input { font-size: 0.92rem; color: var(--text); }
+.filters .clear { align-self: center; font-size: 0.9rem; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; margin: 0.5rem 0; }
+.table-wrap table { margin: 0; }
+table.data { font-size: 0.9rem; }
+table.data tbody tr:hover { background: var(--surface); }
+table.data td, table.data th { padding: 0.38rem 0.6rem; }
+table.compact { width: auto; min-width: 60%; }
+table.compact th[scope="row"] { font-weight: 400; color: var(--muted); }
+table.compact tr.total th, table.compact tr.total td { font-weight: 650; color: var(--text); border-top: 2px solid var(--border); }
+a.sort { color: inherit; }
+a.sort.active { color: var(--accent); }
+.flags .tag { margin-right: 0.2rem; }
+.reason { font-family: var(--mono); font-size: 0.85rem; padding: 0 0.35rem; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin: 0.75rem 0; }
+.pager .disabled { color: var(--muted); opacity: 0.6; }
+.pager-top { margin: 0.25rem 0 1rem; padding: 0.4rem 0; border-bottom: 1px solid var(--border); }
+
+/* Trade check card */
+.card-head { align-items: stretch; }
+.pnl-badge { min-width: 200px; text-align: right; }
+.pos-bg { border-color: var(--good); background: var(--good-bg); }
+.pos-bg .tile-value { color: var(--good); }
+.neg-bg { border-color: var(--bad); background: var(--bad-bg); }
+.neg-bg .tile-value { color: var(--bad); }
+table.bars tr.role-signal { background: var(--accent-bg); }
+table.bars tr.role-entry, table.bars tr.role-exit { background: var(--surface); font-weight: 600; }
+table.bars tr.role-hold td:first-child { border-left: 3px solid var(--border); }
+.role { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); font-weight: 600; }
+pre.cmd { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 0.9rem; overflow-x: auto; font-size: 0.85rem; line-height: 1.55; }

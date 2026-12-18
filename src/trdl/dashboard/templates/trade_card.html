@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}Trade {{ t.trade_id }} · {{ t.ticker_entry }}{% endblock %}
+{% macro px(v) %}{% if v is number %}{{ "%.4f"|format(v) }}{% elif v is none %}<span class="muted">-</span>{% else %}{{ v }}{% endif %}{% endmacro %}
+{% macro usd(v) %}{% if v is number %}${{ "{:,.4f}".format(v) }}{% else %}<span class="muted">-</span>{% endif %}{% endmacro %}
+{% block content %}
+<p class="crumbs"><a href="/trials">Trials</a> / <a href="/runs/{{ run_id }}/trades">{{ run_id }} trades</a> / Trade {{ t.trade_id }}</p>
+
+<div class="page-head card-head">
+  <div>
+    <h1>Trade {{ t.trade_id }} · {{ t.ticker_entry }}{% if t.ticker_exit and t.ticker_exit != t.ticker_entry %} → {{ t.ticker_exit }}{% endif %}</h1>
+    <p class="muted"><code>{{ t.sid }}</code> · {{ side }} · {{ run.research_family }} ({{ run.period_name }})</p>
+  </div>
+  <div class="pnl-badge {{ 'pos-bg' if (t.net_pnl or 0) > 0 else 'neg-bg' if (t.net_pnl or 0) < 0 }}">
+    <div class="tile-label">Net P&amp;L</div>
+    <div class="tile-value">{{ usd(t.net_pnl) }}</div>
+    <div class="tile-note">{% if t.net_return_pct is number %}{{ "%.2f"|format(t.net_return_pct) }} %{% endif %} · gross {{ usd(t.gross_pnl) }}</div>
+  </div>
+</div>
+
+<nav class="pager pager-top" aria-label="Neighbouring trades">
+  {% if prev_id is not none %}<a href="/runs/{{ run_id }}/trades/{{ prev_id }}" rel="prev">&larr; Trade {{ prev_id }}</a>{% else %}<span class="disabled">&larr; Previous</span>{% endif %}
+  <span class="reason">{{ t.exit_reason }}</span>
+  {% if next_id is not none %}<a href="/runs/{{ run_id }}/trades/{{ next_id }}" rel="next">Trade {{ next_id }} &rarr;</a>{% else %}<span class="disabled">Next &rarr;</span>{% endif %}
+</nav>
+
+{% if t.identity_uncertain %}<div class="banner banner-warn" role="status"><strong>identity_uncertain</strong>: the sid mapping for this trade may be wrong.</div>{% endif %}
+{% if t.suspect_corporate_action %}<div class="banner banner-bad" role="status"><strong>Suspected missed corporate action</strong> in the signal window (D-044). Check the raw bars below before trusting this trade.</div>{% endif %}
+{% if t.rename_basis_mismatch %}<div class="banner banner-warn" role="status">D-050: the successor's first open was not within ±20 % of the last close, so the position was closed via the stale rule.</div>{% endif %}
+
+<div class="card-grid">
+  <section class="panel">
+    <h2>Signal</h2>
+    <dl class="kv-list">
+      <dt>Session</dt><dd>{{ t.signal_session }}</dd>
+      <dt>Raw close</dt><dd>{{ px(t.signal_close_raw) }}</dd>
+      {% if "signal_sma20_raw_equiv" in has %}<dt>sma20 raw-equiv</dt><dd>{{ px(t.signal_sma20_raw_equiv) }}</dd>{% endif %}
+      {% if src.signal_src %}<dt>File</dt><dd><code class="path">{{ src.signal_src }}</code></dd>{% endif %}
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Entry</h2>
+    <dl class="kv-list">
+      <dt>Session</dt><dd>{{ t.entry_session }} <span class="muted">(next open after the signal)</span></dd>
+      <dt>Raw open</dt><dd>{{ px(t.entry_open_raw) }}</dd>
+      <dt>Fill</dt><dd>{{ px(t.entry_fill) }} × {{ "{:,.0f}".format(t.shares_entry) if t.shares_entry is number else "-" }} sh</dd>
+      <dt>Cost</dt><dd>{{ "%.4f"|format(t.entry_cost_bps) if t.entry_cost_bps is number else "-" }} bps</dd>
+      {% if src.entry_src %}<dt>File</dt><dd><code class="path">{{ src.entry_src }}</code></dd>{% endif %}
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Levels <span class="muted small">raw basis of the exit session</span></h2>
+    <dl class="kv-list">
+      <dt>Stop</dt><dd>{{ px(t.stop_level_raw) }}</dd>
+      <dt>Target</dt><dd>{{ px(t.target_level_raw) }}</dd>
+      {% if t.trail_level_raw is number %}<dt>Trailing</dt><dd>{{ px(t.trail_level_raw) }}</dd>{% endif %}
+      {% if t.exit_levels_kind %}<dt>Exit legs</dt><dd>{{ t.exit_levels_kind }}</dd>{% endif %}
+      {% if t.size_kind %}<dt>Sizing</dt><dd>{{ t.size_kind }}</dd>{% endif %}
+      {% if t.split_ratio_during_hold is number and t.split_ratio_during_hold != 1.0 %}<dt>Entry basis</dt><dd>× {{ px(t.split_ratio_during_hold) }} split during hold</dd>{% endif %}
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Exit <span class="reason">{{ t.exit_reason }}</span></h2>
+    <dl class="kv-list">
+      <dt>Session</dt><dd>{{ t.exit_session }}{% if t.exit_signal_session %} <span class="muted">(signalled at close {{ t.exit_signal_session }})</span>{% endif %}</dd>
+      <dt>Reference</dt><dd>{{ px(t.exit_ref_raw) }}</dd>
+      <dt>Fill</dt><dd>{{ px(t.exit_fill) }} × {{ "{:,.0f}".format(t.shares_exit) if t.shares_exit is number else "-" }} sh</dd>
+      <dt>Cost</dt><dd>{{ "%.4f"|format(t.exit_cost_bps) if t.exit_cost_bps is number else "-" }} bps</dd>
+      <dt>Basis</dt><dd class="small">{{ basis }}</dd>
+      {% if src.exit_src %}<dt>File</dt><dd><code class="path">{{ src.exit_src }}</code></dd>{% endif %}
+    </dl>
+  </section>
+  <section class="panel">
+    <h2>Costs</h2>
+    <table class="compact">
+      <tbody>
+        <tr><th scope="row">Entry spread, slippage, impact</th><td class="num">{{ usd(costs.entry_slip) }}</td></tr>
+        <tr><th scope="row">Entry commission</th><td class="num">{{ usd(costs.entry_commission) }}</td></tr>
+        <tr><th scope="row">Exit spread, slippage, impact</th><td class="num">{{ usd(costs.exit_slip) }}</td></tr>
+        <tr><th scope="row">Exit commission &amp; fees</th><td class="num">{{ usd(costs.exit_fees) }}</td></tr>
+        {% if costs.borrow is not none %}<tr><th scope="row">Borrow fees (assumption, {{ px(t.borrow_rate) }} /yr)</th><td class="num">{{ usd(costs.borrow) }}</td></tr>{% endif %}
+        <tr class="total"><th scope="row">Total</th><td class="num">{{ usd(costs.total) }}</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section class="panel">
+    <h2>During hold</h2>
+    <dl class="kv-list">
+      <dt>Sessions held</dt><dd>{{ t.holding_sessions if t.holding_sessions is not none else "-" }}</dd>
+      <dt>Split ratio</dt><dd>{{ px(t.split_ratio_during_hold) }}</dd>
+      <dt>Dividends</dt><dd>{{ usd(t.dividends_cash) }}</dd>
+      {% if t.renamed_from %}<dt>Renamed</dt><dd>entered as <code>{{ t.renamed_from }}</code> (D-032)</dd>{% endif %}
+      {% if "delist_class" in has %}
+      <dt>Delisting class</dt><dd>{% if t.delist_class %}<span class="tag tag-warn">{{ t.delist_class }}</span>{% else %}<span class="muted">none</span>{% endif %}</dd>
+      {% if t.haircut is not none %}<dt>Haircut</dt><dd>{{ "%.0f"|format(t.haircut * 100) }} %</dd>{% endif %}
+      {% if t.last_raw_close is not none %}<dt>Last raw close</dt><dd>{{ px(t.last_raw_close) }} on {{ t.last_raw_close_date }}</dd>{% endif %}
+      {% endif %}
+      {% if t.split_basis_note %}<dt>Split basis</dt><dd class="small">{{ t.split_basis_note }}</dd>{% endif %}
+      <dt>Suspect CA</dt><dd>{{ "yes" if t.suspect_corporate_action else "no" }}</dd>
+    </dl>
+  </section>
+</div>
+
+<section>
+  <h2>Raw bars <span class="muted small">signal − 3 .. exit + 1 sessions, as traded</span></h2>
+  {% if bars.note %}
+  <p class="muted">Bars not shown: {{ bars.note }}.</p>
+  {% else %}
+  <p class="muted small">{{ bars.start }} .. {{ bars.end }}{% if bars.capped_by %} <span class="tag tag-warn">capped at the {{ bars.capped_by }}</span> (exit + 1 would be {{ bars.wanted_end }}){% endif %}. Read through the store's holdout-guarded path.</p>
+  {% if bar_rows %}
+  <div class="table-wrap">
+  <table class="data bars">
+    <thead><tr><th>Session</th><th></th><th>Ticker</th><th class="num">Open</th><th class="num">High</th><th class="num">Low</th><th class="num">Close</th><th class="num">Volume</th><th>Levels</th></tr></thead>
+    <tbody>
+    {% for b in bar_rows %}
+    <tr class="{{ b.cls }}">
+      <td class="nowrap">{{ b.session }}</td>
+      <td>{% if b.role %}<span class="role">{{ b.role }}</span>{% endif %}</td>
+      <td>{{ b.ticker }}</td>
+      <td class="num">{{ px(b.open) }}</td>
+      <td class="num">{{ px(b.high) }}</td>
+      <td class="num">{{ px(b.low) }}</td>
+      <td class="num">{{ px(b.close) }}</td>
+      <td class="num">{{ "{:,.0f}".format(b.volume) if b.volume is number else "-" }}</td>
+      <td class="small">{% for x in b.touch %}<span class="tag tag-warn">{{ x }}</span> {% endfor %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted">No bars for this security in the window.</p>{% endif %}
+  {% if bars.actions %}
+  <h3>Corporate actions in the window</h3>
+  <ul class="plain">{% for a in bars.actions %}<li>{{ a.date }} · {{ a.kind }} <code>{{ a.ticker }}</code> {{ a.detail }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% endif %}
+</section>
+
+<section>
+  <h2>Re-verify by hand</h2>
+  <p class="muted small">Run from the project root. Raw file columns: <code>ticker,volume,open,close,high,low,window_start,transactions</code>.</p>
+  <pre class="cmd"><code>{% for c in cmds %}{{ c }}
+{% endfor %}# run metadata and the run-dir hash check
+uv run trdl runs show {{ run_id }}
+uv run trdl runs verify --deep</code></pre>
+</section>
+{% endblock %}

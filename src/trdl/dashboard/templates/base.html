@@ -15,9 +15,9 @@
   <header class="topbar">
     <a class="brand" href="/">TRDL</a>
     <nav class="nav">
-      {% set links = [("/", "Home"), ("/rules", "Rules"), ("/trials", "Trials"), ("/holdout", "Holdout"), ("/quality", "Data quality"), ("/settings", "Settings")] %}
+      {% set links = [("/", "Home"), ("/rules", "Rules"), ("/run", "Run"), ("/trials", "Trials"), ("/holdout", "Holdout"), ("/quality", "Data quality"), ("/settings", "Settings")] %}
       {% for href, label in links %}
-      <a href="{{ href }}"{% if path == href or (href != "/" and path.startswith(href)) %} aria-current="page"{% endif %}>{{ label }}</a>
+      <a href="{{ href }}"{% if path == href or (href != "/" and path.startswith(href ~ "/")) %} aria-current="page"{% endif %}>{{ label }}</a>
       {% endfor %}
     </nav>
   </header>

@@ -1,0 +1,26 @@
+{% if header %}{% set s = header.summary %}
+<div class="statusbar" role="status" aria-label="Research status">
+  <span class="stat-item" title="Distinct strategy hashes with an ok counted run, across all families (D-023)">
+    Trials (global) <strong>{{ s.n_raw }}</strong>
+  </span>
+  <span class="stat-item" title="Annualised Sharpe at which the deflated Sharpe ratio reaches 0.95 for the global trial count{% if s.ok %} and a {{ s.t_track }}-session track{% endif %}">
+    DSR hurdle
+    {% if s.ok and s.hurdle_ann is not none %}<strong>SR {{ "%.2f"|format(s.hurdle_ann) }}</strong>
+    {% else %}<strong class="muted">n/a</strong>{% if s.message %} <span class="muted">({{ s.message }})</span>{% endif %}{% endif %}
+  </span>
+  <span class="stat-item" title="Last `runs verify` result">
+    Run log
+    {% set v = header.verify %}
+    {% if v is none %}<span class="tag">not verified</span>
+    {% elif v.ok %}<a class="tag tag-good" href="/jobs/{{ v.job_id }}">chain ok</a> <span class="muted">{{ v.finished_utc }}</span>
+    {% else %}<a class="tag tag-bad" href="/jobs/{{ v.job_id }}">verify FAILED</a> <span class="muted">{{ v.finished_utc }}</span>{% endif %}
+  </span>
+  <span class="stat-item" title="Data snapshot hash (manifest)">
+    Data {% if header.snapshot %}<code>{{ header.snapshot }}</code>{% else %}<span class="muted">no manifest</span>{% endif %}
+  </span>
+  <span class="stat-item stat-push" title="Holdout period is locked; only the typed unlock flow can evaluate it">
+    {% if header.lock_start %}<span class="tag tag-lock">Holdout locked</span> <span class="muted">from {{ header.lock_start }}</span>{% else %}<span class="tag tag-bad">period config invalid</span>{% endif %}
+    {% if header.unlocks %}<span class="muted">· {{ header.unlocks }} unlock{{ "s" if header.unlocks != 1 }}</span>{% endif %}
+  </span>
+</div>
+{% endif %}

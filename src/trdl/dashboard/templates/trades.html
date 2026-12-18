@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Trades · {{ run.research_family }}{% endblock %}
+{% macro money(v) %}{% if v is none %}<span class="muted">-</span>{% else %}<span class="{{ 'pos' if v > 0 else 'neg' if v < 0 }}">{{ "{:,.2f}".format(v) }}</span>{% endif %}{% endmacro %}
+{% macro sort_link(key, label) %}{% set active = q.sort == key %}{% set nxt = 'desc' if active and q.order == 'asc' else 'asc' %}<a class="sort{% if active %} active{% endif %}" href="{{ path }}?{{ dict(base_q, sort=key, order=nxt)|urlencode }}">{{ label }}{% if active %} {{ '▲' if q.order == 'asc' else '▼' }}{% endif %}</a>{% endmacro %}
+{% block content %}
+<p class="crumbs"><a href="/trials">Trials</a> / {% if results %}<a href="/runs/{{ run_id }}">{{ run_id }}</a>{% else %}<code>{{ run_id }}</code>{% endif %} / Trades</p>
+<div class="page-head">
+  <div>
+    <h1>Trades · {{ run.research_family }}</h1>
+    <p class="muted">{{ run.strategy_name }} {{ run.run_kind }} · {{ run.period_name }}{% if run.start_date %} {{ run.start_date }} .. {{ run.end_date }}{% endif %} · family {{ run.research_family }} · <code title="{{ run.strategy_hash }}">{{ run.strategy_hash[:12] }}</code></p>
+  </div>
+</div>
+<p class="muted small">All prices are raw, as traded in the day flat files; stop and target levels are in the raw basis of the exit session. Open a trade for its check card.</p>
+{% if hidden %}<div class="banner banner-warn" role="status">{{ hidden }} trade{{ "s" if hidden != 1 }} dated in the holdout period are hidden (holdout hygiene, D-005).</div>{% endif %}
+
+<section class="tiles" aria-label="Filtered trades">
+  <div class="tile"><div class="tile-label">Trades</div><div class="tile-value">{{ "{:,}".format(stats.n) }}</div><div class="tile-note">of {{ "{:,}".format(n_all) }} in this run</div></div>
+  <div class="tile"><div class="tile-label">Net P&amp;L ($)</div><div class="tile-value">{{ money(stats.net_pnl) }}</div><div class="tile-note">after costs</div></div>
+  <div class="tile"><div class="tile-label">Win rate</div><div class="tile-value">{% if stats.win_rate is not none %}{{ "%.1f"|format(stats.win_rate * 100) }} %{% else %}-{% endif %}</div><div class="tile-note">net P&amp;L &gt; 0</div></div>
+  <div class="tile"><div class="tile-label">Mean net return</div><div class="tile-value">{% if stats.avg_ret is not none %}{{ "%.2f"|format(stats.avg_ret) }} %{% else %}-{% endif %}</div><div class="tile-note">per trade</div></div>
+  <div class="tile"><div class="tile-label">Median hold</div><div class="tile-value">{{ stats.median_hold if stats.median_hold is not none else "-" }}</div><div class="tile-note">sessions</div></div>
+</section>
+
+<form method="get" action="{{ path }}" class="filters" aria-label="Filter trades">
+  <label>Exit reason
+    <select name="exit_reason"><option value="">all</option>
+      {% for o in options.exit_reason %}<option value="{{ o }}"{% if q.exit_reason == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+    </select>
+  </label>
+  {% if options.has_delist %}
+  <label>Delisting
+    <select name="delist"><option value="">all</option>
+      <option value="any"{% if q.delist == "any" %} selected{% endif %}>any delisting</option>
+      <option value="none"{% if q.delist == "none" %} selected{% endif %}>not delisted</option>
+      {% for o in options.delist %}<option value="{{ o }}"{% if q.delist == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  {% if options.has_suspect %}
+  <label>Suspect corp. action
+    <select name="suspect"><option value="">all</option>
+      <option value="yes"{% if q.suspect == "yes" %} selected{% endif %}>yes</option>
+      <option value="no"{% if q.suspect == "no" %} selected{% endif %}>no</option>
+    </select>
+  </label>
+  {% endif %}
+  {% if options.side %}
+  <label>Side
+    <select name="side"><option value="">all</option>
+      {% for o in options.side %}<option value="{{ o }}"{% if q.side == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <label>Entry year
+    <select name="year"><option value="">all</option>
+      {% for o in options.year %}<option value="{{ o }}"{% if q.year == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+    </select>
+  </label>
+  <label>Ticker or sid
+    <input type="text" name="sid" value="{{ q.sid }}" size="12" autocomplete="off">
+  </label>
+  {% if q.sort != "trade" %}<input type="hidden" name="sort" value="{{ q.sort }}">{% endif %}
+  {% if q.order != "asc" %}<input type="hidden" name="order" value="{{ q.order }}">{% endif %}
+  <button type="submit">Apply</button>
+  {% if base_q %}<a href="{{ path }}" class="clear">Clear</a>{% endif %}
+</form>
+
+{% if rows %}
+<div class="table-wrap">
+<table class="data trades">
+  <thead><tr>
+    <th class="num">{{ sort_link("trade", "#") }}</th>
+    <th>Ticker</th>
+    {% if has_side %}<th>Side</th>{% endif %}
+    <th>{{ sort_link("entry", "Entry") }}</th>
+    <th class="num">Entry fill</th>
+    <th>{{ sort_link("exit", "Exit") }}</th>
+    <th class="num">Exit fill</th>
+    <th>Exit reason</th>
+    <th class="num">{{ sort_link("hold", "Held") }}</th>
+    <th class="num">Shares</th>
+    <th class="num">{{ sort_link("pnl", "Net P&L ($)") }}</th>
+    <th class="num">{{ sort_link("ret", "Net %") }}</th>
+    <th>Flags</th>
+  </tr></thead>
+  <tbody>
+  {% for t in rows %}
+  <tr>
+    <td class="num"><a href="{{ path }}/{{ t.trade_id }}">{{ t.trade_id }}</a></td>
+    <td><a href="{{ path }}/{{ t.trade_id }}"><strong>{{ t.ticker_entry }}</strong></a>{% if t.ticker_exit and t.ticker_exit != t.ticker_entry %} <span class="muted">→ {{ t.ticker_exit }}</span>{% endif %}</td>
+    {% if has_side %}<td>{{ t.side or "long" }}</td>{% endif %}
+    <td class="nowrap">{{ t.entry_session }}</td>
+    <td class="num">{{ "%.4f"|format(t.entry_fill) if t.entry_fill is number else "-" }}</td>
+    <td class="nowrap">{{ t.exit_session }}</td>
+    <td class="num">{{ "%.4f"|format(t.exit_fill) if t.exit_fill is number else "-" }}</td>
+    <td><span class="reason">{{ t.exit_reason }}</span></td>
+    <td class="num">{{ t.holding_sessions if t.holding_sessions is not none else "-" }}</td>
+    <td class="num">{{ "{:,.0f}".format(t.shares_entry) if t.shares_entry is number else "-" }}</td>
+    <td class="num">{{ money(t.net_pnl) }}</td>
+    <td class="num">{% if t.net_return_pct is number %}<span class="{{ 'pos' if t.net_return_pct > 0 else 'neg' if t.net_return_pct < 0 }}">{{ "%.2f"|format(t.net_return_pct) }}</span>{% else %}-{% endif %}</td>
+    <td class="flags">
+      {% if t.delist_class %}<span class="tag tag-warn" title="delisting class (D-033)">{{ t.delist_class }}</span>{% endif %}
+      {% if t.suspect_corporate_action %}<span class="tag tag-bad" title="suspected missed corporate action (D-044)">suspect CA</span>{% endif %}
+      {% if t.identity_uncertain %}<span class="tag tag-warn">identity?</span>{% endif %}
+      {% if t.renamed_from %}<span class="tag" title="renamed during hold (D-032)">renamed</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% include "_pager.html" %}
+{% else %}
+<p class="muted">{% if base_q %}No trades match these filters.{% else %}This run has no trades.{% endif %}</p>
+{% endif %}
+{% endblock %}
