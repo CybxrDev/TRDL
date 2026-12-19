@@ -181,7 +181,11 @@ def candidates(
 
 def last_raw_closes(paths: DataPaths, keys: pl.DataFrame, ticker_map: pl.DataFrame) -> pl.DataFrame:
     """`sid, last_bar, last_close`: raw close on each sid's `last_bar` from `bars_raw`, sids
-    mapped point-in-time via `ticker_map`; ambiguous (duplicate) bars give null."""
+    mapped point-in-time via `ticker_map`; ambiguous (duplicate) bars give null.
+
+    Accepted holdout-read exception (D-064): reads `bars_raw` directly,
+    outside `Store._guard`, including holdout years, only to classify delistings. Never reuse
+    it for signals."""
     tm = ticker_map.select("ticker", "sid", "start", "end").sort("ticker", "start")
     out = []
     for (y,), k in keys.group_by(pl.col("last_bar").dt.year()):

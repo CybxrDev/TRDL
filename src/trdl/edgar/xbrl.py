@@ -642,7 +642,9 @@ def build_xbrl(
     rp = report_path(paths)
     if not (rp.is_file() and rp.read_bytes() == doc):
         atomic_write_bytes(rp, doc, settings)
-    info = {"timing": timing.to_dict()}
+    from trdl.edgar.coverage import iso_data_end
+
+    info = {"timing": timing.to_dict(), "data_end": iso_data_end(values)}  # D-069 M-3
     update_manifest(paths, settings, out, builder="edgar_xbrl", build_info=info)
     return report
 

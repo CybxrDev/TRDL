@@ -78,7 +78,13 @@ INPUT_MODULES: tuple[str, ...] = (
     "trdl.engine.engine",
     "trdl.eval.cache",
 )
-PANEL_MODULES: tuple[str, ...] = (*INPUT_MODULES, "trdl.dsl", "trdl.strategies.panel")
+PANEL_MODULES: tuple[str, ...] = (
+    *INPUT_MODULES,
+    "trdl.dsl",
+    "trdl.strategies.panel",
+    "trdl.edgar",  # event / XBRL / CIK / SIC readers compute panel columns (D-069 M-4)
+    "trdl.data",  # data readers (store, identity, reference, paths)
+)
 
 
 INPUT_DATA_PREFIXES: tuple[str, ...] = (
@@ -111,14 +117,21 @@ def code_fingerprint(modules: tuple[str, ...]) -> str:
     """sha256 over the source bytes of `modules` (a package contributes every `.py` below it),
     so a code change invalidates every entry built by the old code."""
     h = hashlib.sha256()
+    for name, f in fingerprint_files(modules):
+        h.update(f"{name}:{f.name}:".encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def fingerprint_files(modules: Sequence[str]) -> list[tuple[str, Path]]:
+    """`(module, file)` pairs `code_fingerprint` hashes, in hashing order."""
+    out: list[tuple[str, Path]] = []
     for name in modules:
         mod = importlib.import_module(name)
         file = Path(mod.__file__ or "")
         files = sorted(file.parent.rglob("*.py")) if file.name == "__init__.py" else [file]
-        for f in files:
-            h.update(f"{name}:{f.name}:".encode())
-            h.update(f.read_bytes())
-    return h.hexdigest()
+        out += [(name, f) for f in files]
+    return out
 
 
 # --------------------------------------------------------------------------- disk store

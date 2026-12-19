@@ -120,7 +120,7 @@ from trdl.config import EngineConfig, Settings
 from trdl.data.identity import SUCCESSOR_MAX_GAP, securities_asof
 from trdl.data.paths import DataPaths, atomic_write_bytes, utc_stamp
 from trdl.data.store import Chunk, Store
-from trdl.engine import costs, fills
+from trdl.engine import costs, execution, fills
 from trdl.engine.bars import FEATURE_COLUMNS
 from trdl.engine.delist_window import DelistClasses
 from trdl.engine.metrics import compute_metrics
@@ -132,6 +132,7 @@ from trdl.report.summary import render_summary, write_summary
 from trdl.report.trades import trades_csv_bytes, write_trades
 from trdl.safeguards.holdout import REFUSED, HoldoutError, HoldoutLock, HoldoutUnlock
 from trdl.safeguards.periods import PeriodSpec, resolve_period
+from trdl.safeguards.run_kinds import admit_run_kind
 from trdl.safeguards.runlog import (
     CodeVersion,
     RunInput,
@@ -180,8 +181,9 @@ EXIT_REASONS: tuple[str, ...] = (
 """All exit reasons the engine books; `<class>` ∈ cash_buyout, stock_merger,
 failure, unknown."""
 
-HOLDOUT_KINDS = frozenset({"holdout", "holdout_baseline", "baseline"})
-"""Run kinds allowed on a period touching the holdout (D-037: baselines under the unlock)."""
+HOLDOUT_KINDS = frozenset({"holdout"})
+"""Run kinds allowed on a period touching the holdout: the unlock admits exactly one strategy
+run (D-022/D-069); holdout baselines run in the gated simulator, never through the engine."""
 
 
 class EngineError(Exception):
@@ -211,6 +213,11 @@ class SimInputs:
       (`bars.adjust` columns, incl. `ticker`, `src`, `*_sa`) + `FEATURE_COLUMNS` + point-in-
       time `type`, `identity_uncertain` (as-of join, D-031) for warm-up + own sessions,
       sorted by (session, sid). `None` ⇒ built from `panel` + `attrs` (no warm-up rows).
+    - `prior_splits` / `prior_suspects` (M7 §8, `SPLITS_SCHEMA` / `SUSPECTS_SCHEMA`): applied
+      splits and D-044 suspects acting on sessions before `sessions[0]` (from the first data
+      session; `Store.ca_history` + the earlier chunks of the run, filled by
+      `simulate_store`). `PanelContext.splits/suspects` = these ∪ the chunk's own, ≤ the last
+      session. `None` ⇒ the chunk's own tables only.
     """
 
     sessions: tuple[dt.date, ...]
@@ -222,6 +229,8 @@ class SimInputs:
     uncertain_sids: frozenset[str] = frozenset()
     warmup: tuple[dt.date, ...] = ()
     frame: pl.DataFrame | None = None
+    prior_splits: pl.DataFrame | None = None
+    prior_suspects: pl.DataFrame | None = None
 
     def strategy_frame(self) -> pl.DataFrame:
         if self.frame is not None:
@@ -511,6 +520,7 @@ class Plan:
     max_position: float = 1.0
     raw_fraction: float | None = None  # fixed/equal fraction before the max_position cap
     short: bool = False  # direction: short
+    schedule: execution.Schedule = execution.Schedule()  # M7 §7 fill venues per leg
 
     @property
     def exits_v2(self) -> bool:
@@ -599,6 +609,7 @@ class Plan:
             max_position=pf.max_position,
             raw_fraction=frac,
             short=short,
+            schedule=execution.Schedule.of(pf.execution, pf.exit_execution),
         )
 
 
@@ -652,9 +663,15 @@ def prepare_panel(
     ctx = PanelContext(
         sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
         first_signal_session=inputs.sessions[0],
-        splits=_ctx_splits(inputs.actions, inputs.sessions[-1]),
-        suspects=_ctx_suspects(frame, inputs.sessions[-1]),
-    )
+        splits=_with_prior(
+            inputs.prior_splits, _ctx_splits(inputs.actions, inputs.sessions[-1]), "ex_date",
+            inputs.sessions[-1],
+        ),
+        suspects=_with_prior(
+            inputs.prior_suspects, _ctx_suspects(frame, inputs.sessions[-1]), "session",
+            inputs.sessions[-1],
+        ),
+    )  # fmt: skip
     stateful = plan is not None and plan.has_state_exit
     with_state = getattr(strategy, "prepare_with_state", None) if stateful else None
     if with_state is not None:
@@ -714,6 +731,29 @@ def _ctx_suspects(frame: pl.DataFrame, last: dt.date) -> pl.DataFrame:
         .unique(maintain_order=True)
         .sort("sid", "session")
     )
+
+
+def _with_prior(
+    prior: pl.DataFrame | None, own: pl.DataFrame, date_col: str, last: dt.date
+) -> pl.DataFrame:
+    """`prior ∪ own` (key columns of `own`), one row per (sid, date), nothing after `last`."""
+    if prior is None or prior.height == 0:
+        return own
+    both = pl.concat([prior.select(own.columns).cast(own.schema), own])  # type: ignore[arg-type]
+    return (
+        both.filter(pl.col(date_col) <= last)
+        .unique(["sid", date_col], keep="last", maintain_order=True)
+        .sort("sid", date_col)
+    )
+
+
+def _own_history(inputs: SimInputs) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """The chunk's own (splits, suspects) in `SPLITS_SCHEMA` / `SUSPECTS_SCHEMA` (sessions
+    `sessions[0]..sessions[-1]`), to extend the next chunk's `prior_*`."""
+    lo, hi = inputs.sessions[0], inputs.sessions[-1]
+    sp = _ctx_splits(inputs.actions, hi).filter(pl.col("ex_date") >= lo)
+    su = _ctx_suspects(inputs.strategy_frame(), hi).filter(pl.col("session") >= lo)
+    return sp, su
 
 
 # --------------------------------------------------------------------------- helpers
@@ -916,19 +956,22 @@ def simulate(
         # M5 §6.3 candidate-day loading: one minute read for the sids that need it on d
         mins: dict[str, pl.DataFrame] = {}
         if minute is not None:
+            open_exit = plan.schedule.exit == "open"
             cands = [
                 s
                 for s in pf.held_sids()
                 if s in rows
                 and (
-                    pf.positions[s].exit_signal_session is not None or _has_levels(pf.positions[s])
+                    (open_exit and pf.positions[s].exit_signal_session is not None)
+                    or _has_levels(pf.positions[s])
                 )
             ]
-            cands += [p.sid for p in state.pending if p.sid in rows]
+            if plan.schedule.entry == "open":
+                cands += [p.sid for p in state.pending if p.sid in rows]
             mins = minute.frames(d, cands)
 
-        # 2. pending exits (time, rebalance_out) at the open
-        for sid in pf.held_sids():
+        # 2. pending exits (time, rebalance_out) at the open (exit leg `next_open`)
+        for sid in pf.held_sids() if plan.schedule.exit == "open" else ():
             pos = pf.positions[sid]
             if pos.exit_signal_session is None or sid not in rows:
                 continue
@@ -949,11 +992,12 @@ def simulate(
                 adv_sh_raw=pos.last_adv_sh_raw,
             )
 
-        # 3. pending entries at the open, in rank order
-        pending, state.pending = state.pending, []
-        for pe in pending:
-            _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan, cfg,
-                        minute, mins.get(pe.sid))  # fmt: skip
+        # 3. pending entries at the open, in rank order (entry leg `next_open`)
+        if plan.schedule.entry == "open":
+            pending, state.pending = state.pending, []
+            for pe in pending:
+                _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan,
+                            cfg, minute, mins.get(pe.sid))  # fmt: skip
 
         # 4. stop / target (incl. positions entered at today's open)
         for sid in pf.held_sids():
@@ -999,6 +1043,10 @@ def simulate(
                     extra_cost_bps=extra,
                 )
 
+        # 4b. close fills (M7 §7): exits, then entries, of the `next_close` legs. Positions
+        # entered here had no intrabar exposure on d (step 4 ran before).
+        entered_at_close = _close_fills(state, rows, acts_d, d, i, plan, cfg)
+
         # 5. missing bars: delisting / stale (§10), deferred for a pending rename (D-032)
         for sid in pf.held_sids():
             if sid in rows:
@@ -1025,7 +1073,8 @@ def simulate(
                     mdv20_usd=_num(r["mdv20_usd"]),
                     adv_sh_raw=_adv_raw(r),
                 )
-                pf.raise_trail(sid, float(r["high"]), float(r["low"]))
+                if sid not in entered_at_close:  # the high of d preceded a close entry
+                    pf.raise_trail(sid, float(r["high"]), float(r["low"]))
         if plan.short:
             pf.accrue_borrow(d, getattr(cfg, "cost_multiplier", 1.0))
         state.equity.append(pf.mark_equity(d))
@@ -1077,6 +1126,47 @@ def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
     return True
 
 
+def _close_fills(
+    state: SimState,
+    rows: Mapping[str, Mapping[str, Any]],
+    acts_d: Mapping[str, Sequence[tuple[str, float]]],
+    d: dt.date,
+    i: int,
+    plan: Plan,
+    cfg: EngineConfig,
+) -> set[str]:
+    """M7 §7 close-time fills on d: pending exits of a `next_close` exit leg at the day-bar
+    close (no bar → stay pending), then pending entries of a `next_close` entry leg in rank
+    order (no bar → `unfilled_no_bar`). Minute mode uses the day close too. Returns the sids
+    entered at this close."""
+    pf = state.portfolio
+    if plan.schedule.exit == "close":
+        for sid in pf.held_sids():
+            pos = pf.positions[sid]
+            if pos.exit_signal_session is None or sid not in rows:
+                continue
+            r = rows[sid]
+            pf.close_position(
+                sid,
+                exit_session=d,
+                exit_sidx=i,
+                reason=state.exit_reasons.pop(sid, "time"),
+                exit_ref_raw=float(r["close"]),
+                exit_src=r["src"],
+                mdv20_usd=pos.last_mdv20_usd,
+                adv_sh_raw=pos.last_adv_sh_raw,
+            )
+    entered: set[str] = set()
+    if plan.schedule.entry == "close":
+        pending, state.pending = state.pending, []
+        for pe in pending:
+            _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan, cfg,
+                        venue="close")  # fmt: skip
+            if pe.sid in pf.positions and pf.positions[pe.sid].entry_session == d:
+                entered.add(pe.sid)
+    return entered
+
+
 def _fill_entry(
     state: SimState,
     pe: PendingEntry,
@@ -1088,9 +1178,13 @@ def _fill_entry(
     cfg: EngineConfig,
     minute: MinuteMode | None = None,
     m: pl.DataFrame | None = None,
+    *,
+    venue: execution.Venue = "open",
 ) -> None:
     """§8.3 for one pending entry (no state change other than the portfolio/events). Minute
-    mode: opening reference and participation cap from the minutes `m` (M5 §6.1)."""
+    mode: opening reference and participation cap from the minutes `m` (M5 §6.1).
+    `venue="close"` (M7 §7): reference = the day-bar close of d, same costs, volume cap
+    `close_participation·ADV` (event `close_participation_capped`), never minutes."""
     pf = state.portfolio
     if pe.sid in pf.positions:  # became held meanwhile (rename continuation)
         _engine_event(pf, d, pe.sid, pe.ticker, "skipped_already_held", "")
@@ -1098,13 +1192,16 @@ def _fill_entry(
     if r is None:
         _engine_event(pf, d, pe.sid, pe.ticker, "unfilled_no_bar", f"signal={pe.signal_session}")
         return
-    ref = float(r["open"])
+    at_close = venue == "close"
+    ref = float(r["close"] if at_close else r["open"])
     mcap: int | None = None
-    if minute is not None:
+    if minute is not None and not at_close:
         side = "sell" if plan.short else "buy"
         ref, mcap = _minute_open(state, minute, m, side, d, pe.sid, r["ticker"], ref, "entry")
     ratio = math.prod(v for k, v in acts if k == "split")  # split effective on the fill day
     adv = None if pe.adv_sh_raw_signal is None else pe.adv_sh_raw_signal * ratio
+    if at_close:
+        cfg = dataclasses.replace(cfg, max_participation=cfg.close_participation)
     cap = math.floor(cfg.max_participation * adv) if adv is not None and adv > 0 else 0
     if mcap is not None:
         cap = min(cap, mcap)
@@ -1112,7 +1209,7 @@ def _fill_entry(
     sd, td, trd = (None if x is None else x / ratio for x in (pe.stop_dist, pe.target_dist,
                                                                pe.trail_dist))  # fmt: skip
     if plan.short:
-        _fill_short(state, pe, r, d, i, plan, cfg, ref, adv, cap, sd, td, trd, mcap)
+        _fill_short(state, pe, r, d, i, plan, cfg, ref, adv, cap, sd, td, trd, mcap, venue=venue)
         return
     want: int | None = None
     capped = False
@@ -1123,7 +1220,7 @@ def _fill_entry(
         n0 = max(0, min(want, math.floor(plan.max_position * pe.equity_signal / ref), cap))
     else:
         n0 = max(0, min(math.floor(pe.target_notional / ref), cap))
-    cb0 = costs.cost_bps(ref, pe.mdv20_usd, n0, adv, cfg)
+    cb0 = costs.cost_bps(ref, pe.mdv20_usd, n0, adv, cfg, venue)
     fill0 = costs.fill_price(ref, "buy", cb0.total)
     if want is not None:
         pos_cap = math.floor(plan.max_position * pe.equity_signal / fill0)
@@ -1137,7 +1234,7 @@ def _fill_entry(
         pe.target_notional, fill0, adv, pf.cash, comm, cfg, shares_wanted=want
     )
     detail = (
-        f"target_notional={pe.target_notional!r} open={ref!r} adv_sh_raw={adv!r} "
+        f"target_notional={pe.target_notional!r} {venue}={ref!r} adv_sh_raw={adv!r} "
         f"cash={pf.cash!r} shares={shares}"
     )
     if want is not None:
@@ -1146,14 +1243,13 @@ def _fill_entry(
         state.counters["position_capped"] += 1
         _engine_event(pf, d, pe.sid, r["ticker"], "position_capped",
                       f"max_position={plan.max_position!r} {detail}")  # fmt: skip
-    for e in evs:
-        _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
+    _size_events(state, pe, r, d, evs, detail, venue)
     shares = _open_cap(state, pe, r, d, shares, mcap, detail)
     if shares < 1:
         return
     # Final cost at the actual size: shares ≤ n0 ⇒ impact (and so fill, commission) ≤ the
     # sizing estimate, so the position stays affordable.
-    cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg)
+    cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg, venue)
     fill = costs.fill_price(ref, "buy", cb.total)
     commission = comm(shares, shares * fill)
     if shares * fill + commission > pf.cash:  # pragma: no cover - guarded by monotonicity
@@ -1193,9 +1289,27 @@ def _fill_entry(
     )
     pos.last_mdv20_usd = pe.mdv20_usd  # latest known at the previous close
     pos.last_adv_sh_raw = adv
+    at = " venue=close" if at_close else ""
     _engine_event(
-        pf, d, pe.sid, r["ticker"], "entry", f"shares={shares} fill={fill!r} tier={cb.tier}"
+        pf, d, pe.sid, r["ticker"], "entry", f"shares={shares} fill={fill!r} tier={cb.tier}{at}"
     )
+
+
+def _size_events(
+    state: SimState,
+    pe: PendingEntry,
+    r: Mapping[str, Any],
+    d: dt.date,
+    evs: Sequence[str],
+    detail: str,
+    venue: execution.Venue,
+) -> None:
+    """Sizing events; at the close the volume cap is `close_participation_capped` (counted)."""
+    for e in evs:
+        if venue == "close" and e == "volume_capped":
+            e = "close_participation_capped"
+            state.counters[e] += 1
+        _engine_event(state.portfolio, d, pe.sid, r["ticker"], e, detail)
 
 
 def _fill_short(
@@ -1213,9 +1327,12 @@ def _fill_short(
     td: float | None,
     trd: float | None,
     mcap: int | None = None,
+    *,
+    venue: execution.Venue = "open",
 ) -> None:
-    """Short sale at the open of d (M2 §9.4): sell-side costs, shares sized on the raw open
-    (`floor(target/open)`, or risk shares `floor(risk·equity/stop distance)`), capped by
+    """Short sale at the open (or, `venue="close"`, the close) of d (M2 §9.4): sell-side
+    costs, shares sized on the raw reference (`floor(target/open)`, or risk shares
+    `floor(risk·equity/stop distance)`), capped by
     `max_position·equity/open` and the volume cap. No cash cap (the sale credits cash); the
     sell commission + fee comes out of the proceeds."""
     pf = state.portfolio
@@ -1236,8 +1353,8 @@ def _fill_short(
         pe.target_notional, ref, adv, math.inf, comm, cfg, shares_wanted=want
     )
     detail = (
-        f"side=short target_notional={pe.target_notional!r} open={ref!r} adv_sh_raw={adv!r} "
-        f"shares={shares} volume_cap={cap}"
+        f"side=short target_notional={pe.target_notional!r} {venue}={ref!r} "
+        f"adv_sh_raw={adv!r} shares={shares} volume_cap={cap}"
     )
     if want is not None:
         detail += f" risk_shares={want}"
@@ -1245,12 +1362,11 @@ def _fill_short(
         state.counters["position_capped"] += 1
         _engine_event(pf, d, pe.sid, r["ticker"], "position_capped",
                       f"max_position={plan.max_position!r} {detail}")  # fmt: skip
-    for e in evs:
-        _engine_event(pf, d, pe.sid, r["ticker"], e, detail)
+    _size_events(state, pe, r, d, evs, detail, venue)
     shares = _open_cap(state, pe, r, d, shares, mcap, detail)
     if shares < 1:
         return
-    cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg)
+    cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg, venue)
     fill = costs.fill_price(ref, "sell", cb.total)
     if not fill > 0:
         _engine_event(pf, d, pe.sid, r["ticker"], "too_small", f"sell fill {fill!r} {detail}")
@@ -1295,7 +1411,7 @@ def _fill_short(
     _engine_event(
         pf, d, pe.sid, r["ticker"], "entry",
         f"side=short shares={-shares} fill={fill!r} tier={cb.tier} "
-        f"borrow_rate={pe.borrow_rate!r}",
+        f"borrow_rate={pe.borrow_rate!r}" + (" venue=close" if venue == "close" else ""),
     )  # fmt: skip
 
 
@@ -1789,7 +1905,44 @@ def _prepared_inputs(
     succ: Mapping[str, str],
     uncertain: frozenset[str],
 ) -> Iterator[tuple[SimInputs, Mapping[str, int]]]:
-    """(SimInputs, data counts) per chunk, from `inputs` (D-058) or from store chunks."""
+    """(SimInputs, data counts) per chunk, from `inputs` (D-058) or from store chunks, each
+    with `prior_splits/prior_suspects` = `Store.ca_history` before the first chunk plus the
+    own tables of the earlier chunks of this run (M7 §8: the full applied split table and
+    suspect set up to the chunk's last session)."""
+    prior: tuple[pl.DataFrame, pl.DataFrame] | None = None
+    for sim_inputs, counts in _raw_inputs(
+        store, cfg, start, end, warm, unlock, shash, chunks, inputs, delisted, succ, uncertain
+    ):
+        if not sim_inputs.sessions:
+            yield sim_inputs, counts
+            continue
+        if prior is None:
+            sp, su = store.ca_history(
+                start, end, unlock, shash, before=max(start, sim_inputs.sessions[0])
+            )
+            prior = (sp.cast(SPLITS_SCHEMA), su.cast(SUSPECTS_SCHEMA))  # type: ignore[arg-type]
+        own = _own_history(sim_inputs)
+        lo = sim_inputs.sessions[0]
+        p_sp = prior[0].filter(pl.col("ex_date") < lo)
+        p_su = prior[1].filter(pl.col("session") < lo)
+        yield dataclasses.replace(sim_inputs, prior_splits=p_sp, prior_suspects=p_su), counts
+        prior = (pl.concat([p_sp, own[0]]), pl.concat([p_su, own[1]]))
+
+
+def _raw_inputs(
+    store: Store,
+    cfg: EngineConfig,
+    start: dt.date,
+    end: dt.date,
+    warm: int,
+    unlock: HoldoutUnlock | None,
+    shash: str,
+    chunks: Iterable[Chunk] | None,
+    inputs: InputSource | None,
+    delisted: Mapping[str, dt.date],
+    succ: Mapping[str, str],
+    uncertain: frozenset[str],
+) -> Iterator[tuple[SimInputs, Mapping[str, int]]]:
     if inputs is not None:
         yield from inputs.iter_inputs(
             start, end, warm, unlock, shash,
@@ -1896,6 +2049,8 @@ def run_backtest(
             raise ValueError(f"run_kind {kind!r} not allowed on a holdout period")
         if not spec.touches_holdout and kind.startswith("holdout"):
             raise ValueError(f"run_kind {kind!r} needs a period touching the holdout")
+        kind, admission = admit_run_kind(base, log.list_runs())  # D-069: kind not trusted
+        base = dataclasses.replace(base, run_kind=kind)
         lock = HoldoutLock(log, clock=clock, git_sha=lambda: cv.sha)
         try:
             found = lock.require(spec, shash, base)
@@ -1930,6 +2085,7 @@ def run_backtest(
         notes = _data_notes(strategy)
         if notes:
             metrics["data_notes"] = notes
+        metrics.update(admission)
         if minute is not None:
             metrics["fill_model"] = minute_report(state, minute)
             base = dataclasses.replace(
@@ -1975,8 +2131,9 @@ def run_backtest(
             events=state.events,
             exclusions=dict(sorted(state.exclusions.items())),
             warnings=_warnings(cfg, data_stats),
-            assumptions=[
-                *(short_assumptions(cfg) if plan.short else ()),
+            assumptions=short_assumptions(cfg) if plan.short else (),
+            general_assumptions=[
+                *execution.assumptions(plan.schedule, cfg),
                 *_data_note_assumptions(notes),
             ],
         )

@@ -196,6 +196,10 @@ def test_window_semantics_and_null_vs_zero(tmp_path: Path) -> None:
         # before the first calendar session: before every window
         {**base, "accession": "0", "sid": "A", "side": "buy", "value": 1e9,
          "owner_ciks": ["o9"], "available_session": CAL[0] - dt.timedelta(days=3)},
+        # a later event (another sid) so the table's coverage (data_end, D-069 M-3) spans
+        # every key below
+        {**base, "accession": "9", "sid": "C", "side": "sell", "value": 1.0,
+         "owner_ciks": ["o7"], "available_session": CAL[60]},
     ]  # fmt: skip
     ie = pl.DataFrame(rows)
     ie = ie.select([pl.col(c).cast(t) if c in ie.columns else pl.lit(None, t).alias(c)

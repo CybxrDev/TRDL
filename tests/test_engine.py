@@ -740,16 +740,19 @@ def test_holdout_with_unlock_one_ok_run_and_d022_checks(settings: Settings) -> N
     assert res.run.holdout_unlock_id is not None and res.run.counts_as_trial is False
     with pytest.raises(HoldoutError, match="already has an ok holdout run"):
         run_backtest(strat, "holdout", CFG, settings, code_version=clean)
-    base = run_backtest(strat, "holdout", CFG, settings, code_version=clean,
-                        run_kind="holdout_baseline")  # fmt: skip
-    assert base.run.status == "ok"
+    # D-069 (M-1): the unlock admits exactly one strategy run; no other kind (baseline,
+    # holdout_baseline) re-runs the unlocked strategy on the holdout
+    for kind in ("holdout_baseline", "baseline"):
+        with pytest.raises(ValueError, match="not allowed on a holdout period"):
+            run_backtest(strat, "holdout", CFG, settings, code_version=clean, run_kind=kind)
     statuses = [(r.status, r.run_kind) for r in log.list_runs()]
     assert statuses == [
         ("refused_holdout", "holdout"),
         ("refused_holdout", "holdout"),
         ("ok", "holdout"),
         ("refused_holdout", "holdout"),
-        ("ok", "holdout_baseline"),
+        ("error", "holdout_baseline"),
+        ("error", "baseline"),
     ]
 
 

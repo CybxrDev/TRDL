@@ -78,17 +78,23 @@ def research_eval(
     verdict: str,
     eval_id: str,
     params: dict[str, str] | None = None,
+    sharpe_daily: float | None = 0.5,
 ) -> str:
-    """A research `evals` row + verified report.json from a real research-period run."""
+    """A research `evals` row + verified report.json from a real research-period run.
+    `sharpe_daily` (not None) plants the per-session Sharpe / skew / kurt the freeze-time C3
+    re-check (D-069 B-1) reads; 0.5 passes it comfortably at small N_raw."""
     ev = Evaluator(rule, settings, EngineConfig(), eval_id=eval_id, code_version=clean)
     out = ev.run(params or {}, (m.d(START), R_END))
+    metrics = out.metrics.to_dict()
+    if sharpe_daily is not None:
+        metrics = {**metrics, "sharpe_daily": sharpe_daily, "skew": 0.0, "kurt": 3.0}
     rep = plain(
         {
             "eval_id": eval_id,
             "eval_kind": "research",
             "strategy_hash": out.strategy_hash,
             "research": {"start": out.period.start, "end": out.period.end},
-            "metrics": out.metrics.to_dict(),
+            "metrics": metrics,
             "engine_config": ev.cfg.to_dict(),
             "verdict": {
                 "verdict": verdict,
@@ -212,6 +218,63 @@ def test_engine_config_round_trip() -> None:
         engine_config_from_dict({**d, "bogus": 1})
 
 
+def _dummy_trials(log: RunLog, n: int, seed: int = 3) -> None:
+    """`n` counted `ok` trials (distinct hashes) with spread per-session Sharpes (sd 0.1)."""
+    import numpy as np
+
+    from trdl.safeguards.runlog import RunInput
+
+    t0 = dt.datetime(2026, 1, 2, tzinfo=dt.UTC)
+    for i, sr in enumerate(np.random.default_rng(seed).normal(0.0, 0.1, n)):
+        log.append_run(
+            RunInput(
+                started_at_utc=t0, finished_at_utc=t0, status="ok", research_family="search",
+                strategy_name="s", strategy_hash=f"{i + 1:064x}", rule_text="r",
+                params_json=canonical_json({"i": i}), engine_config_json=canonical_json({}),
+                period_name="dev", code_git_sha=SHA, code_dirty=False,
+                results_hash=f"{i + 1:064x}", n_trades=10,
+                metrics_json=canonical_json({"sharpe_daily": float(sr)}),
+            )
+        )  # fmt: skip
+
+
+def test_b1_freeze_rechecks_c3_at_current_trial_count(settings: Settings, world) -> None:
+    """D-069 B-1: a PROMISING eval made at small N_raw cannot be frozen after the search
+    grew; --force-reason does not override C3."""
+    from trdl.eval.holdout_flow import recheck_c3, research_report
+
+    m, rule, log = world
+    h = research_eval(settings, log, m, rule, "PROMISING", "ev-early", sharpe_daily=0.3)
+    rep = research_report(log, log.get_eval("ev-early"))
+    assert recheck_c3(log.list_runs(), rep).dsr >= 0.95  # passes at N_raw = 1
+    _dummy_trials(log, 200)
+    kw = {"runlog": log, "code_version": clean}
+    with pytest.raises(FreezeError, match="C3 re-checked at freeze"):
+        freeze(rule, settings, "ev-early", **kw)
+    with pytest.raises(FreezeError, match="C3"):
+        freeze(rule, settings, "ev-early", force_reason="I insist", **kw)
+    assert not frozen_path(settings, h).exists()
+
+
+def test_b1_frozen_record_carries_both_dsrs_and_old_files_still_load(
+    settings: Settings, world
+) -> None:
+    m, rule, log = world
+    h = research_eval(settings, log, m, rule, "PROMISING", "ev-ok")
+    fr, path = freeze(rule, settings, "ev-ok", runlog=log, code_version=clean)
+    assert fr.dsr_at_freeze is not None and fr.dsr_at_freeze >= 0.95
+    assert json.loads(path.read_bytes())["dsr_at_freeze"] == fr.dsr_at_freeze
+    # a record frozen before the fix (no dsr fields) keeps its content hash and loads
+    old = dataclasses.replace(fr, dsr_at_eval=None, dsr_at_freeze=None)
+    assert "dsr_at_freeze" not in old.body()
+    os.chmod(path, 0o644)
+    path.unlink()
+    from trdl.eval.holdout_flow import write_frozen
+
+    write_frozen(settings, old)
+    assert load_frozen(settings, h) == old
+
+
 # --------------------------------------------------------------------------- unlock
 
 
@@ -309,6 +372,34 @@ def test_second_attempt_refused_even_without_eval_row(settings: Settings, world)
     run_holdout(settings, h, runlog=log, code_version=clean, seeds=5)  # not written
     with pytest.raises(HoldoutError, match="already has an ok holdout run"):
         run_holdout(settings, h, runlog=log, code_version=clean)
+
+
+def test_m5_consumed_holdout_reported_incomplete_not_not_run(
+    settings: Settings, world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D-069 M-5: the strategy run succeeds, the baselines raise ⇒ `eval final` must say
+    "holdout run done, baselines failed" (INCOMPLETE), never "not run"."""
+    from trdl.eval import baselines
+
+    _, _, log = world
+    h = _frozen_unlocked(settings, world)
+
+    def boom(*_a, **_k):
+        raise MemoryError("baselines OOM")
+
+    monkeypatch.setattr(baselines, "run_baselines", boom)
+    with pytest.raises(MemoryError):
+        run_holdout(settings, h, runlog=log, code_version=clean, seeds=5)
+    ho = [r for r in log.list_runs() if r.run_kind == "holdout" and r.status == "ok"]
+    assert len(ho) == 1
+    out, cands = final_report(settings, [h], runlog=log)
+    md = (out / "final.md").read_text()
+    assert "Holdout verdict: not run" not in md
+    assert "Holdout verdict: INCOMPLETE" in md and "baselines" in md and ho[0].run_id in md
+    assert cands[0].holdout_status == "INCOMPLETE"
+    summ = json.loads((out / "final.json").read_text())
+    assert summ["candidates"][0]["holdout_verdict"] == "INCOMPLETE"
+    assert summ["candidates"][0]["holdout_run_ids"] == [ho[0].run_id]
 
 
 # --------------------------------------------------------------------------- verdict

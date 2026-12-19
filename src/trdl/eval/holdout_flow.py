@@ -9,6 +9,10 @@ Invariants.
   whose sha256 must match the row). Verdict `PROMISING` freezes; `PENDING` is always refused
   (D-065: the D-059 minute check is missing); any other verdict only with `force_reason`,
   which is recorded and shown in the final report as "frozen despite verdict X".
+  Whatever the verdict, C3 is re-checked at freeze time (`recheck_c3`, D-069 B-1): the
+  report's DSR is recomputed against the CURRENT global `N_raw` and same-sample V[SR]; below
+  `c3_min_dsr` (≥ 0.95) the freeze is refused and `force_reason` does not override it. Both
+  DSRs (at eval, at freeze) are recorded (`dsr_at_eval`, `dsr_at_freeze`).
   The frozen record (`data/frozen/<strategy_hash>.json`) carries the rule source, canonical
   form, param overrides and resolved params, engine config, rule body hash, code git sha,
   eval id, verdict, criteria and the global trial count at freeze time, plus
@@ -34,6 +38,9 @@ Invariants.
   H2 (`(Sharpe_R − Sharpe_H) / σ_ann(SR_H) < 1.645`) and H3 (holdout Sharpe percentile vs
   `random_select` ≥ 75 % with ≥ 200 seeds) all pass; a missing input fails. Holdout results
   never feed back into the research criteria (the final report says so).
+* **Consumed but incomplete** (D-069 M-5): an `ok` holdout strategy run under the unlock with
+  no holdout `evals` row (baselines failed, process died) is reported as `INCOMPLETE`
+  ("holdout run done, baselines failed"), never as "not run".
 * **Final report** (`final_report`): per candidate the research verdict and R evidence, the
   holdout results and verdict, trial count at freeze time, the unlock row and git shas; across
   candidates Holm and Bonferroni adjusted one-sided p-values of Sharpe(R) > 0 (§6, on R).
@@ -77,12 +84,16 @@ FROZEN_VERSION = 1
 HOLDOUT_EVAL_KIND = "holdout"
 RESEARCH_EVAL_KIND = "research"
 CONFIRMED, FAILED_HOLDOUT = "CONFIRMED", "FAILED_HOLDOUT"
+INCOMPLETE = "INCOMPLETE"  # holdout run consumed, evaluation (baselines / evals row) missing
 FINAL_FILE = "final.md"
 NO_FEEDBACK = (
     "Holdout results never feed back into criteria tuning or rule changes: any change to the "
     "rule, its params, the engine config or the thresholds is a new strategy that needs a new "
     "research evaluation and cannot be evaluated on this holdout again (D-006, D-022)."
 )
+
+
+_OPTIONAL_FIELDS = ("dsr_at_eval", "dsr_at_freeze")
 
 
 class FreezeError(Exception):
@@ -159,9 +170,17 @@ class FrozenRule:
     force_reason: str | None
     n_trials_raw_eval: int | None
     n_trials_raw_at_freeze: int
+    # D-069 B-1: C3 re-checked at freeze time (None in files frozen before the fix; such
+    # None fields are omitted from the body so their content hash is unchanged)
+    dsr_at_eval: float | None = None
+    dsr_at_freeze: float | None = None
 
     def body(self) -> dict[str, Any]:
-        return json.loads(canonical_json(dataclasses.asdict(self)))
+        d = dataclasses.asdict(self)
+        for k in _OPTIONAL_FIELDS:
+            if d[k] is None:
+                del d[k]
+        return json.loads(canonical_json(d))
 
     @property
     def content_sha256(self) -> str:
@@ -303,6 +322,8 @@ def freeze(
         )
     if frozen_path(settings, shash).exists():
         raise FreezeError(f"already frozen: {frozen_path(settings, shash)}")
+    runs = log.list_runs()
+    c3 = recheck_c3(runs, rep)
     fr = FrozenRule(
         version=FROZEN_VERSION,
         strategy_hash=shash,
@@ -321,9 +342,45 @@ def freeze(
         criteria=rep.get("verdict", {}).get("criteria", {}),
         force_reason=reason if row.verdict != PROMISING else None,
         n_trials_raw_eval=row.n_trials_raw,
-        n_trials_raw_at_freeze=len(counted_trials(log.list_runs())),
+        n_trials_raw_at_freeze=len(counted_trials(runs)),
+        dsr_at_eval=_finite((rep.get("trials") or {}).get("dsr")),
+        dsr_at_freeze=c3.dsr,
     )
     return fr, write_frozen(settings, fr)
+
+
+def _finite(x: Any) -> float | None:
+    ok = isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x)
+    return float(x) if ok else None
+
+
+def recheck_c3(runs: Sequence[Any], rep: Mapping[str, Any]) -> Any:
+    """D-069 B-1: re-evaluate C3 (DSR ≥ `c3_min_dsr`, default 0.95) of a research report
+    against the trial registry as it is now (global `N_raw`, robust same-sample V[SR]).
+    Raises `FreezeError` when it fails or cannot be computed; `--force-reason` does NOT
+    override it. Returns the `trials.CurrentDSR`."""
+    from trdl.eval.trials import current_dsr
+    from trdl.eval.verdict import VerdictCriteria
+
+    crit = (rep.get("verdict") or {}).get("criteria") or {}
+    thr = max(float(crit.get("c3_min_dsr", VerdictCriteria().c3_min_dsr)),
+              VerdictCriteria().c3_min_dsr)  # fmt: skip
+    metrics = rep.get("metrics") or {}
+    research = rep.get("research") or {}
+    try:
+        r_start = dt.date.fromisoformat(str(research["start"]))
+        r_end = dt.date.fromisoformat(str(research["end"]))
+    except (KeyError, ValueError):
+        raise FreezeError("research report has no research period; cannot re-check C3") from None
+    t_sessions = (rep.get("trials") or {}).get("t_sessions") or metrics.get("T") or 2
+    cur = current_dsr(runs, metrics, r_start, r_end, int(t_sessions))
+    if cur.dsr is None or cur.dsr < thr:
+        raise FreezeError(
+            f"C3 re-checked at freeze: DSR {fmt(cur.dsr, 3)} < {thr} with the current global "
+            f"N_raw {cur.n_raw} (D-069 B-1: the bar rises with every trial; --force-reason does "
+            "not override C3)"
+        )
+    return cur
 
 
 # --------------------------------------------------------------------------- unlock
@@ -666,6 +723,15 @@ class Candidate:
     holdout_eval: EvalRecord | None
     holdout: Mapping[str, Any] | None  # holdout report.json
     p_value_r: float | None  # one-sided p of Sharpe(R) > 0 (§6: 1 − PSR(0))
+    # D-069 M-5: ok `holdout` strategy run(s) under the unlock (the holdout is consumed even
+    # when the evaluation — baselines, evals row — never completed)
+    holdout_run_ids: tuple[str, ...] = ()
+
+    @property
+    def holdout_status(self) -> str:
+        if self.holdout is not None:
+            return str((self.holdout.get("verdict") or {}).get("verdict"))
+        return INCOMPLETE if self.holdout_run_ids else "not run"
 
 
 def _p_value_r(metrics: Mapping[str, Any]) -> float | None:
@@ -695,7 +761,17 @@ def load_candidate(settings: Settings, log: RunLog, strategy_hash: str) -> Candi
     hrow = ho[0] if ho else None
     hrep = research_report(log, hrow) if hrow is not None else None
     u = HoldoutLock(log).get(strategy_hash)
-    return Candidate(fr, research, u, hrow, hrep, _p_value_r(research.get("metrics") or {}))
+    runs = (
+        tuple(
+            r.run_id
+            for r in log.list_runs()
+            if (r.status, r.run_kind, r.holdout_unlock_id) == ("ok", "holdout", u.unlock_id)
+        )
+        if u is not None
+        else ()
+    )
+    return Candidate(fr, research, u, hrow, hrep, _p_value_r(research.get("metrics") or {}),
+                     runs)  # fmt: skip
 
 
 def multiple_testing(cands: Sequence[Candidate]) -> list[dict[str, Any]]:
@@ -744,6 +820,13 @@ def _candidate_md(c: Candidate) -> list[str]:
     if c.holdout is not None:
         one = (c.holdout.get("verdict") or {}).get("one_line")
         lines += [f"**Holdout verdict: {one}**", ""]
+    elif c.holdout_run_ids:
+        lines += [
+            f"**Holdout verdict: {INCOMPLETE}** — holdout run done "
+            f"({', '.join(f'`{r}`' for r in c.holdout_run_ids)}), baselines / evaluation "
+            "failed; the holdout is consumed and cannot be re-run (D-022, D-069 M-5)",
+            "",
+        ]
     else:
         lines += ["**Holdout verdict: not run**", ""]
     lines += [
@@ -759,7 +842,8 @@ def _candidate_md(c: Candidate) -> list[str]:
         f"- frozen at {fr.frozen_at_utc}, code git sha `{fr.code_git_sha}`, "
         f"frozen content sha256 `{fr.content_sha256}`",
         f"- trial count (N_raw, global, D-023): at research eval {fr.n_trials_raw_eval}, "
-        f"at freeze {fr.n_trials_raw_at_freeze}",
+        f"at freeze {fr.n_trials_raw_at_freeze}; DSR at research eval {_num(fr.dsr_at_eval)}, "
+        f"re-checked at freeze {_num(fr.dsr_at_freeze)} (D-069 B-1)",
     ]
     if c.unlock is not None:
         u = c.unlock
@@ -813,7 +897,9 @@ def _candidate_md(c: Candidate) -> list[str]:
         lines += [
             "",
             "Not run on the holdout: cost ×2 / delisting variants (their engine configs change "
-            "the strategy hash, which has no unlock).",
+            "the strategy hash, which has no unlock). H2's σ is "
+            "the holdout Sharpe's standard error only (spec §10); it ignores the research "
+            "Sharpe's own sampling error, so H2 is stricter than its 1.645 label suggests.",
             "",
         ]
     return lines
@@ -882,7 +968,10 @@ def final_report(
                 "research_eval_id": c.frozen.eval_id,
                 "research_verdict": c.frozen.verdict,
                 "holdout_eval_id": c.holdout_eval.eval_id if c.holdout_eval else None,
-                "holdout_verdict": c.holdout_eval.verdict if c.holdout_eval else None,
+                "holdout_verdict": c.holdout_eval.verdict
+                if c.holdout_eval
+                else (INCOMPLETE if c.holdout_run_ids else None),
+                "holdout_run_ids": list(c.holdout_run_ids),
             }
             for c in cands
         ],
@@ -897,6 +986,7 @@ def final_report(
 __all__ = [
     "CONFIRMED",
     "FAILED_HOLDOUT",
+    "INCOMPLETE",
     "Candidate",
     "FreezeError",
     "FrozenError",
@@ -913,6 +1003,7 @@ __all__ = [
     "load_candidate",
     "load_frozen",
     "multiple_testing",
+    "recheck_c3",
     "render_final",
     "run_holdout",
     "unlock",

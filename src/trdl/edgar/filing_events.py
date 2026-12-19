@@ -45,6 +45,7 @@ from trdl.config import Settings
 from trdl.data.ingest import parquet_bytes
 from trdl.data.paths import DataPaths, atomic_write_bytes, read_manifest, update_manifest
 from trdl.edgar.cikmap import DEFAULT_EVENT_TYPES, map_events
+from trdl.edgar.coverage import iso_data_end
 from trdl.edgar.submissions import MIN_FILING_DATE, availability_calendar
 from trdl.edgar.timing import TimingConfig, available_sessions, xnys_close_times
 from trdl.hashing import sha256_bytes
@@ -424,6 +425,7 @@ def write_filing_events(
         "unverified_delay_h": UNVERIFIED_DELAY_H,
         "verified_accessions": report["verified_accessions"],
         "events_by_form": counts["events_by_form"],
+        "data_end": iso_data_end(ev),  # D-069 M-3: coverage end (edgar.coverage)
     }
     update_manifest(paths, settings, updates, builder="edgar_filing_events", build_info=summary)
     return report

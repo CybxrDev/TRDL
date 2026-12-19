@@ -14,6 +14,12 @@ Invariants
   mapping at t (`cik_sid.parquet`, event types), 0 when mapped and no events (§7).
 - `available_session` before the first data session (warm-up filings) lies before every
   window.
+- Coverage (D-069 M-3, `edgar.coverage`): for a key session after its table's `data_end`
+  every flag and value is null (unknown), never 0 / false. (The DSL compiler still reads a
+  null flag as false; values stay null.)
+- `sic` / `sic_basis`: the §2.1 as-of rule (`edgar.sic.sic_asof`) over
+  `sic_history.parquet` and today's `companies.sic`, keyed by the sid's point-in-time CIK at t.
+  `hindsight` SIC values are null unless `hindsight_ok` (D-069 M-6).
 """
 
 from __future__ import annotations
@@ -29,11 +35,13 @@ from trdl.config import Settings
 from trdl.data.paths import DataPaths
 from trdl.dsl.indicators.events import (
     KINDS,
+    SIC_KINDS,
     VALUE_KINDS,
     EventCalendar,
     EventDataUnavailable,
     event_kind,
     lookback,
+    sic_output,
 )
 from trdl.edgar.cikmap import DEFAULT_EVENT_TYPES
 
@@ -70,6 +78,8 @@ class EdgarEventProvider:
         self._insider = _year_files(self.edgar_dir / "insider_events")
         self._types = sorted(set(event_types))
         self._cik_sid_path = self.edgar_dir / "cik_sid.parquet"
+        self._data_end: dict[str, Any] = {}
+        self._sic_tables: tuple[pl.DataFrame, pl.DataFrame] | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings, **kw: Any) -> EdgarEventProvider:
@@ -138,16 +148,38 @@ class EdgarEventProvider:
         if kind not in KINDS:
             raise ValueError(f"unknown event kind {kind!r}; expected one of {KINDS}")
         ev = self._core.place(self._scan(kind, args, keys))
-        return self._core.flags(kind, args, ev, keys)
+        return self._covered(self._core.flags(kind, args, ev, keys), kind, args, keys)
 
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        if kind in SIC_KINDS:
+            return self._sic(kind, args, keys)
         if kind in FUNDAMENTAL_KINDS:
             return self._fundamental(kind, args, keys)
         if kind not in VALUE_KINDS:
             raise ValueError(f"unknown event value kind {kind!r}; expected one of {VALUE_KINDS}")
         ev = self._core.place(self._scan(kind, args, keys))
         mapped = self._mapped(keys) if kind in ("insider_value", "insider_count") else None
-        return self._core.values(kind, args, ev, keys, mapped)
+        return self._covered(self._core.values(kind, args, ev, keys, mapped), kind, args, keys)
+
+    # ---- coverage (D-069 M-3)
+    def data_end(self, table: str) -> dt.date | None:
+        """`edgar.coverage.data_end` of `table`, computed once per provider."""
+        from trdl.edgar.coverage import data_end
+
+        if table not in self._data_end:
+            self._data_end[table] = data_end(self.edgar_dir, table)
+        return self._data_end[table]  # type: ignore[no-any-return]
+
+    def _covered(
+        self, out: pl.Series, kind: str, args: Mapping[str, Any], keys: pl.DataFrame
+    ) -> pl.Series:
+        from trdl.edgar.coverage import null_after
+
+        if kind in FUNDAMENTAL_KINDS:
+            table = "xbrl_values"
+        else:
+            table = "filing_events" if event_kind(kind, args) == "filed" else "insider_events"
+        return null_after(out, keys, self.data_end(table))
 
     # ---- XBRL fundamentals
     def _fundamental(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
@@ -177,7 +209,53 @@ class EdgarEventProvider:
             )
             .collect()
         )  # fmt: skip
-        return xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
+        out = xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
+        return self._covered(out, kind, args, keys)
+
+    # ---- SIC
+    def _load_sic(self) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """(`sic_history` rows, `companies` `cik, sic`), read once; a missing table is empty
+        (no FSDS ⇒ every known SIC is `hindsight`). Neither present ⇒ `EventDataUnavailable`."""
+        if self._sic_tables is None:
+            hp, cp = self.edgar_dir / "sic_history.parquet", self.edgar_dir / "companies.parquet"
+            if not hp.is_file() and not cp.is_file():
+                raise EventDataUnavailable(
+                    "sic needs edgar/sic_history.parquet or edgar/companies.parquet "
+                    "(run `trdl edgar ingest --what sic`)"
+                )
+            hist = (
+                pl.read_parquet(
+                    hp, columns=["cik", "sic", "adsh", "available_session", "acceptance_et"]
+                )  # fmt: skip
+                if hp.is_file()
+                else pl.DataFrame(
+                    schema={"cik": pl.String, "sic": pl.Int32, "available_session": pl.Date}
+                )
+            )
+            comp = (
+                pl.read_parquet(cp, columns=["cik", "sic"])
+                if cp.is_file()
+                else pl.DataFrame(schema={"cik": pl.String, "sic": pl.String})
+            )
+            self._sic_tables = (hist, comp)
+        return self._sic_tables
+
+    def _sic(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        from trdl.edgar.sic import sic_asof
+
+        hist, comp = self._load_sic()
+        k = keys.select(pl.col("sid").cast(pl.String), pl.col("session").cast(pl.Date))
+        if k.height == 0:
+            resolved = pl.DataFrame(schema={"sic": pl.Int32, "basis": pl.String})
+            return sic_output(kind, args, resolved)
+        cik_of = self._cik_at(k)
+        kc = (
+            k.with_row_index("_row")
+            .join(cik_of, on="_row", how="left")
+            .sort("_row")
+            .select("session", "cik")
+        )
+        return sic_output(kind, args, sic_asof(hist, comp, kc))
 
     def _cik_at(self, keys: pl.DataFrame) -> pl.DataFrame:
         """`_row, cik`: the sid's point-in-time CIK at the key session (event types only;

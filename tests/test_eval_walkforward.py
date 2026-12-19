@@ -237,8 +237,17 @@ def test_anchored_mode_and_wf_is_kind_not_counted(settings: Settings, mkt) -> No
         (D(2021, 12, 1), D(2023, 12, 31)),
     ]
     runs = RunLog.from_settings(settings).list_runs()
-    assert sorted({r.run_kind for r in runs}) == ["wf_is", "wf_oos", "wf_summary"]
-    assert [r.run_kind for r in runs if r.counts_as_trial] == ["wf_summary"]
+    # D-069 (M-2): `wf_is` needs a counted parent run with the same rule + params; the first
+    # fold's IS points have none, so they are logged as counted `sweep`s; the second fold's
+    # repeat the same param points and stay uncounted `wf_is`.
+    assert sorted({r.run_kind for r in runs}) == ["sweep", "wf_is", "wf_oos", "wf_summary"]
+    n_points = sum(r.run_kind == "sweep" for r in runs)
+    assert n_points == sum(r.run_kind == "wf_is" for r in runs) > 0
+    assert {r.run_kind for r in runs if r.counts_as_trial} == {"sweep", "wf_summary"}
+    assert all(
+        json.loads(r.metrics_json)["run_kind_admission"]["requested"] == "wf_is"
+        for r in runs if r.run_kind == "sweep"
+    )  # fmt: skip
     # the mode is part of the wf config hashed into the wf_summary strategy hash
     assert json.loads(res.summary_run.engine_config_json)["mode"] == "anchored"
 
@@ -296,7 +305,9 @@ def test_no_eligible_point_gives_cash_fold(settings: Settings, mkt) -> None:
 def test_fixed_params_rule_runs_oos_only(settings: Settings, mkt) -> None:
     res = walk_forward(_ev(settings, FIXED), _cfg())
     kinds = sorted(r.run_kind for r in RunLog.from_settings(settings).list_runs())
-    assert kinds == ["wf_oos", "wf_oos", "wf_summary"]
+    # D-069 (M-2): the first OOS run has no counted parent (no IS points) => a counted
+    # `backtest`; the second has it as parent (same rule, params, config) => `wf_oos`
+    assert kinds == ["backtest", "wf_oos", "wf_summary"]
     assert all(f.chosen == {} and f.is_sharpe is None for f in res.folds)
     assert res.grid == {} and res.wf_efficiency is None and res.param_changes == {}
 

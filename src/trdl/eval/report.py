@@ -83,6 +83,8 @@ def report_dict(fe: FullEval) -> dict[str, Any]:
                 "n_eff": t.n_eff,
                 "var_sr": t.var_sr,
                 "var_floored": t.var_floored,
+                "var_n_period": t.var_n_period,  # D-069 M-7
+                "var_fallback": t.var_fallback,
                 "t_sessions": t.t_sessions,
                 "sr0_ann": t.sr0_ann,
                 "var_sr_raw": t.var_sr_raw,
@@ -199,7 +201,13 @@ def render_markdown(fe: FullEval) -> str:
         f"{_n(fe.trials.n_eff.value)}; DSR(N_raw) {_n(fe.dsr, 3)}, DSR(N_eff) "
         f"{_n(fe.dsr_neff, 3)} (informational); SR0 hurdle {_n(fe.trials.sr0_ann)} ann. "
         "(robust V[SR], D-063; "
-        f"raw-variance hurdle {_n(fe.trials.sr0_raw_ann)}, DSR {_n(fe.dsr_raw, 3)})",
+        f"raw-variance hurdle {_n(fe.trials.sr0_raw_ann)}, DSR {_n(fe.dsr_raw, 3)}); V[SR] "
+        f"from {fe.trials.var_n_period} trials on R"
+        + (
+            " — **fallback: fewer than 5, all periods used** (D-069 M-7)"
+            if fe.trials.var_fallback
+            else ""
+        ),
         "- stage-1 screen (D-065, dev only): "
         + (
             f"**{fe.screen['one_line']}** (`{fe.screen['screen_id']}`, dev Sharpe "

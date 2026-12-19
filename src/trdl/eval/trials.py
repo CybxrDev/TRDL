@@ -15,6 +15,10 @@ Invariants:
   (T = sessions of the sample being judged; R for `trials status`). Cost-killed or broken
   trials (SR far from the bulk) barely move it. The spec-§5 sample variance (ddof=1, same floor)
   is still reported as `var_sr_raw` / `sr0_raw`. Fewer than 2 trials with a Sharpe => floor.
+- `V[SR]` uses one common sample (D-069 M-7): per trial hash its latest counted run whose
+  period is exactly the sample being judged (`r_start..r_end`). With fewer than
+  `MIN_PERIOD_TRIALS` such trials it falls back to every trial's latest counted run (any
+  period) and flags it (`var_fallback`). `N_raw` is never affected.
 - Units: every SR here is per-session; `sharpe_daily_of` converts the M1 annualised field
   (`/√252`); `*_ann` fields are `× √252`.
 - `N_eff` is informational only (the verdict uses `N_raw`): participation ratio
@@ -40,6 +44,7 @@ from trdl.safeguards.runlog import RunRecord
 
 ANN = 252
 MIN_COMMON_SESSIONS = 250
+MIN_PERIOD_TRIALS = 5  # D-069 M-7: below this, V[SR] falls back to all periods (flagged)
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,8 @@ class TrialStatus:
     var_raw_floored: bool = True
     sr0_raw: float = 0.0
     sr0_raw_ann: float = 0.0
+    var_n_period: int = 0  # trials with a counted run on exactly the judged sample (M-7)
+    var_fallback: bool = True  # V[SR] used trials from any period (< MIN_PERIOD_TRIALS)
 
 
 def sharpe_daily_of(metrics_json: str | None) -> float | None:
@@ -123,6 +130,33 @@ def counted_trials(runs: Iterable[RunRecord]) -> list[Trial]:
         )
         for h, r in sorted(latest.items())
     ]
+
+
+def period_sharpes(
+    runs: Iterable[RunRecord], start: dt.date, end: dt.date
+) -> dict[str, float | None]:
+    """Per-session Sharpe of each trial hash's latest `ok` counted run on exactly
+    `start..end` (D-069 M-7)."""
+    latest: dict[str, RunRecord] = {}
+    for r in runs:
+        if r.status != "ok" or not r.counts_as_trial:
+            continue
+        if (r.start_date, r.end_date) != (start, end):
+            continue
+        cur = latest.get(r.strategy_hash)
+        if cur is None or r.seq > cur.seq:
+            latest[r.strategy_hash] = r
+    return {h: sharpe_daily_of(r.metrics_json) for h, r in sorted(latest.items())}
+
+
+def var_sharpes(
+    runs: Sequence[RunRecord], trials: Sequence[Trial], start: dt.date, end: dt.date
+) -> tuple[list[float], int, bool]:
+    """`(sharpes for V[SR], n trials on the sample, fallback)` (module doc, M-7)."""
+    on = period_sharpes(runs, start, end)
+    if len(on) >= MIN_PERIOD_TRIALS:
+        return [v for v in on.values() if v is not None], len(on), False
+    return [t.sharpe_daily for t in trials if t.sharpe_daily is not None], len(on), True
 
 
 def var_sr(sharpes: Sequence[float], t_sessions: int) -> tuple[float, float, bool]:
@@ -238,11 +272,13 @@ def trial_status(
     t_sessions: int,
 ) -> TrialStatus:
     """Everything `trdl trials status` prints. `t_sessions` = sessions of R."""
+    runs = list(runs)
     trials = counted_trials(runs)
     by_family: dict[str, int] = {}
     for t in trials:
         by_family[t.research_family] = by_family.get(t.research_family, 0) + 1
-    sharpes = [t.sharpe_daily for t in trials if t.sharpe_daily is not None]
+    n_sharpe = sum(t.sharpe_daily is not None for t in trials)
+    sharpes, n_period, fallback = var_sharpes(runs, trials, r_start, r_end)
     v, floor, floored = var_sr_robust(sharpes, t_sessions)
     v_raw, _, raw_floored = var_sr(sharpes, t_sessions)
     sr0_raw = expected_max_sr(max(len(trials), 1), v_raw)
@@ -255,7 +291,7 @@ def trial_status(
         var_sr=v,
         var_floor=floor,
         var_floored=floored,
-        n_sharpe_missing=len(trials) - len(sharpes),
+        n_sharpe_missing=len(trials) - n_sharpe,
         n_eff=n_eff(rets),
         n_equity_missing=missing,
         sr0=sr0,
@@ -264,10 +300,54 @@ def trial_status(
         var_raw_floored=raw_floored,
         sr0_raw=sr0_raw,
         sr0_raw_ann=sr0_raw * math.sqrt(ANN),
+        var_n_period=n_period,
+        var_fallback=fallback,
     )
 
 
 DSR_TARGET = 0.95
+
+
+@dataclass(frozen=True)
+class CurrentDSR:
+    """DSR of one R result re-evaluated against the trial registry as it is NOW (B-1)."""
+
+    dsr: float | None
+    n_raw: int
+    var_sr: float
+    var_n_period: int
+    var_fallback: bool
+
+
+def current_dsr(
+    runs: Iterable[RunRecord],
+    metrics: Mapping[str, object],
+    r_start: dt.date,
+    r_end: dt.date,
+    t_sessions: int,
+) -> CurrentDSR:
+    """DSR of `metrics` (`sharpe_daily, T, skew, kurt` of a research report) with the current
+    GLOBAL `N_raw` and robust, same-sample `V[SR]` (D-063, D-069 M-7). `dsr` is None when a
+    metric is missing or the DSR is undefined. Reads no equity files."""
+    from trdl.eval import stats as st
+
+    runs = list(runs)
+    trials = counted_trials(runs)
+    sharpes, n_period, fallback = var_sharpes(runs, trials, r_start, r_end)
+    v, _, _ = var_sr_robust(sharpes, max(int(t_sessions), 1))
+    sr, t, sk, ku = (metrics.get(k) for k in ("sharpe_daily", "T", "skew", "kurt"))
+    value: float | None = None
+    nums = (sr, t, sk, ku)
+    if all(isinstance(x, int | float) and not isinstance(x, bool) for x in nums) and all(
+        math.isfinite(float(x))
+        for x in nums  # type: ignore[arg-type]
+    ):
+        try:
+            value = st.dsr(float(sr), int(t), float(sk), float(ku),  # type: ignore[arg-type]
+                           max(len(trials), 1), v)  # fmt: skip
+        except ValueError:
+            value = None
+    return CurrentDSR(value, len(trials), v, n_period, fallback)
 
 
 def sharpe_hurdle_for_dsr(

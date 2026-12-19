@@ -25,7 +25,10 @@ Invariants.
   eligible point ⇒ the fold's OOS is cash (return 0 every session), flagged `cash`.
 * **Trials** (D-023/D-037 strict): every IS grid point is logged as `run_kind="sweep"` by
   default (a counted trial per distinct param point, deduplicated by strategy hash across
-  folds); `count_is_trials=False` logs them as `wf_is` (spec §5). OOS runs are `wf_oos`; one
+  folds); `count_is_trials=False` asks for `wf_is` (spec §5), but the engine admits `wf_is` /
+  `wf_oos` only with a counted parent run of the same rule + params (D-069 M-2,
+  `safeguards.run_kinds`): a param point never counted before is logged as a `sweep`, an OOS
+  run without one as a `backtest`. OOS runs are `wf_oos`; one
   `wf_summary` row (a counted trial) has `strategy_hash = sha256(rule_body_hash, grid, wf
   config)`. Its run dir holds the concatenated OOS `trades.csv` / `equity.csv` (results_hash
   verifiable by `runs verify --deep`) and `walkforward.csv`.

@@ -104,7 +104,9 @@ def expected_max_sr(n_trials: float, var_sr: float) -> float:
     g = EULER_GAMMA
     z1 = norm.ppf(1.0 - 1.0 / n_trials)
     z2 = norm.ppf(1.0 - 1.0 / (n_trials * math.e))
-    return float(math.sqrt(var_sr) * ((1.0 - g) * z1 + g * z2))
+    # N in (1, ~1.4) (fractional N_eff) gives a negative bracket: clamp at 0 so a "deflated"
+    # Sharpe is never above the undeflated PSR(0).
+    return max(0.0, float(math.sqrt(var_sr) * ((1.0 - g) * z1 + g * z2)))
 
 
 def dsr(sr: float, t: int, skew: float, kurt: float, n_trials: float, var_sr: float) -> float:

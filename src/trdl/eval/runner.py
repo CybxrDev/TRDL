@@ -102,6 +102,7 @@ _NOT_COST = frozenset(
         "costs_enabled",
         "cost_tiers",  # scaled tier by tier below
         "max_participation",
+        "close_participation",  # next-close: volume cap like max_participation
         "stale_exit_sessions",
         "haircut_cash_buyout",
         "haircut_stock_merger",

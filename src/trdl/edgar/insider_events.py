@@ -40,6 +40,7 @@ from trdl.config import Settings
 from trdl.data.ingest import parquet_bytes
 from trdl.data.paths import DataPaths, atomic_write_bytes, read_manifest, update_manifest
 from trdl.edgar.cikmap import DEFAULT_EVENT_TYPES, map_events
+from trdl.edgar.coverage import iso_data_end
 from trdl.edgar.filing_events import (
     delayed_available_sessions,
     extra_path,
@@ -399,7 +400,11 @@ def bars_adv_at(
 ) -> pl.DataFrame:
     """ADV20 at `keys[sid, available_session]` from `bars_raw`, one year at a time (+ a 60-day
     warm-up), sids mapped point-in-time via `ticker_map`; duplicate (sid, session) bars are
-    dropped (both) rather than guessed."""
+    dropped (both) rather than guessed.
+
+    Accepted holdout-read exception: this scans `bars_raw` directly,
+    outside `Store._guard`, including holdout years, only to derive the `value_suspect`
+    attribute of events at their own `available_session`. Never reuse it for signals."""
     tm = ticker_map.select("ticker", "sid", "start", "end").sort("ticker", "start")
     sids = keys["sid"].unique().implode()
     out = []
@@ -509,7 +514,12 @@ def write_insider_events(
     rp = report_path(paths)
     if not (rp.is_file() and rp.read_bytes() == doc):
         atomic_write_bytes(rp, doc, settings)
-    summary = {"events": ev.height, "years": len(years), "timing": timing.to_dict()}
+    summary = {
+        "events": ev.height,
+        "years": len(years),
+        "timing": timing.to_dict(),
+        "data_end": iso_data_end(ev),  # D-069 M-3: coverage end (edgar.coverage)
+    }
     update_manifest(paths, settings, updates, builder="edgar_insider_events", build_info=summary)
     return report
 
