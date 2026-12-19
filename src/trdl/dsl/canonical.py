@@ -20,8 +20,9 @@ Invariants.
   ``net_target: 0%``, ``reweight: no``, ``reweight_band: 20%``) and printed only when set.
   Likewise drops ``sector_key: sic2``, ``hedge_ratio: beta(252)``, ``hedge_band: 2%``,
   ``vol_target ... using 63``, ``execution: next_open``, ``exit_execution`` = ``execution``
-  and ``sic_hindsight: yes``; ``sector_key`` / ``hedge_ratio`` / ``hedge_band`` without their
-  parent key (``max_per_sector`` / ``hedge``) are dropped too (check reports them, E309).
+  and ``sic_hindsight: no`` (D-069 M-6: hindsight SIC is opt-in); ``sector_key`` /
+  ``hedge_ratio`` / ``hedge_band`` without their parent key (``max_per_sector`` / ``hedge``)
+  are dropped too (check reports them, E309).
 * **Printer.** One fixed text per desugared AST (§11): section order of §3, keyed forms only,
   2-space indent, one key per line, minimal parentheses. Fraction literals print as ``%`` and
   sessions as ``<n>d`` because the dimension hint is semantic. A
@@ -238,7 +239,7 @@ def desugar(rule: A.Rule) -> A.Rule:
         tickers=_sorted_names(u.tickers) if u.tickers is not None else None,
         include_uncertain=bool(u.include_uncertain),
         where=where,
-        sic_hindsight=False if u.sic_hindsight is False else None,
+        sic_hindsight=True if u.sic_hindsight else None,
     )
 
     entry = _entry(rule.entry)

@@ -588,7 +588,12 @@ def test_universe_keys_and_portfolio_keys() -> None:
         ("entry: close > 6\n", "E206", 5, 1),
         ("entry_short:\n  rank: x asc\n", "E205", 5, 1),
         ("entyr: x\n", "E202", 5, 1),
-        ("portfolio:\n  max_per_sector: 2\n", "E305", 6, 3),
+        (
+            "portfolio:\n  sector_key: sic4\n",
+            "E309",
+            6,
+            15,
+        ),  # overlay grammar: max_per_sector un-reserved
         ("portfolio:\n  max_postions: 2\n", "E202", 6, 3),
         ("portfolio:\n  rebalance: yearly\n", "E309", 6, 14),
         ("portfolio:\n  max_positions: 2\n  max_positions: 3\n", "E206", 7, 3),

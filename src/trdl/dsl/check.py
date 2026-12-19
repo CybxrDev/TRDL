@@ -533,6 +533,8 @@ class _Checker:
                 self.err(E403, e.span, f"position state '{name}' cannot be windowed, lagged, "
                          "cross-sectional or used inside of()")  # fmt: skip
                 return None, 0
+        if spec.category == "event":  # sic / sic2 / sic3: W104 like event calls
+            self.event_spans.append(e.span)
         return spec.result, spec.warmup({})
 
     def _call(self, e: A.Call, ctx: _Ctx) -> tuple[str | None, int]:

@@ -46,6 +46,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import operator
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -423,11 +424,13 @@ def _text(e: A.Expr) -> str:
 
 
 class _Builder:
-    def __init__(self, dag: _Dag, bench: str, sets: dict[str, Val], of_mode: bool = False):
+    def __init__(self, dag: _Dag, bench: str, sets: dict[str, Val], of_mode: bool = False,
+                 sic_hindsight: bool = False):  # fmt: skip
         self.dag = dag
         self.bench = bench
         self.sets = sets  # "base" / "u" -> mask Val
         self.of_mode = of_mode
+        self.sic_hindsight = sic_hindsight  # `universe: sic_hindsight: yes` (D-069 M-6)
 
     # ------------------------------------------------------------------ helpers
     def _node(self, e: A.Expr, sset: str, kids: list[Val], v: Val, kind: str, *,
@@ -475,6 +478,10 @@ class _Builder:
             raise CompileError(f"unknown identifier {name!r}")
         if spec.category == "state":
             raise CompileError(f"position state {name!r} outside exit.when")
+        if spec.category == "event":  # sic / sic2 / sic3: routed like event calls
+            level = {"sic": 4, "sic3": 3, "sic2": 2}[name]
+            args = {"level": level, "hindsight_ok": self.sic_hindsight}
+            return self._event(e, spec, {}, kind="sic", args=args)
         if name == "session_of_month":
             v = Val(pl.lit(None), F.NUMBER)
             return self._node(e, "", [], v, "calendar",
@@ -617,7 +624,8 @@ class _Builder:
         if group is None:
             group = _OfGroup(ticker, len(self.dag.groups))
             self.dag.groups[ticker] = group
-        inner = _Builder(group.dag, self.bench, {}, of_mode=True).build(bound["expr"], "of")
+        inner = _Builder(group.dag, self.bench, {}, of_mode=True,
+                         sic_hindsight=self.sic_hindsight).build(bound["expr"], "of")  # fmt: skip
         conv = _Conv()
         root = conv.to(inner, RAW, inner.dim) if inner.dim in SPACED else inner.expr
         group.dag.keep |= inner.deps
@@ -627,10 +635,12 @@ class _Builder:
         v = Val(pl.col(col), inner.dim, space, warm=inner.warm)
         return self.dag.add(key, "of", v, group=ticker, conversions=tuple(conv.log))
 
-    def _event(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr]) -> Val:
+    def _event(self, e: A.Call | A.Ident, spec: F.FunctionSpec, bound: dict[str, A.Expr], *,
+               kind: str | None = None, args: dict[str, Any] | None = None) -> Val:  # fmt: skip
         """Event node: a frame op calling the provider (`flags` for boolean kinds, `values`
-        for numeric ones: dollars / number / sessions, null allowed)."""
-        args: dict[str, Any] = {}
+        for numeric ones: dollars / number / sessions, null allowed). Event identifiers
+        (`sic`) pass their provider `kind` and constant `args` directly."""
+        args = dict(args or {})
         windows: dict[str, int] = {}
         for a in spec.args:
             node = bound[a.name]
@@ -647,7 +657,7 @@ class _Builder:
                 args[a.name] = [x.value for x in node.args if isinstance(x, A.String)]
             else:
                 raise CompileError(f"{e.name}({a.name}) must be a constant")
-        kind = e.name
+        kind = kind or e.name
         col = f"{self.dag.prefix}{len(self.dag.nodes)}"
         numeric = spec.result != F.BOOL
 
@@ -809,6 +819,12 @@ class CompiledPlan:
     spec_portfolio: PortfolioSpec
     size_amount: float | None = None
     notes: list[str] = field(default_factory=list)
+    #: SIC: column of the `<sic basis>` node when the rule reads `sic`/`sic2`/`sic3`.
+    sic_basis_col: str | None = None
+    #: Run data notes (restatement hook, copied into `metrics["data_notes"]`): `sic_rows_pit`,
+    #: `sic_rows_hindsight`, `sic_rows_null` over own-session universe rows, accumulated by
+    #: `prepare` (once per chunk). Not part of any hash.
+    data_notes: Counter[str] = field(default_factory=Counter)
     #: Used when the engine's `PanelContext` carries no provider (
     #: `trdl.edgar.provider.attach_provider`). Not part of any hash.
     event_provider: EventProvider | None = None
@@ -899,6 +915,8 @@ class CompiledPlan:
         cols.append(pl.lit(None, dtype=pl.Int32).alias("max_hold"))
         if state_inputs:
             cols += [e.alias(n) for n, e in self.exports.items()]
+        if self.sic_basis_col is not None:
+            self._count_sic(frame, u)
         out = frame.select(cols)
 
         if self.rank_order is not None:
@@ -928,6 +946,15 @@ class CompiledPlan:
             names += list(self.exports)
         out = out.sort(["session", "sid"]).select(names)
         return out.cast(PANEL_COLUMNS)  # type: ignore[arg-type]
+
+    def _count_sic(self, frame: pl.DataFrame, u: pl.Expr) -> None:
+        """`sic_rows_{pit,hindsight,null}` over the universe rows of the own sessions (the
+        basis of the 4-digit SIC, whether or not hindsight values are used)."""
+        basis = pl.col(self.sic_basis_col).fill_null("null")  # type: ignore[arg-type]
+        vc = frame.filter(u).select(basis.alias("b")).get_column("b").value_counts()
+        for b, n in sorted(vc.iter_rows()):
+            if b in ("pit", "hindsight", "null"):
+                self.data_notes[f"sic_rows_{b}"] += int(n)
 
     # ------------------------------------------------------------------ state exit
     def state_exit(self, held: pl.DataFrame) -> pl.Series | None:
@@ -999,12 +1026,12 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         # Parses/checks these; compiling them is portfolio compile. Never run them
         # one-sided/unsized.
         raise CompileError("entry_short / weight by / reweight are not compiled yet")
-    p1, u1 = rule.portfolio or A.Portfolio(), rule.universe or A.Universe()
+    p1 = rule.portfolio or A.Portfolio()
     overlays = (p1.max_per_sector, p1.hedge, p1.vol_target, p1.hedge_ratio, p1.hedge_band)
     closes = "next_close" in (p1.execution, p1.exit_execution)
-    if any(v is not None for v in overlays) or closes or u1.sic_hindsight is False:
-        # Grammar (sector cap, hedge, vol_target, next_close, strict SIC): portfolio compile.
-        raise CompileError("portfolio overlays / sic_hindsight are not compiled yet")
+    if any(v is not None for v in overlays) or closes:
+        # Grammar (sector cap, hedge, vol_target, next_close): portfolio compile.
+        raise CompileError("portfolio overlays are not compiled yet")
     r = _prepare_rule(rule, report)
     assert r.universe is not None and r.portfolio is not None
     bench = r.portfolio.benchmark or "SPY"
@@ -1021,7 +1048,7 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         base_expr = base_expr & pl.col("ticker").is_in(list(r.universe.tickers)).fill_null(False)
     base = dag.add("<base set>", "set", Val(base_expr, F.BOOL))
     sets = {"base": base}
-    b = _Builder(dag, bench, sets)
+    b = _Builder(dag, bench, sets, sic_hindsight=r.universe.sic_hindsight is True)
     outputs: dict[str, Val] = {}
 
     where = b.build(r.universe.where or A.Bool(True), "base")
@@ -1126,6 +1153,7 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
     for v in outputs.values():
         dag.keep |= v.deps
     dag.keep |= base.deps
+    sic_basis_col = _sic_basis_node(dag)
     return CompiledPlan(
         rule=r,
         params=dict(report.resolved_params()),
@@ -1141,7 +1169,33 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         spec_sizing=spec_sizing,
         spec_portfolio=spec_portfolio,
         size_amount=amount,
+        sic_basis_col=sic_basis_col,
     )
+
+
+def _sic_basis_node(dag: _Dag) -> str | None:
+    """If the rule reads SIC (any `sic` event node, incl. `of()` sub-plans), add a kept
+    `<sic basis>` node (provider `values("sic_basis")`) for the data notes; else None."""
+    dags = (dag, *(g.dag for g in dag.groups.values()))
+    if not any(n.kind == "event" and n.key in _SIC_IDENTS for d in dags for n in d.nodes):
+        return None
+    col = f"{dag.prefix}{len(dag.nodes)}"
+
+    def op(frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+        provider = ctx.event_provider or NullEventProvider()
+        out = provider.values("sic_basis", {}, frame.select("sid", "session"))
+        if out.len() != frame.height:
+            raise ValueError(f"event provider returned {out.len()} values for "
+                             f"{frame.height} rows")  # fmt: skip
+        return frame.with_columns(out.cast(pl.String).alias(col))
+
+    v = dag.add("<sic basis>", "event", Val(pl.lit(None), F.STRING), frame_op=op)
+    nid = next(iter(v.deps))
+    dag.keep.add(nid)
+    return dag.nodes[nid].col
+
+
+_SIC_IDENTS = frozenset({"sic", "sic2", "sic3"})
 
 
 class _Residual:

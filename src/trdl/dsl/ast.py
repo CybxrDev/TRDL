@@ -167,7 +167,7 @@ class Universe:
     tickers: tuple[str, ...] | None = None
     include_uncertain: bool | None = None
     where: Expr | None = None
-    sic_hindsight: bool | None = None  # M7 G1: ``no`` = strict PIT SIC (default yes, omitted)
+    sic_hindsight: bool | None = None  # M7 G1: ``yes`` opts in to hindsight SIC (D-069 M-6)
     span: Span = _span()
 
 
