@@ -18,6 +18,10 @@ Invariants.
   sided rules keep 100 %); the M7 portfolio keys are dropped by `desugar` when written at their
   default (``max_short_positions`` = ``max_positions``, ``hold_rank_short`` = short ``top``,
   ``net_target: 0%``, ``reweight: no``, ``reweight_band: 20%``) and printed only when set.
+  Likewise drops ``sector_key: sic2``, ``hedge_ratio: beta(252)``, ``hedge_band: 2%``,
+  ``vol_target ... using 63``, ``execution: next_open``, ``exit_execution`` = ``execution``
+  and ``sic_hindsight: yes``; ``sector_key`` / ``hedge_ratio`` / ``hedge_band`` without their
+  parent key (``max_per_sector`` / ``hedge``) are dropped too (check reports them, E309).
 * **Printer.** One fixed text per desugared AST (§11): section order of §3, keyed forms only,
   2-space indent, one key per line, minimal parentheses. Fraction literals print as ``%`` and
   sessions as ``<n>d`` because the dimension hint is semantic. A
@@ -63,6 +67,11 @@ DEFAULT_MAX_GROSS = 1.0
 DEFAULT_MAX_GROSS_LONG_SHORT = 2.0  # P-M7-3 / D-067
 DEFAULT_REWEIGHT_BAND = 0.20
 DEFAULT_BENCHMARK = "SPY"
+DEFAULT_SECTOR_KEY = "sic2"
+DEFAULT_HEDGE_BAND = 0.02
+DEFAULT_HEDGE_BETA_WINDOW = 252
+DEFAULT_VOL_TARGET_WINDOW = 63
+DEFAULT_EXECUTION = "next_open"
 _MAX_POSITION_FLOOR = 0.10
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -229,6 +238,7 @@ def desugar(rule: A.Rule) -> A.Rule:
         tickers=_sorted_names(u.tickers) if u.tickers is not None else None,
         include_uncertain=bool(u.include_uncertain),
         where=where,
+        sic_hindsight=False if u.sic_hindsight is False else None,
     )
 
     entry = _entry(rule.entry)
@@ -267,6 +277,15 @@ def desugar(rule: A.Rule) -> A.Rule:
     if hold_rank is None and rank is not None:
         hold_rank = rank.top
     short_top = entry_short.rank.top if entry_short and entry_short.rank else None
+    hedged = p.hedge is not None
+    hedge_ratio = _opt(p.hedge_ratio) if hedged else None
+    default_ratio = desugar_expr(A.Call("beta", (A.Number(float(DEFAULT_HEDGE_BETA_WINDOW)),)))
+    vol_target = _opt(p.vol_target, _frac)
+    execution = None if p.execution == DEFAULT_EXECUTION else p.execution
+    exit_execution = p.exit_execution
+    if exit_execution == (execution or DEFAULT_EXECUTION):
+        exit_execution = None
+    max_per_sector = _opt(p.max_per_sector)
     portfolio = dataclasses.replace(
         p,
         max_positions=max_positions,
@@ -281,6 +300,24 @@ def desugar(rule: A.Rule) -> A.Rule:
         net_target=_unless_value(_opt(p.net_target, _frac), 0.0),
         reweight=True if p.reweight else None,
         reweight_band=_unless_value(_opt(p.reweight_band, _frac), DEFAULT_REWEIGHT_BAND),
+        max_per_sector=max_per_sector,
+        sector_key=(
+            p.sector_key
+            if max_per_sector is not None and p.sector_key != DEFAULT_SECTOR_KEY
+            else None
+        ),
+        hedge_ratio=_unless_default(hedge_ratio, default_ratio),
+        hedge_band=(
+            _unless_value(_opt(p.hedge_band, _frac), DEFAULT_HEDGE_BAND) if hedged else None
+        ),
+        vol_target=vol_target,
+        vol_target_window=(
+            _unless_value(_opt(p.vol_target_window), DEFAULT_VOL_TARGET_WINDOW)
+            if vol_target is not None
+            else None
+        ),
+        execution=execution,
+        exit_execution=exit_execution,
     )
     return dataclasses.replace(
         rule,
@@ -479,6 +516,8 @@ def _sections(rule: A.Rule, floats: frozenset[str]) -> list[tuple[str, str]]:
         keys.append(("tickers", ", ".join(map(_name, u.tickers))))
     if u.include_uncertain is not None:
         keys.append(("include_uncertain", "yes" if u.include_uncertain else "no"))
+    if u.sic_hindsight is not None:
+        keys.append(("sic_hindsight", "yes" if u.sic_hindsight else "no"))
     if u.where is not None:
         keys.append(("where", format_expr(u.where)))
     out.append(("universe", _block("universe", keys)))
@@ -511,7 +550,9 @@ def _sections(rule: A.Rule, floats: frozenset[str]) -> list[tuple[str, str]]:
             if isinstance(v, bool):
                 keys.append((k, "yes" if v else "no"))
             elif isinstance(v, str):
-                keys.append((k, _name(v) if k == "benchmark" else v))
+                keys.append((k, _name(v) if k in ("benchmark", "hedge") else v))
+            elif k == "vol_target" and v is not None and p.vol_target_window is not None:
+                keys.append((k, f"{format_expr(v)} using {format_expr(p.vol_target_window)}"))  # type: ignore[arg-type]
             elif v is not None:
                 keys.append((k, format_expr(v)))  # type: ignore[arg-type]
         out.append(("portfolio", _block("portfolio", keys)))

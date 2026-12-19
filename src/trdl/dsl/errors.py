@@ -88,6 +88,8 @@ W102 = "W102"  # no rank clause
 W103 = "W103"  # param without range
 W104 = "W104"  # event functions need M4 data
 W105 = "W105"  # of() ticker never seen
+W110 = "W110"  # vol_target implies reweight: yes
+W111 = "W111"  # unadjusted shares_outstanding times a price
 
 CODES: dict[str, str] = {
     E101: "tab character; indent with spaces",
@@ -132,6 +134,8 @@ CODES: dict[str, str] = {
     W103: "param without range: fixed, never swept or stability-tested",
     W104: "event functions need M4 event data",
     W105: "of() ticker never seen in identity map",
+    W110: "vol_target re-weights continuing positions (implies reweight: yes)",
+    W111: "unadjusted shares_outstanding multiplied with a price (split units differ)",
 }
 
 

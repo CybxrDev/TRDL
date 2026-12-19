@@ -214,9 +214,15 @@ def if_else(cond: pl.Expr, a: pl.Expr, b: pl.Expr) -> pl.Expr:
     return pl.when(cond.is_null()).then(None).when(cond).then(a).otherwise(b)
 
 
+def coalesce(x: pl.Expr, y: pl.Expr) -> pl.Expr:
+    """`x` where `x` is not null, else `y` (elementwise; null only if both are null)."""
+    return pl.when(x.is_null()).then(y).otherwise(x)
+
+
 __all__ = [
     "BETA_MIN_WINDOW",
     "abs_",
+    "coalesce",
     "atr",
     "beta",
     "ema",

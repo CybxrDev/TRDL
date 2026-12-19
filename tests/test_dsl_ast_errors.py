@@ -165,7 +165,7 @@ def test_code_catalogue_complete_and_well_formed() -> None:
     }  # fmt: skip
     assert spec_codes <= set(E.CODES)
     for code, desc in E.CODES.items():
-        assert re.fullmatch(r"[EW][1-5]\d\d", code)
+        assert re.fullmatch(r"[EW][1-6]\d\d", code)  # E6xx: ensembles
         assert getattr(E, code) == code  # exported as a constant
         assert desc and "\n" not in desc
     assert E.severity("W101") == "warning" and E.severity("E301") == "error"

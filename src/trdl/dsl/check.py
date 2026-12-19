@@ -55,6 +55,8 @@ from trdl.dsl.errors import (
     W103,
     W104,
     W105,
+    W110,
+    W111,
     Diagnostic,
     RuleErrors,
     Span,
@@ -462,6 +464,8 @@ class _Checker:
             dim = _arith(e.op, a, b)
             if dim is None:
                 self.err(E304, e.span, _mismatch(e.op, a, b, e.left, e.right))
+            elif e.op == "*" and {a, b} == {F.PRICE, F.SHARES}:
+                self._w111(e, e.left if a == F.SHARES else e.right)
             return dim, max(la, lb)
         if isinstance(e, A.Compare):
             (a, la), (b, lb) = self._expr(e.left, ctx), self._expr(e.right, ctx)
@@ -757,10 +761,20 @@ class _Checker:
                 self.err(E304, ex.max_hold.span, f"max_hold must be sessions (e.g. 5d), got "
                          f"{_disp(dim)}")  # fmt: skip
             elif dim is not None:
+                # M7 §7.2: 0d (pure overnight hold) only with next_close entry, next_open exit
+                p = self.rule.portfolio or A.Portfolio()
+                execution = p.execution or "next_open"
+                overnight = (execution, p.exit_execution or execution) == (
+                    "next_close", "next_open")  # fmt: skip
+                low = 0 if overnight else 1
                 vals = self._const_values(ex.max_hold)
-                if vals is None or any(not v.is_integer() or v < 1 for v in vals):
+                if vals is None or any(not v.is_integer() or v < low for v in vals):
+                    hint = None
+                    if not overnight and vals is not None and min(vals) == 0:
+                        hint = ("max_hold: 0d needs execution: next_close and "
+                                "exit_execution: next_open")  # fmt: skip
                     self.err(E309, ex.max_hold.span, "max_hold must be a constant whole number "
-                             "of sessions >= 1")  # fmt: skip
+                             f"of sessions >= {low}", hint)  # fmt: skip
         if ex.when is not None:
             self._condition(ex.when, _Ctx("exit.when", state_ok=True), "exit condition")
 
@@ -864,6 +878,84 @@ class _Checker:
             if r.size.kind not in ("equal", "weight", "fixed"):
                 self.err(E312, r.size.span, f"reweight: yes needs size 'equal weight', "
                          f"'weight by' or '<x> of equity', not {r.size.kind}")  # fmt: skip
+        self._m7_overlays(r, p, daily)
+
+    def _m7_overlays(self, r: A.Rule, p: A.Portfolio, daily: bool) -> None:
+        """overlay grammar (G1/G3/G5): sector cap, hedge and vol-target keys (execution: parser +
+        _exit)."""
+        if p.max_per_sector is not None:
+            self._typed(p.max_per_sector, _Ctx("portfolio"))
+            self._int_const(p.max_per_sector, "max_per_sector", E309, 1)
+        elif p.sector_key is not None:
+            self.err(E309, p.span, "sector_key needs max_per_sector")
+        if p.hedge is None:
+            for key in ("hedge_ratio", "hedge_band"):
+                e = getattr(p, key)
+                if e is not None:
+                    self.err(E309, e.span, f"{key} needs hedge: <ticker>")
+        else:
+            if p.hedge_ratio is not None:
+                self._hedge_ratio(p.hedge_ratio)
+            if p.hedge_band is not None:
+                self._overlay_fraction(p.hedge_band, "hedge_band", below_one=True)
+        if p.vol_target is None:
+            return
+        self._overlay_fraction(p.vol_target, "vol_target", below_one=False)
+        if p.vol_target_window is not None:
+            self._typed(p.vol_target_window, _Ctx("portfolio"))
+            self._int_const(p.vol_target_window, "vol_target window", E309, 2)
+        if daily:
+            self.err(E312, p.vol_target.span, "vol_target needs rebalance: weekly or monthly")
+        if r.size.kind not in ("equal", "weight", "fixed"):
+            self.err(E312, r.size.span, f"vol_target needs size 'equal weight', 'weight by' or "
+                     f"'<x> of equity', not {r.size.kind}")  # fmt: skip
+        if not p.reweight:
+            self.err(W110, p.vol_target.span)
+
+    def _hedge_ratio(self, e: A.Expr) -> None:
+        """``beta(n)`` (literal form, n >= the beta minimum window) or a constant > 0."""
+        if isinstance(e, A.Call):
+            if e.name != "beta" or e.kwargs or len(e.args) != 1:
+                self.err(E309, e.span, "hedge_ratio must be beta(n) or a constant number")
+                return
+            self._typed(e, _Ctx("portfolio"))  # checks the window; beta_h warm-up is n bars
+            return
+        dim = self._typed(e, _Ctx("portfolio"))
+        if dim is not None and dim not in F.NUMBER_LIKE:
+            self.err(E304, e.span, f"hedge_ratio must be a number, got {_disp(dim)}")
+            return
+        vals = self._const_values(e)
+        if vals is None:
+            self.err(E309, e.span, "hedge_ratio must be beta(n) or a constant (literal or param)")
+        elif any(v <= 0 for v in vals):
+            self.err(E309, e.span, "hedge_ratio must be > 0")
+
+    def _overlay_fraction(self, e: A.Expr, key: str, *, below_one: bool) -> None:
+        dim = self._typed(e, _Ctx("portfolio"))
+        if dim is not None and dim not in F.NUMBER_LIKE:
+            self.err(E304, e.span, f"{key} must be a fraction, got {_disp(dim)}")
+            return
+        vals = self._const_values(e)
+        if vals is None:
+            self.err(E309, e.span, f"{key} must be a constant (literal or param)")
+        elif below_one:
+            self._fraction_const(e, key, True, False)
+        elif any(v <= 0 for v in vals):
+            self.err(E309, e.span, f"{key} must be > 0")
+
+    def _w111(self, e: A.Binary, shares_side: A.Expr) -> None:
+        """W111: ``price * shares_outstanding()`` without ``adjusted=true`` (M7 §8.3)."""
+        for n in A.walk(shares_side):
+            if isinstance(n, A.Call) and n.name == "shares_outstanding":
+                adjusted = any(
+                    k.name == "adjusted" and isinstance(k.value, A.Bool) and k.value.value
+                    for k in n.kwargs
+                )
+                if not adjusted:
+                    if not any(d.code == W111 and d.span == e.span for d in self.diags):
+                        self.err(W111, e.span, None,
+                                 "use shares_outstanding(adjusted=true)")  # fmt: skip
+                    return
 
     def _net_target(self, p: A.Portfolio, two_sided: bool) -> None:
         e = p.net_target

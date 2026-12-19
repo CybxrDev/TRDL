@@ -23,6 +23,15 @@ Hash chain (M3 §3, D-024):
   Content of rows that predate the migration cannot be proven; `verify` reports their count.
 - `counts_as_trial` is derived from `run_kind` here (never supplied by callers): true only for
   `backtest | sweep | wf_summary` runs that are not bound to a holdout unlock.
+
+M7 (spec §7a.2):
+- `run_kind = component` (a member sleeve run inside an ensemble run) is never a trial; such a
+  row carries `parent_run_id` = the ensemble run's id (a nullable column added by the same
+  idempotent ALTER migration). `parent_run_id` is set only on component rows.
+- `row_hash` omits M7 columns whose value is null (`_HASH_OMIT_IF_NULL`), so the hash of every
+  row written before M7 (and of every non-component row) is unchanged by the new column.
+- `ensembles` is a fourth chained, append-only table (same seq/prev_row_hash/row_hash rules);
+  an `ensemble_hash` registers once (`append_ensemble` raises `DuplicateEnsembleError`).
 """
 
 from __future__ import annotations
@@ -59,12 +68,13 @@ RUN_KINDS = (
     "baseline",
     "holdout",
     "holdout_baseline",
+    "component",
 )
 TRIAL_RUN_KINDS = frozenset({"backtest", "sweep", "wf_summary"})
 EVAL_KINDS = ("research", "holdout")
 GENESIS_HASH = "0" * 64
 SCHEMA_VERSION = "3"
-CHAINED_TABLES = ("runs", "holdout_unlocks", "evals")
+CHAINED_TABLES = ("runs", "holdout_unlocks", "evals", "ensembles")
 EVAL_REPORT_FILE = "report.json"  # data/evals/<eval_id>/<this> is what report_sha256 covers
 MAX_ERROR_CHARS = 4000
 _REDACTED = "***"
@@ -110,7 +120,10 @@ RUNS_M3_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("rule_body_hash", "VARCHAR", True),
     *_CHAIN_COLUMNS,
 )
-RUNS_COLUMNS = RUNS_BASE_COLUMNS + RUNS_M3_COLUMNS
+RUNS_M7_COLUMNS: tuple[tuple[str, str, bool], ...] = (("parent_run_id", "VARCHAR", True),)
+RUNS_COLUMNS = RUNS_BASE_COLUMNS + RUNS_M3_COLUMNS + RUNS_M7_COLUMNS
+#: M7 columns left out of `row_hash` while null, so pre-M7 row hashes stay valid.
+_HASH_OMIT_IF_NULL = frozenset({"parent_run_id"})
 UNLOCK_BASE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("unlock_id", "VARCHAR", False),
     ("strategy_hash", "VARCHAR", False),
@@ -137,15 +150,25 @@ EVALS_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("prev_row_hash", "VARCHAR", False),
     ("row_hash", "VARCHAR", False),
 )
+ENSEMBLES_COLUMNS: tuple[tuple[str, str, bool], ...] = (
+    ("seq", "BIGINT", False),
+    ("ensemble_hash", "VARCHAR", False),
+    ("canonical_text", "VARCHAR", False),
+    ("registered_at_utc", "TIMESTAMP", False),
+    ("code_git_sha", "VARCHAR", False),
+    ("prev_row_hash", "VARCHAR", False),
+    ("row_hash", "VARCHAR", False),
+)
 META_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("key", "VARCHAR", False),
     ("value", "VARCHAR", False),
 )
 _TABLES: dict[str, tuple[tuple[tuple[str, str, bool], ...], tuple[tuple[str, str, bool], ...]]] = {
     # table -> (base columns that must already exist, columns appended by the M3 migration)
-    "runs": (RUNS_BASE_COLUMNS, RUNS_M3_COLUMNS),
+    "runs": (RUNS_BASE_COLUMNS, RUNS_M3_COLUMNS + RUNS_M7_COLUMNS),
     "holdout_unlocks": (UNLOCK_BASE_COLUMNS, UNLOCK_M3_COLUMNS),
     "evals": (EVALS_COLUMNS, ()),
+    "ensembles": (ENSEMBLES_COLUMNS, ()),
     "meta": (META_COLUMNS, ()),
 }
 _CHAIN_ORDER = {  # migration order for rows that predate the chain
@@ -153,7 +176,12 @@ _CHAIN_ORDER = {  # migration order for rows that predate the chain
     "holdout_unlocks": "unlocked_at_utc, unlock_id",
     "evals": "created_at_utc, eval_id",
 }
-_PK = {"runs": "run_id", "holdout_unlocks": "unlock_id", "evals": "eval_id"}
+_PK = {
+    "runs": "run_id",
+    "holdout_unlocks": "unlock_id",
+    "evals": "eval_id",
+    "ensembles": "ensemble_hash",
+}
 
 
 class RunLogError(Exception):
@@ -162,6 +190,10 @@ class RunLogError(Exception):
 
 class DuplicateUnlockError(RunLogError):
     """A holdout unlock for this strategy hash already exists (D-006: once per hash)."""
+
+
+class DuplicateEnsembleError(RunLogError):
+    """This ensemble hash is already registered (M7 §7a.2: an ensemble registers once)."""
 
 
 @dataclass(frozen=True)
@@ -192,6 +224,7 @@ class RunInput:
     run_kind: str = "backtest"
     eval_id: str | None = None
     rule_body_hash: str | None = None
+    parent_run_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -228,6 +261,7 @@ class RunRecord:
     rule_body_hash: str | None
     prev_row_hash: str
     row_hash: str
+    parent_run_id: str | None = None
 
 
 class UnlockLike(Protocol):
@@ -292,6 +326,19 @@ class EvalRecord:
     n_trials_raw: int | None
     code_git_sha: str
     code_dirty: bool
+    prev_row_hash: str
+    row_hash: str
+
+
+@dataclass(frozen=True)
+class EnsembleRecord:
+    """One stored row of `ensembles` (field order == column order)."""
+
+    seq: int
+    ensemble_hash: str
+    canonical_text: str
+    registered_at_utc: dt.datetime
+    code_git_sha: str
     prev_row_hash: str
     row_hash: str
 
@@ -374,8 +421,15 @@ def _hash_value(value: Any) -> Any:
 
 
 def row_hash(values: dict[str, Any]) -> str:
-    """sha256 of the canonical JSON of every column except `row_hash`."""
-    return sha256_json({k: _hash_value(v) for k, v in values.items() if k != "row_hash"})
+    """sha256 of the canonical JSON of every column except `row_hash` (and except M7 columns
+    that are null, `_HASH_OMIT_IF_NULL`, so pre-M7 rows hash exactly as before)."""
+    return sha256_json(
+        {
+            k: _hash_value(v)
+            for k, v in values.items()
+            if k != "row_hash" and not (v is None and k in _HASH_OMIT_IF_NULL)
+        }
+    )
 
 
 class CodeVersion(NamedTuple):
@@ -628,6 +682,8 @@ class RunLog:
         _require_canonical("metrics_json", run.metrics_json, nullable=True)
         if run.run_kind not in RUN_KINDS:
             raise RunLogError(f"run_kind must be one of {RUN_KINDS}, got {run.run_kind!r}")
+        if (run.run_kind == "component") != bool(run.parent_run_id):
+            raise RunLogError("parent_run_id is required for, and only for, component runs")
         if run.status == "ok" and run.results_hash is None:
             raise RunLogError("ok runs need a results_hash")
         started = _to_naive_utc("started_at_utc", run.started_at_utc)
@@ -791,6 +847,64 @@ class RunLog:
                 return []
             rows = con.execute(f"SELECT {cols} FROM evals ORDER BY seq").fetchall()
         return [self._eval_from_row(r) for r in rows]
+
+    # -- ensembles (M7 §7a.2) ---------------------------------------------------------------
+
+    def append_ensemble(
+        self,
+        ensemble_hash: str,
+        canonical_text: str,
+        registered_at_utc: dt.datetime,
+        code_git_sha: str,
+    ) -> EnsembleRecord:
+        """Register an ensemble once; raises `DuplicateEnsembleError` if the hash exists."""
+        if not re.fullmatch(r"[0-9a-f]{64}", ensemble_hash or ""):
+            raise RunLogError("ensemble_hash must be 64 lowercase hex characters")
+        if not canonical_text.strip():
+            raise RunLogError("canonical_text must be non-empty")
+        if not code_git_sha:
+            raise RunLogError("code_git_sha must be non-empty")
+        values: dict[str, Any] = {
+            "ensemble_hash": ensemble_hash,
+            "canonical_text": canonical_text,
+            "registered_at_utc": _to_naive_utc("registered_at_utc", registered_at_utc),
+            "code_git_sha": code_git_sha,
+        }
+        with self._locked(create=True) as con:
+            assert con is not None
+            dup = con.execute(
+                "SELECT 1 FROM ensembles WHERE ensemble_hash = ?", [ensemble_hash]
+            ).fetchone()
+            if dup:
+                raise DuplicateEnsembleError(f"ensemble already registered: {ensemble_hash}")
+            self._chain_insert(con, "ensembles", values)
+        stored = self.get_ensemble(ensemble_hash)
+        assert stored is not None
+        return stored
+
+    @staticmethod
+    def _ensemble_from_row(row: Sequence[Any]) -> EnsembleRecord:
+        rec = dict(zip((c[0] for c in ENSEMBLES_COLUMNS), row, strict=True))
+        rec["registered_at_utc"] = _from_db_ts(rec["registered_at_utc"])
+        return EnsembleRecord(**rec)
+
+    def get_ensemble(self, ensemble_hash: str) -> EnsembleRecord | None:
+        cols = ", ".join(c[0] for c in ENSEMBLES_COLUMNS)
+        with self._locked(create=False) as con:
+            if con is None:
+                return None
+            row = con.execute(
+                f"SELECT {cols} FROM ensembles WHERE ensemble_hash = ?", [ensemble_hash]
+            ).fetchone()
+        return self._ensemble_from_row(row) if row else None
+
+    def list_ensembles(self) -> list[EnsembleRecord]:
+        cols = ", ".join(c[0] for c in ENSEMBLES_COLUMNS)
+        with self._locked(create=False) as con:
+            if con is None:
+                return []
+            rows = con.execute(f"SELECT {cols} FROM ensembles ORDER BY seq").fetchall()
+        return [self._ensemble_from_row(r) for r in rows]
 
     # -- verification -----------------------------------------------------------------------
 

@@ -999,6 +999,12 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         # Parses/checks these; compiling them is portfolio compile. Never run them
         # one-sided/unsized.
         raise CompileError("entry_short / weight by / reweight are not compiled yet")
+    p1, u1 = rule.portfolio or A.Portfolio(), rule.universe or A.Universe()
+    overlays = (p1.max_per_sector, p1.hedge, p1.vol_target, p1.hedge_ratio, p1.hedge_band)
+    closes = "next_close" in (p1.execution, p1.exit_execution)
+    if any(v is not None for v in overlays) or closes or u1.sic_hindsight is False:
+        # Grammar (sector cap, hedge, vol_target, next_close, strict SIC): portfolio compile.
+        raise CompileError("portfolio overlays / sic_hindsight are not compiled yet")
     r = _prepare_rule(rule, report)
     assert r.universe is not None and r.portfolio is not None
     bench = r.portfolio.benchmark or "SPY"

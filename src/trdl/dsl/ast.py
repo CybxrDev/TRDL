@@ -167,6 +167,7 @@ class Universe:
     tickers: tuple[str, ...] | None = None
     include_uncertain: bool | None = None
     where: Expr | None = None
+    sic_hindsight: bool | None = None  # M7 G1: ``no`` = strict PIT SIC (default yes, omitted)
     span: Span = _span()
 
 
@@ -222,8 +223,11 @@ class Size:
 class Portfolio:
     """Portfolio keys (spec §3.5); ``None`` = not written (default applies).
 
-    M7 keys (``max_short_positions`` .. ``reweight_band``, M7 spec §3.1/§5.1) stay ``None``
-    after `canonical.desugar` when they equal their default, so they never enter the hash.
+    M7 keys (``max_short_positions`` .. ``reweight_band``, M7 spec §3.1/§5.1; overlay grammar:
+    ``max_per_sector`` .. ``exit_execution``, §2.2/§4.1/§6.1/§7.1) stay ``None`` after
+    `canonical.desugar` when they equal their default, so they never enter the hash.
+    ``hedge_ratio`` is ``beta(n)`` (a `Call` used as a literal form) or a constant number;
+    ``vol_target_window`` is the ``using N`` part of ``vol_target``.
     """
 
     max_positions: Expr | None = None
@@ -238,6 +242,15 @@ class Portfolio:
     net_target: Expr | None = None
     reweight: bool | None = None
     reweight_band: Expr | None = None
+    max_per_sector: Expr | None = None
+    sector_key: Literal["sic", "sic2", "sic3"] | None = None
+    hedge: str | None = None
+    hedge_ratio: Expr | None = None
+    hedge_band: Expr | None = None
+    vol_target: Expr | None = None
+    vol_target_window: Expr | None = None
+    execution: Literal["next_open", "next_close"] | None = None
+    exit_execution: Literal["next_open", "next_close"] | None = None
     span: Span = _span()
 
 

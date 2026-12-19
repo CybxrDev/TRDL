@@ -115,7 +115,7 @@ def test_chain_built_on_append_for_every_table(log: RunLog) -> None:
     assert [e.eval_id for e in log.list_evals()] == ["E1", "E2"]
     assert sql(log, "SELECT seq FROM holdout_unlocks ORDER BY seq") == [(1,), (2,)]
     rep = log.verify()
-    assert rep.ok and [c.n_rows for c in rep.chains] == [3, 2, 2]
+    assert rep.ok and [c.n_rows for c in rep.chains] == [3, 2, 2, 0]  # + ensembles
     assert all(c.first_broken_seq is None and c.n_pre_chain == 0 for c in rep.chains)
     assert rep.chain_migrated_at_utc is not None
 
@@ -243,7 +243,7 @@ def test_migration_chains_existing_rows_once(tmp_path: Path) -> None:
     rep = log.verify()
     assert rep.ok and rep.chain_migrated_at_utc is not None
     assert {c.table: c.n_pre_chain for c in rep.chains} == {
-        "runs": 3, "holdout_unlocks": 1, "evals": 0,
+        "runs": 3, "holdout_unlocks": 1, "evals": 0, "ensembles": 0,
     }  # fmt: skip
     meta = dict(sql(log, "SELECT key, value FROM meta"))
     assert meta["schema_version"] == "3" and "chain_migrated_at_utc" in meta
@@ -282,7 +282,9 @@ def test_incompatible_existing_schema_still_rejected(tmp_path: Path) -> None:
 def test_counts_as_trial_derived_from_run_kind(log: RunLog) -> None:
     expected = {"backtest": True, "sweep": True, "wf_summary": True}
     for i, kind in enumerate(RUN_KINDS):
-        rec = log.append_run(make_run(i, run_kind=kind, eval_id="E1"))
+        # ensemble registry: component runs need a parent
+        parent = "R0" if kind == "component" else None
+        rec = log.append_run(make_run(i, run_kind=kind, eval_id="E1", parent_run_id=parent))
         assert rec.run_kind == kind and rec.eval_id == "E1"
         assert rec.counts_as_trial is expected.get(kind, False)
         assert counts_as_trial(kind, None) is expected.get(kind, False)

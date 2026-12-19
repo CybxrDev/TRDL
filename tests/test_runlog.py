@@ -134,6 +134,9 @@ def test_t_rl_1_no_update_or_delete_api() -> None:
         "get_eval",
         "list_evals",
         "verify",
+        "append_ensemble",  # ensemble registry
+        "get_ensemble",
+        "list_ensembles",
     }
     for n in public:
         assert not n.startswith(("update", "delete", "remove", "set", "clear", "drop"))
@@ -170,6 +173,7 @@ def test_exact_spec_column_names() -> None:
         # run-log chain (M3 spec §3): appended after the §11 columns
         "seq", "run_kind", "eval_id", "counts_as_trial", "rule_body_hash",
         "prev_row_hash", "row_hash",
+        "parent_run_id",  # ensemble registry
     ]  # fmt: skip
     assert [c[0] for c in UNLOCK_COLUMNS] == [
         "unlock_id", "strategy_hash", "strategy_name", "reason", "unlocked_at_utc",

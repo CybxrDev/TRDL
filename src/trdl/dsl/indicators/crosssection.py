@@ -27,6 +27,9 @@ Invariants.
   therefore bit-reproducible run to run (and equal to any permutation up to float round-off).
 * **Broadcasts** (`xs_mean`, `xs_median`, `universe_count`) put the session's value on every
   row of the session, members or not (the compiler only reads member rows).
+* **Groups** (`by`). Partition `(session, round(g))`; `g` is itself a value at (sid, t)
+  computed before the statistic, so grouping reads nothing outside session t either. A row whose
+  key is null is in no group and gets null; group-size rules apply per group.
 """
 
 from __future__ import annotations
@@ -59,55 +62,77 @@ def _finite(expr: pl.Expr) -> pl.Expr:
     return pl.when(expr.is_finite()).then(expr).otherwise(None)
 
 
-def _m(v: pl.Expr) -> pl.Expr:
-    """Number of members with a finite value in the session (Float64)."""
-    return v.count().over(SESSION).cast(pl.Float64)
+def group_key(g: pl.Expr) -> pl.Expr:
+    """Integer group key ``round(g)`` (Int64); null/non-finite/out-of-range `g` → null."""
+    gf = g.cast(pl.Float64)
+    return pl.when(gf.is_finite()).then(gf.round(0)).otherwise(None).cast(pl.Int64, strict=False)
+
+
+def _part(by: pl.Expr | None) -> list[str | pl.Expr]:
+    """Window partition: the session, plus the group key when grouped."""
+    return [SESSION] if by is None else [SESSION, group_key(by)]
+
+
+def _grouped(out: pl.Expr, by: pl.Expr | None) -> pl.Expr:
+    """Null where the group key is null (a row without a group gets no value)."""
+    return out if by is None else pl.when(group_key(by).is_null()).then(None).otherwise(out)
+
+
+def _m(v: pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
+    """Number of members with a finite value in the session (group) (Float64)."""
+    return v.count().over(_part(by)).cast(pl.Float64)
 
 
 # --------------------------------------------------------------------------- functions
+#
+# Every function takes an optional ``by``: the statistic is then computed within each
+# group of equal ``round(by)`` of the session, over the same set; rows with a null key → null.
+# ``by=None`` is exactly the ungrouped M2 expression (no extra partition column).
 
 
-def rank(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+def rank(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """Ascending average rank among the session's set (1 = smallest; ties share the mean rank)."""
-    return _member_values(x, mask).rank("average").over(SESSION).cast(pl.Float64)
+    out = _member_values(x, mask).rank("average").over(_part(by)).cast(pl.Float64)
+    return _grouped(out, by)
 
 
-def percentile(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+def percentile(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """`(rank_avg − 1)/(m − 1)` in [0, 1]; m = finite members in the session; m = 1 → 0.5."""
     v = _member_values(x, mask)
-    r = v.rank("average").over(SESSION).cast(pl.Float64)
-    m = _m(v)
-    return (
+    r = v.rank("average").over(_part(by)).cast(pl.Float64)
+    m = _m(v, by)
+    out = (
         pl.when(r.is_null())
         .then(None)
         .when(m == 1.0)
         .then(pl.lit(0.5))
         .otherwise((r - 1.0) / (m - 1.0))
     )
+    return _grouped(out, by)
 
 
-def xs_mean(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+def xs_mean(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """Mean of `x` over the session's finite members, broadcast to every row of the session."""
-    return _finite(_member_values(x, mask).mean().over(SESSION))
+    return _grouped(_finite(_member_values(x, mask).mean().over(_part(by))), by)
 
 
-def xs_median(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+def xs_median(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """Median of `x` over the session's finite members, broadcast to every row of the session."""
-    return _finite(_member_values(x, mask).median().over(SESSION))
+    return _grouped(_finite(_member_values(x, mask).median().over(_part(by))), by)
 
 
-def xs_zscore(x: pl.Expr, mask: str | pl.Expr) -> pl.Expr:
+def xs_zscore(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """`(x − mean)/stdev` (ddof 1) across the session's finite members; m < 3 or stdev 0 → null."""
     v = _member_values(x, mask)
-    mean = v.mean().over(SESSION)
-    sd = v.std(ddof=1).over(SESSION)
-    z = pl.when((_m(v) >= 3.0) & (sd > 0.0)).then((v - mean) / sd).otherwise(None)
-    return _finite(z)
+    mean = v.mean().over(_part(by))
+    sd = v.std(ddof=1).over(_part(by))
+    z = pl.when((_m(v, by) >= 3.0) & (sd > 0.0)).then((v - mean) / sd).otherwise(None)
+    return _grouped(_finite(z), by)
 
 
-def universe_count(mask: str | pl.Expr) -> pl.Expr:
+def universe_count(mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """Size of the session's set (members with a bar), broadcast to every row. Float64."""
-    return _mask(mask).cast(pl.Float64).sum().over(SESSION)
+    return _grouped(_mask(mask).cast(pl.Float64).sum().over(_part(by)), by)
 
 
 # --------------------------------------------------------------------------- of() broadcast
@@ -156,6 +181,7 @@ def broadcast_of(
 
 __all__ = [
     "broadcast_of",
+    "group_key",
     "percentile",
     "rank",
     "resolve_ticker",

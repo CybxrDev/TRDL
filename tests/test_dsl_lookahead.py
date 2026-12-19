@@ -415,7 +415,7 @@ def call_text(fn: F.FunctionSpec) -> str:
         return fn.name
     parts, k = [], 0
     for i, a in enumerate(fn.args):
-        if a.default is None or (i == 0 and a.kind == "expr"):
+        if a.default is None or (i == 0 and a.kind == "expr" and not a.keyword_only):
             parts.append(_arg_text(fn, a, k))
         elif a.name == "max" and a.kind in ("window", "sessions"):
             parts.append(f"max={10}{'d' if a.kind == 'sessions' else ''}")
@@ -455,6 +455,29 @@ def test_registry_function_truncation_invariance(name: str) -> None:
     errs, info = _check_rule(strat, synth_world(*REG_WORLD), REG_FIRST, REG_CUTS, REG_S0)
     assert errs == [], f"{name}: lookahead\n" + "\n".join(errs)
     assert info, f"{name}: vacuous comparison (no signal in the panel)"
+
+
+# Every cross-sectional function again with a non-constant `by=` group key that varies
+# by sid and session (two groups), so the grouped partition is swept as well.
+GROUP_BY = "by=if_else(close > sma(close, 3), 1, 0)"
+
+
+def grouped_call_text(fn: F.FunctionSpec) -> str:
+    text = call_text(fn)
+    sep = "" if text.endswith("()") else ", "
+    return f"{text[:-1]}{sep}{GROUP_BY})"
+
+
+@pytest.mark.parametrize("name", sorted(n for n, f in F.FUNCTIONS.items() if f.category == "xs"))
+def test_registry_grouped_xs_truncation_invariance(name: str) -> None:
+    fn = F.FUNCTIONS[name]
+    assert any(a.name == "by" for a in fn.args), name
+    src = rule_for(fn).replace(call_text(fn), grouped_call_text(fn))
+    strat = load_rule(src)
+    assert GROUP_BY in strat.source_text
+    errs, info = _check_rule(strat, synth_world(*REG_WORLD), REG_FIRST, REG_CUTS, REG_S0)
+    assert errs == [], f"{name}(by=): lookahead\n" + "\n".join(errs)
+    assert info, f"{name}(by=): vacuous comparison (no signal in the panel)"
 
 
 def test_registry_rules_cover_every_function() -> None:

@@ -53,7 +53,7 @@ SECTIONS = (
 )  # fmt: skip
 REQUIRED_SECTIONS = ("name", "entry", "exit", "size")
 RESERVED_SECTIONS: frozenset[str] = frozenset()
-UNIVERSE_KEYS = ("types", "tickers", "include_uncertain", "where")
+UNIVERSE_KEYS = ("types", "tickers", "include_uncertain", "where", "sic_hindsight")
 ENTRY_KEYS = ("when", "rank")
 EXIT_KEYS = ("stop", "target", "trailing", "max_hold", "when")
 PORTFOLIO_KEYS = (
@@ -62,9 +62,14 @@ PORTFOLIO_KEYS = (
     # sides-and-weights grammar (G2/G4): contextual key names, printed only when written and
     # non-default
     "max_short_positions", "hold_rank_short", "net_target", "reweight", "reweight_band",
+    # overlay grammar (G1/G3/G5/G6); `vol_target` also fills `Portfolio.vol_target_window`
+    "max_per_sector", "sector_key", "hedge", "hedge_ratio", "hedge_band", "vol_target",
+    "execution", "exit_execution",
 )  # fmt: skip
+EXECUTIONS = ("next_open", "next_close")
+SECTOR_KEYS = ("sic", "sic2", "sic3")
 DIRECTIONS = ("long", "short", "long_short")
-RESERVED_KEYS = frozenset({"max_per_sector"})
+RESERVED_KEYS: frozenset[str] = frozenset()
 SUGAR_KEYS = {"gain": "target", "loss": "stop", "drawdown": "trailing", "held": "max_hold"}
 
 _CMP_OPS = frozenset({"<", "<=", ">", ">=", "==", "!="})
@@ -834,6 +839,7 @@ class _RuleParser:
                 "tickers": self._names,
                 "include_uncertain": include,
                 "where": self._expr_key,
+                "sic_hindsight": include,
             },
         )
         self._set(sec, A.Universe(**keys, span=span))  # type: ignore[arg-type]
@@ -953,11 +959,21 @@ class _RuleParser:
             self.failed.add("portfolio")
             return
 
-        def bench(toks: list[Token], end: Span) -> str:
-            names = self._names(toks, end)
-            if len(names) != 1:
-                _fail(E309, toks[0].span.merge(end), "benchmark must be one ticker")
-            return names[0]
+        def ticker(key: str) -> Callable[[list[Token], Span], str]:
+            def run(toks: list[Token], end: Span) -> str:
+                names = self._names(toks, end)
+                if len(names) != 1:
+                    _fail(E309, toks[0].span.merge(end), f"{key} must be one ticker")
+                return names[0]
+
+            return run
+
+        def vol_target(toks: list[Token], end: Span) -> tuple[A.Expr, A.Expr | None]:
+            s = self._stream(toks, end)
+            target = _expr_unit(s, self.src)
+            window = _expr_unit(s, self.src) if s.accept("using") else None
+            s.expect_end()
+            return target, window
 
         rebalance = self._word(
             {k: k for k in ("daily", "weekly", "monthly")}, "daily, weekly or monthly"
@@ -966,9 +982,16 @@ class _RuleParser:
             PORTFOLIO_KEYS, self._expr_key
         )
         parsers["rebalance"] = rebalance
-        parsers["benchmark"] = bench
+        parsers["benchmark"] = ticker("benchmark")
         parsers["reweight"] = self._word(dict(_BOOL_WORDS), "yes or no")
+        parsers["hedge"] = ticker("hedge")
+        parsers["sector_key"] = self._word({k: k for k in SECTOR_KEYS}, "sic, sic2 or sic3")
+        execution = self._word({k: k for k in EXECUTIONS}, "next_open or next_close")
+        parsers["execution"] = parsers["exit_execution"] = execution
+        parsers["vol_target"] = vol_target
         keys = self._run_keys(sec, PORTFOLIO_KEYS, parsers)
+        if "vol_target" in keys:
+            keys["vol_target"], keys["vol_target_window"] = keys["vol_target"]  # type: ignore[misc]
         self._set(sec, A.Portfolio(**keys, span=span))  # type: ignore[arg-type]
 
 

@@ -856,6 +856,105 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
     _period_args(p)
 
 
+def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl ensemble check|hash|register FILE` (M7 §7a.1/§7a.2).
+
+    Member paths resolve against the project root (cwd when no settings). `register` appends
+    the canonical text to the chained `ensembles` table once per `ensemble_hash` (a second
+    register of the same hash exits 2). Diagnostics go to stderr; rule errors exit 2."""
+    from pathlib import Path
+
+    def _root() -> Path:
+        try:
+            return load_settings().project_root
+        except ConfigError:
+            return Path.cwd()
+
+    def _load(args: argparse.Namespace) -> object | None:
+        from trdl.dsl import errors as E
+        from trdl.dsl.ensemble import load_ensemble
+        from trdl.dsl.lexer import decode_source
+
+        try:
+            text = decode_source(Path(args.file).read_bytes())
+        except (OSError, E.RuleError) as e:
+            print(f"cannot read {args.file}: {e}", file=sys.stderr)
+            return None
+        try:
+            return load_ensemble(text, root=_root())
+        except E.RuleErrors as e:
+            print(E.render(text, args.file, e.diagnostics), file=sys.stderr, end="")
+            n = len(e.diagnostics)
+            print(f"{args.file}: {n} error{'s' if n != 1 else ''}", file=sys.stderr)
+            return None
+
+    def _print_hashes(loaded: object) -> None:
+        from trdl.config import EngineConfig
+        from trdl.dsl.ensemble import ensemble_strategy_hash
+
+        print(f"ensemble_hash: {loaded.ensemble_hash}")  # type: ignore[attr-defined]
+        print(f"strategy_hash: {ensemble_strategy_hash(loaded, EngineConfig())}")  # type: ignore[arg-type]
+
+    def check(args: argparse.Namespace) -> int:
+        loaded = _load(args)
+        if loaded is None:
+            return EXIT_USAGE
+        ens = loaded.ensemble  # type: ignore[attr-defined]
+        print(f"name: {ens.name}")
+        _print_hashes(loaded)
+        for m in ens.members:
+            ps = ", ".join(f"{k}={v}" for k, v in m.params)
+            print(f"member {m.id}: {m.path} ({ps or 'no params'})")
+        w = ens.weights
+        detail = {"inverse_vol": f" using {w.lookback}", "fixed": f" {dict(w.fixed)}"}
+        print(f"weights: {w.kind}{detail.get(w.kind, '')}")
+        print(f"rebalance: {ens.rebalance}")
+        print("ok")
+        return EXIT_OK
+
+    def hash_(args: argparse.Namespace) -> int:
+        loaded = _load(args)
+        if loaded is None:
+            return EXIT_USAGE
+        _print_hashes(loaded)
+        return EXIT_OK
+
+    def register(args: argparse.Namespace) -> int:
+        import datetime as dt
+
+        from trdl.safeguards.runlog import DuplicateEnsembleError, code_git_sha
+
+        loaded = _load(args)
+        if loaded is None:
+            return EXIT_USAGE
+        log = _runlog()
+        if log is None:
+            return EXIT_OTHER
+        sha = code_git_sha(_root()).sha
+        try:
+            rec = log.append_ensemble(
+                loaded.ensemble_hash,  # type: ignore[attr-defined]
+                loaded.canonical_text,  # type: ignore[attr-defined]
+                dt.datetime.now(dt.UTC),
+                sha,
+            )
+        except DuplicateEnsembleError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"registered ensemble {rec.ensemble_hash} (seq {rec.seq}, code {rec.code_git_sha})")
+        return EXIT_OK
+
+    ens = top.add_parser("ensemble", help="pre-registered ensembles (.trdl-ens)")
+    sub = ens.add_subparsers(dest="sub", required=True)
+    for name, handler, help_ in (
+        ("check", check, "validate members, params and weights; print hashes"),
+        ("hash", hash_, "ensemble_hash and strategy_hash"),
+        ("register", register, "register once in the run log (one trial when run)"),
+    ):
+        p = _add(sub, name, f"ensemble {name}", handler, help_)
+        p.add_argument("file")
+
+
 def _register_edgar(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl edgar sync|ingest|status|show` (M4 spec §10); see `trdl.edgar.cli`."""
     from trdl.edgar.cli import register
@@ -1348,6 +1447,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_cache(top)
     _register_dashboard(top)
     _register_rule(top)
+    _register_ensemble(top)
     _register_edgar(top)
     _register_minutes(top)
     _register_baselines(top)

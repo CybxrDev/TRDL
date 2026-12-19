@@ -296,14 +296,23 @@ def _spec_list() -> list[FunctionSpec]:
         args=(_COND, Arg("a", dims=frozenset(NUMERIC | {BOOL})),
               Arg("b", dims=frozenset(NUMERIC | {BOOL}))),
         same=("a", "b"), impl=sm.if_else)  # fmt: skip
+    add(name="coalesce", category="elementwise", result="=x",
+        args=(Arg("x", dims=frozenset(NUMERIC | {BOOL})),
+              Arg("y", dims=frozenset(NUMERIC | {BOOL}))),
+        same=("x", "y"), impl=sm.coalesce,
+        doc="x where x is not null, else y (M7 §2.2)")  # fmt: skip
 
     # -- cross-sectional (same session)
-    add(name="percentile", category="xs", result=NUMBER, args=(_x(),), impl=xs.percentile)
-    add(name="rank", category="xs", result=NUMBER, args=(_x(),), impl=xs.rank)
-    add(name="xs_zscore", category="xs", result=NUMBER, args=(_x(),), impl=xs.xs_zscore)
-    add(name="xs_mean", category="xs", result="=x", args=(_x(),), impl=xs.xs_mean)
-    add(name="xs_median", category="xs", result="=x", args=(_x(),), impl=xs.xs_median)
-    add(name="universe_count", category="xs", result=NUMBER, impl=xs.universe_count)
+    # `by=`: group key, keyword-only, default 0 (one group) and omitted from the
+    # canonical form at its default so M2 hashes do not change.
+    by = Arg("by", "expr", A.Number(0.0), dims=NUMBER_LIKE, keyword_only=True, omit_default=True)
+    add(name="percentile", category="xs", result=NUMBER, args=(_x(), by), impl=xs.percentile)
+    add(name="rank", category="xs", result=NUMBER, args=(_x(), by), impl=xs.rank)
+    add(name="xs_zscore", category="xs", result=NUMBER, args=(_x(), by), impl=xs.xs_zscore)
+    add(name="xs_mean", category="xs", result="=x", args=(_x(), by), impl=xs.xs_mean)
+    add(name="xs_median", category="xs", result="=x", args=(_x(), by), impl=xs.xs_median)
+    add(name="universe_count", category="xs", result=NUMBER, args=(by,),
+        impl=xs.universe_count)  # fmt: skip
 
     # -- other securities / market (same session)
     add(name="of", category="of", result="=expr",
