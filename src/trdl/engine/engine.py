@@ -150,6 +150,8 @@ from trdl.strategies.base import (
 from trdl.strategies.panel import (
     KEY_COLUMNS,
     PANEL_COLUMNS,
+    SPLITS_SCHEMA,
+    SUSPECTS_SCHEMA,
     LegacyPanelAdapter,
     PanelContext,
     PanelStrategy,
@@ -650,6 +652,8 @@ def prepare_panel(
     ctx = PanelContext(
         sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
         first_signal_session=inputs.sessions[0],
+        splits=_ctx_splits(inputs.actions, inputs.sessions[-1]),
+        suspects=_ctx_suspects(frame, inputs.sessions[-1]),
     )
     stateful = plan is not None and plan.has_state_exit
     with_state = getattr(strategy, "prepare_with_state", None) if stateful else None
@@ -678,6 +682,38 @@ def prepare_panel(
         k[0]: v for k, v in rows.partition_by("session", as_dict=True, maintain_order=True).items()
     }
     return parts, excluded
+
+
+def _ctx_splits(actions: pl.DataFrame, last: dt.date) -> pl.DataFrame:
+    """`PanelContext.splits` (M7 §8.2): the applied splits of `SimInputs.actions` (D-034;
+    stock dividends are `split` rows, D-043 mismatches never appear), `ex_date` = the session
+    the portfolio acts on, nothing after `last`."""
+    if actions.height == 0 or "kind" not in actions.columns:
+        return pl.DataFrame(schema=SPLITS_SCHEMA)
+    return (
+        actions.filter((pl.col("kind") == "split") & (pl.col("session") <= last))
+        .select(
+            pl.col("sid").cast(pl.Utf8),
+            pl.col("session").cast(pl.Date).alias("ex_date"),
+            pl.col("value").cast(pl.Float64).alias("ratio"),
+        )
+        .unique(["sid", "ex_date"], keep="first", maintain_order=True)
+        .sort("sid", "ex_date")
+    )
+
+
+def _ctx_suspects(frame: pl.DataFrame, last: dt.date) -> pl.DataFrame:
+    """`PanelContext.suspects` (M7 §8.2): the D-044 candidates the store marked
+    (`suspect_ca`, same rows as `Chunk.suspect_ca()`, warm-up included), nothing after
+    `last`."""
+    if "suspect_ca" not in frame.columns:
+        return pl.DataFrame(schema=SUSPECTS_SCHEMA)
+    return (
+        frame.filter(pl.col("suspect_ca").fill_null(False) & (pl.col("session") <= last))
+        .select(pl.col("sid").cast(pl.Utf8), pl.col("session").cast(pl.Date))
+        .unique(maintain_order=True)
+        .sort("sid", "session")
+    )
 
 
 # --------------------------------------------------------------------------- helpers
@@ -1891,6 +1927,9 @@ def run_backtest(
         equity_csv = equity_csv_bytes(state.equity)
         rh = results_hash_of(trades_csv, equity_csv)
         metrics = compute_metrics(state, cfg, data_stats=data_stats)
+        notes = _data_notes(strategy)
+        if notes:
+            metrics["data_notes"] = notes
         if minute is not None:
             metrics["fill_model"] = minute_report(state, minute)
             base = dataclasses.replace(
@@ -1936,7 +1975,10 @@ def run_backtest(
             events=state.events,
             exclusions=dict(sorted(state.exclusions.items())),
             warnings=_warnings(cfg, data_stats),
-            assumptions=short_assumptions(cfg) if plan.short else (),
+            assumptions=[
+                *(short_assumptions(cfg) if plan.short else ()),
+                *_data_note_assumptions(notes),
+            ],
         )
         write_summary(staging, text, settings)
         run_dir = paths.run_dir(rec.run_id)
@@ -1996,6 +2038,22 @@ def minute_report(state: SimState, minute: MinuteMode) -> dict[str, Any]:
         "open_participation_capped": state.counters.get("open_participation_capped", 0),
         "minute_sessions_read": len(minute.calls),
     }
+
+
+def _data_notes(strategy: object) -> dict[str, int]:
+    """Generic hook: a strategy exposing `data_notes: Counter` (e.g. restatement
+    null counts) has it copied into `metrics["data_notes"]` when non-empty."""
+    notes = getattr(strategy, "data_notes", None)
+    if not isinstance(notes, Counter):
+        return {}
+    return {str(k): int(v) for k, v in sorted(notes.items()) if v}
+
+
+def _data_note_assumptions(notes: Mapping[str, int]) -> list[str]:
+    if not notes:
+        return []
+    listed = ", ".join(f"{k} {v}" for k, v in notes.items())
+    return [f"ASSUMPTION data notes (values set to null, never guessed): {listed}"]
 
 
 def short_assumptions(cfg: EngineConfig) -> list[str]:
