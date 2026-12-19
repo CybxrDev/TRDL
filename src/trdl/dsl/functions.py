@@ -174,6 +174,12 @@ def _wilder_w(n: int) -> int:
     return sm.ew_window(1.0 / n)
 
 
+FUNDAMENTAL_CONCEPTS = (
+    "revenue", "gross_profit", "net_income", "operating_cash_flow", "accruals",
+)  # fmt: skip
+BALANCE_CONCEPTS = ("total_assets", "total_liabilities", "book_equity")
+
+
 def _spec_list() -> list[FunctionSpec]:
     out: list[FunctionSpec] = []
 
@@ -328,6 +334,20 @@ def _spec_list() -> list[FunctionSpec]:
         args=(Arg("form", "string"), items,
               Arg("max", "sessions", A.Number(252.0), keyword_only=True, max=cap)),
         warmup=lambda w: w["max"])  # fmt: skip
+    # -- XBRL fundamentals (spec M4 §6.5): as-of-t values keyed by the filing's
+    # acceptance → available_session (never the period end). Concept lists mirror
+    # `trdl.edgar.xbrl` (FUNDAMENTAL_CONCEPTS / BALANCE_CONCEPTS).
+    ago = Arg("years_ago", "window", A.Number(0.0), min=0, max=1, keyword_only=True,
+              omit_default=True)  # fmt: skip
+    add(name="fundamental", category="event", result=DOLLARS,
+        args=(Arg("concept", "string", choices=FUNDAMENTAL_CONCEPTS),
+              Arg("basis", "string", A.String("ttm"), choices=("ttm", "q", "fy")), ago),
+        doc="as-of-t flow value (ttm | q | fy) from XBRL filings available ≤ t")  # fmt: skip
+    add(name="balance", category="event", result=DOLLARS,
+        args=(Arg("concept", "string", choices=BALANCE_CONCEPTS), ago),
+        doc="as-of-t balance-sheet value from XBRL filings available ≤ t")  # fmt: skip
+    add(name="shares_outstanding", category="event", result=SHARES, args=(ago,),
+        doc="as-of-t shares outstanding (all classes), filings available ≤ t")  # fmt: skip
     return out
 
 

@@ -256,8 +256,8 @@ def test_t_la_evt_end_to_end_cutoff_moves_signal_and_fill_one_session(
     assert evt_first() == (s[51].isoformat(), s[52].isoformat())
 
 
-def test_ingest_xbrl_not_implemented_and_bad_what(capsys: pytest.CaptureFixture) -> None:
-    assert main(["edgar", "ingest", "--what", "xbrl"]) == 2
+def test_ingest_xbrl_without_source_and_bad_what(capsys: pytest.CaptureFixture) -> None:
+    assert main(["edgar", "ingest", "--what", "xbrl"]) == 3  # no companyfacts.zip / tables
     assert main(["edgar", "ingest", "--what", "nope"]) == 2
 
 
@@ -312,5 +312,5 @@ def test_sync_dry_run_prints_plan_sizes_and_free_disk_without_fetching(
     monkeypatch.setattr("trdl.edgar.client.SecClient", lambda _s: fake)
     rc = main(["edgar", "sync", "--what", "submissions,companyfacts", "--dry-run"])
     out = capsys.readouterr().out
-    assert rc == 0 and "dry run: nothing fetched" in out and "XBRL" in out
-    assert fake.gets == []
+    assert rc == 0 and "dry run: nothing fetched" in out and "companyfacts.zip" in out
+    assert fake.gets == [] and fake.heads[-1].endswith("/xbrl/companyfacts.zip")

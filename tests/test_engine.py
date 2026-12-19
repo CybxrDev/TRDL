@@ -431,6 +431,36 @@ def test_stale_exit_after_10_missing_sessions_and_split_basis_note(settings: Set
     assert t.split_basis_note and "2.0" in t.split_basis_note
 
 
+def test_d064_stale_exit_long_before_classified_buyout_stays_unknown(settings: Settings) -> None:
+    """D-064: the buyout class applies only within 20 sessions of the classified event."""
+    m = base_mkt("LIVE")
+    m.flat("GAP", 20.0, hi=43)  # bars s0..s42, then a data gap s43..s52
+    m.flat("GAP", 20.0, lo=53, hi=81)  # resumes s53..s80 (last bar), delisted s81
+    m.delisted["GAP"] = m.d(81)
+    p = DataPaths.from_settings(settings)
+    p.delisting_classifications.parent.mkdir(parents=True, exist_ok=True)
+    p.delisting_classifications.write_text("sid,class,evidence_url,note\nS_GAP,cash_buyout,x,\n")
+    st = run(settings, m, Scripted({m.d(40): [sid("GAP")], m.d(70): [sid("GAP")]}, max_hold=None))
+    first, second = sorted(st.trades, key=lambda t: t.entry_session)
+    assert (first.exit_reason, first.exit_session) == ("stale_unknown", m.d(52))  # 28 sess early
+    assert first.delist_class == "unknown" and first.haircut == 0.3
+    assert (second.exit_reason, second.exit_session) == ("delist_cash_buyout", m.d(81))
+    assert second.delist_class == "cash_buyout" and second.haircut == 0.0
+
+
+def test_d064_window_edges() -> None:
+    from trdl.engine.delist_window import DelistClasses
+
+    cal = tuple(SESS)
+    dc = DelistClasses({"A": "failure"}, {"A": (cal[50],)}, cal)
+    assert dc.class_at("A", cal[70]) == "failure"  # exactly 20 sessions
+    assert dc.class_at("A", cal[30]) == "failure"
+    assert dc.class_at("A", cal[71]) == "unknown" and dc.class_at("A", cal[29]) == "unknown"
+    assert dc.class_at("B", cal[50]) == "unknown"
+    assert DelistClasses({"A": "failure"}, {}, cal).class_at("A", cal[50]) == "unknown"
+    assert DelistClasses.of({"A": "failure"}).class_at("A", cal[0]) == "failure"  # no window
+
+
 # --------------------------------------------------------------------------- rename (D-032)
 
 

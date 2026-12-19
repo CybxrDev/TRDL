@@ -33,11 +33,13 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from trdl.config import EngineConfig
 from trdl.engine import costs
+from trdl.engine.delist_window import DelistClasses
 from trdl.engine.fills import Levels, Trail, exit_levels, rescale_for_split
 
 DELIST_CLASSES = ("cash_buyout", "stock_merger", "failure")
@@ -256,7 +258,7 @@ class Portfolio:
     """Cash + open positions + closed trades. Mutated in place by the engine loop (§8.1)."""
 
     cfg: EngineConfig
-    delist_classes: dict[str, str] = field(default_factory=dict)
+    delist_classes: DelistClasses | Mapping[str, str] = field(default_factory=DelistClasses)
     cash: float = field(init=False)
     positions: dict[str, Position] = field(default_factory=dict, init=False)
     trades: list[TradeRecord] = field(default_factory=list, init=False)
@@ -267,6 +269,7 @@ class Portfolio:
         if not self.cfg.initial_cash >= 0:
             raise ValueError(f"initial_cash must be >= 0, got {self.cfg.initial_cash!r}")
         self.cash = float(self.cfg.initial_cash)
+        self.delist_classes = DelistClasses.of(self.delist_classes)
 
     # --- helpers -----------------------------------------------------------------------------
 
@@ -740,8 +743,11 @@ class Portfolio:
 
     # --- delisting / stale (§10, D-011, D-019d) ----------------------------------------------
 
-    def delist_class(self, sid: str) -> str:
-        return self.delist_classes.get(sid, "unknown")
+    def delist_class(self, sid: str, session: dt.date) -> str:
+        """Class of a forced exit of `sid` on `session`: the sid's class only within the D-064
+        window of its classified event, else `unknown`."""
+        assert isinstance(self.delist_classes, DelistClasses)
+        return self.delist_classes.class_at(sid, session)
 
     def check_missing(
         self,
@@ -789,7 +795,7 @@ class Portfolio:
         `1 − multiple` so `exit_ref_raw = last_close·(1 − haircut)` holds for both sides.
         """
         pos = self.positions[sid]
-        cls = self.delist_class(sid)
+        cls = self.delist_class(sid, session)
         if pos.is_short:
             mult = self.cfg.short_cover_mult(cls)
             ref, haircut = pos.last_close * mult, 1.0 - mult

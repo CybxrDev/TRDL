@@ -122,6 +122,7 @@ from trdl.data.paths import DataPaths, atomic_write_bytes, utc_stamp
 from trdl.data.store import Chunk, Store
 from trdl.engine import costs, fills
 from trdl.engine.bars import FEATURE_COLUMNS
+from trdl.engine.delist_window import DelistClasses
 from trdl.engine.metrics import compute_metrics
 from trdl.engine.minute_fills import Fallback, open_fill, resolve_exit, stop_extra_bps
 from trdl.engine.minute_mode import MinuteMode
@@ -387,8 +388,10 @@ SimResult = SimState
 """Spec §12 name for the result of `simulate`/`finish`."""
 
 
-def new_state(cfg: EngineConfig, delist_classes: Mapping[str, str] | None = None) -> SimState:
-    return SimState(Portfolio(cfg, dict(delist_classes or {})))
+def new_state(
+    cfg: EngineConfig, delist_classes: DelistClasses | Mapping[str, str] | None = None
+) -> SimState:
+    return SimState(Portfolio(cfg, DelistClasses.of(delist_classes)))
 
 
 # --------------------------------------------------------------------------- strategies (§9.1)
@@ -778,7 +781,7 @@ def simulate(
     state: SimState | None = None,
     *,
     finalize: bool = True,
-    delist_classes: Mapping[str, str] | None = None,
+    delist_classes: DelistClasses | Mapping[str, str] | None = None,
     minute: MinuteMode | None = None,
 ) -> SimState:
     """Run §8 steps 0–6 over `inputs.sessions`, mutating and returning `state` (a fresh one if
@@ -1718,7 +1721,7 @@ def simulate_store(
     shash = shash or strategy_hash(strategy, cfg)  # type: ignore[arg-type]
     strategy = engine_strategy(strategy)
     Plan.of(strategy)  # unsupported features fail before any data is read
-    state = new_state(cfg, store.delisting_classes())
+    state = new_state(cfg, store.delist_classifier())
     delisted = dict(store.delist_info().iter_rows())
     succ = successor_map(store.successors())
     uncertain = _hindsight_uncertain(store.paths)

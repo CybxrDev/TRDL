@@ -640,7 +640,10 @@ class _Builder:
             return frame.with_columns(out.alias(col))
 
         warm = spec.warmup(windows)
-        return self._node(e, "", [], Val(pl.col(col), spec.result), "event", warm=warm, frame_op=op)
+        # provider values of price/share dims are raw (as reported, e.g. XBRL shares)
+        space = RAW if spec.result in SPACED else None
+        val = Val(pl.col(col), spec.result, space)
+        return self._node(e, "", [], val, "event", warm=warm, frame_op=op)
 
 
 # --------------------------------------------------------------------------------------------

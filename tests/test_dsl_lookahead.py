@@ -31,6 +31,7 @@ import random
 from collections.abc import Callable
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
@@ -42,6 +43,8 @@ from trdl.dsl import functions as F
 from trdl.dsl.compile import ADJ
 from trdl.dsl.indicators.events import InMemoryEventProvider
 from trdl.dsl.strategy import CompiledStrategy, load_rule
+from trdl.edgar.provider import FUNDAMENTAL_KINDS, fundamental_spec
+from trdl.edgar.xbrl import lookup_values, pit_values
 from trdl.engine.bars import adjust
 from trdl.engine.engine import SimInputs
 from trdl.strategies.panel import PanelContext
@@ -206,8 +209,66 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
     assert frame is not None
     known = w.events.filter(pl.col("available_session") <= c_hi)
     sessions = cal[lo : hi + 1]
-    ctx = PanelContext(sessions, cal[first], InMemoryEventProvider(known, sessions))
+    facts = _fundamental_facts(cal, w.bars["sid"].n_unique())
+    prov = _WithFundamentals(
+        InMemoryEventProvider(known, sessions),
+        facts.filter(pl.col("available_session") <= c_hi),  # filings known at the cut
+    )
+    ctx = PanelContext(sessions, cal[first], prov)
     return Case(frame, ctx)
+
+
+@functools.cache
+def _fundamental_facts(cal: tuple[dt.date, ...], n_sids: int) -> pl.DataFrame:
+    """Synthetic XBRL facts: per sid, filings at calendar sessions each reporting the
+    last 6 quarters (with restatements of earlier ones) plus balance/share instants; some
+    filings fall after every cut. `cik` = sid."""
+    rng = random.Random(64)
+    rows = []
+    for i in range(1, n_sids):
+        sid = f"S{i:03d}"
+        for j in range(4 + i % 9, len(cal), 23):
+            avail = cal[j]
+            q_end = avail - dt.timedelta(days=30 + i % 20)
+            for k in range(6):
+                e = q_end - dt.timedelta(days=91 * k)
+                st = e - dt.timedelta(days=90)
+                for key in ("revenue", "gross_profit", "net_income", "operating_cash_flow"):
+                    rows.append(
+                        (sid, key, st, e, float(rng.randint(-50, 400)), f"{sid}-{j}", avail)
+                    )
+                for key in ("total_assets", "total_liabilities", "book_equity"):
+                    rows.append(
+                        (sid, key, None, e, float(rng.randint(500, 900)), f"{sid}-{j}", avail)
+                    )
+            rows.append((sid, "shares_outstanding", None, avail, float(rng.randint(10, 99)) * 1e5,
+                         f"{sid}-{j}", avail))  # fmt: skip
+    return pl.DataFrame(
+        rows, orient="row",
+        schema={"cik": pl.String, "key": pl.String, "start": pl.Date, "end": pl.Date,
+                "value": pl.Float64, "accn": pl.String, "available_session": pl.Date},
+    ).with_columns(pl.lit(None, pl.Datetime("us", "America/New_York")).alias("acceptance_et")).sort(
+        "cik", "key", "available_session", "acceptance_et", "accn", "end"
+    )  # fmt: skip
+
+
+class _WithFundamentals:
+    """`InMemoryEventProvider` + XBRL fundamental kinds via the real `pit_values` /
+    `lookup_values` on the facts known at the chunk's cut (sid = cik)."""
+
+    def __init__(self, inner: InMemoryEventProvider, facts: pl.DataFrame) -> None:
+        self.inner, self.facts = inner, facts
+
+    def flags(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.Series:
+        return self.inner.flags(kind, args, keys)
+
+    def values(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.Series:
+        if kind not in FUNDAMENTAL_KINDS:
+            return self.inner.values(kind, args, keys)
+        key, basis = fundamental_spec(kind, args)
+        cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
+        vals = pit_values(self.facts)
+        return lookup_values(vals, keys, cik_of, key, basis, int(args.get("years_ago", 0)))
 
 
 # =========================================================================== comparison

@@ -141,11 +141,86 @@ class EdgarEventProvider:
         return self._core.flags(kind, args, ev, keys)
 
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        if kind in FUNDAMENTAL_KINDS:
+            return self._fundamental(kind, args, keys)
         if kind not in VALUE_KINDS:
             raise ValueError(f"unknown event value kind {kind!r}; expected one of {VALUE_KINDS}")
         ev = self._core.place(self._scan(kind, args, keys))
         mapped = self._mapped(keys) if kind in ("insider_value", "insider_count") else None
         return self._core.values(kind, args, ev, keys, mapped)
+
+    # ---- XBRL fundamentals
+    def _fundamental(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        """As-of-t XBRL value per key (`trdl.edgar.xbrl.lookup_values`); null when the sid has
+        no point-in-time CIK at t, nothing is known yet, or the value is stale."""
+        from trdl.edgar import xbrl
+
+        key, basis = fundamental_spec(kind, args)
+        years_ago = int(args.get("years_ago", 0))
+        if years_ago not in xbrl.YEARS_AGO:
+            raise ValueError(f"{kind}(): years_ago must be one of {xbrl.YEARS_AGO}")
+        path = self.edgar_dir / "xbrl_values.parquet"
+        if not path.is_file():
+            raise EventDataUnavailable(
+                f"{kind}() needs edgar/xbrl_values.parquet (run `trdl edgar ingest --what xbrl`)"
+            )
+        if keys.height == 0:
+            return pl.Series(kind, [], dtype=pl.Float64)
+        cik_of = self._cik_at(keys)
+        hi = keys.get_column("session").max()
+        values = (
+            pl.scan_parquet(path)
+            .filter(
+                pl.col("key") == key, pl.col("basis") == basis,
+                pl.col("years_ago") == years_ago, pl.col("available_session") <= hi,
+                pl.col("cik").is_in(cik_of.get_column("cik").unique().implode()),
+            )
+            .collect()
+        )  # fmt: skip
+        return xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
+
+    def _cik_at(self, keys: pl.DataFrame) -> pl.DataFrame:
+        """`_row, cik`: the sid's point-in-time CIK at the key session (event types only;
+        several ⇒ the smallest, deterministic)."""
+        if not self._cik_sid_path.is_file():
+            raise EventDataUnavailable("edgar/cik_sid.parquet missing (run `trdl edgar ingest`)")
+        sids = keys.get_column("sid").cast(pl.String).unique().implode()
+        iv = (
+            pl.scan_parquet(self._cik_sid_path)
+            .filter(pl.col("type").is_in(self._types), pl.col("sid").is_in(sids))
+            .select("sid", "cik", "start", "end")
+            .collect()
+        )
+        k = keys.select(pl.col("sid").cast(pl.String), "session").with_row_index("_row")
+        return (
+            k.join(iv, on="sid", how="inner")
+            .filter(
+                (pl.col("start") <= pl.col("session"))
+                & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
+            )
+            .group_by("_row")
+            .agg(pl.col("cik").min())
+        )
+
+
+FUNDAMENTAL_KINDS = ("fundamental", "balance", "shares_outstanding")
+
+
+def fundamental_spec(kind: str, args: Mapping[str, Any]) -> tuple[str, str]:
+    """(stored key, basis) of a fundamental call; validates the concept for the kind."""
+    from trdl.edgar import xbrl
+
+    if kind == "shares_outstanding":
+        return "shares_outstanding", "instant"
+    concept = str(args.get("concept"))
+    if kind == "balance":
+        if concept not in xbrl.BALANCE_CONCEPTS:
+            raise ValueError(f"balance(): unknown concept {concept!r}")
+        return concept, "instant"
+    basis = str(args.get("basis", "ttm"))
+    if concept not in xbrl.FUNDAMENTAL_CONCEPTS or basis not in xbrl.FLOW_BASES:
+        raise ValueError(f"fundamental(): unknown concept/basis {concept!r}/{basis!r}")
+    return concept, basis
 
 
 def edgar_events_available(settings: Settings) -> bool:
@@ -170,4 +245,10 @@ def attach_provider(strategy: Any, settings: Settings) -> bool:
     return True
 
 
-__all__ = ["EdgarEventProvider", "attach_provider", "edgar_events_available"]
+__all__ = [
+    "FUNDAMENTAL_KINDS",
+    "EdgarEventProvider",
+    "attach_provider",
+    "edgar_events_available",
+    "fundamental_spec",
+]

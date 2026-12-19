@@ -55,6 +55,7 @@ from trdl.engine.bars import (
     features,
     suspect_corporate_actions,
 )
+from trdl.engine.delist_window import DelistClasses
 from trdl.hashing import sha256_file, sha256_json
 from trdl.safeguards.holdout import HoldoutError, HoldoutUnlock, assert_read_allowed
 from trdl.safeguards.periods import effective_periods, holdout_lock_start
@@ -284,6 +285,24 @@ class Store:
         UNDER the hand-curated `reference_manual/delisting_classifications.csv` (manual wins).
         Sids in neither are `unknown` (D-011, D-019d, D-046)."""
         return self.delisting_classes_merged()[0]
+
+    def delist_classifier(self) -> DelistClasses:
+        """`delisting_classes` with D-064 event anchors (each classified sid's `last_bar` and
+        reference `delisted_date` from `identity/securities`) and the session calendar: the
+        class applies only to forced exits within 20 sessions of an anchor. Valuation only
+        (never a signal input), so anchors after the exit session carry no lookahead."""
+        classes = self.delisting_classes()
+        if not classes:
+            return DelistClasses({}, {}, ())
+        secs = (
+            self._read(self.paths.identity("securities"))
+            .filter(pl.col("sid").is_in(list(classes)))
+            .select("sid", "last_bar", "delisted_date")
+        )
+        anchors: dict[str, tuple[dt.date, ...]] = {}
+        for s, lb, dd in secs.iter_rows():
+            anchors[s] = tuple(sorted({d for d in (lb, dd) if d is not None}))
+        return DelistClasses(classes, anchors, self._calendar)
 
     def delisting_classes_merged(self) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
         """(merged classes, conflicts `(sid, generated, manual)`); see `delisting_classes`."""

@@ -57,6 +57,7 @@ from trdl.config import EngineConfig
 from trdl.data.identity import SUCCESSOR_MAX_GAP
 from trdl.data.store import Store
 from trdl.engine import costs, fills
+from trdl.engine.delist_window import DelistClasses
 from trdl.engine.engine import (
     M1PanelAdapter,
     Plan,
@@ -103,7 +104,7 @@ class Market:
     actions: Mapping[int, Mapping[int, tuple[tuple[str, float], ...]]]
     delisted: Mapping[int, dt.date]
     successor: Mapping[int, int]  # sid idx → successor sid idx (−1: outside the market)
-    delist_class: Mapping[int, str]
+    delist_class: DelistClasses  # keyed by sid string; D-064 window via `class_at`
     ew: pl.DataFrame  # session, members, gross_ret, cost_bps (members' mean per-side cost)
     bench: pl.DataFrame  # benchmark rows (see `_bench_rows`), incl. one pre-period row
 
@@ -340,7 +341,7 @@ def load_market(
             actions.setdefault(sidx[d], {}).setdefault(kidx[s], []).append((kind, float(value)))
     delisted = {kidx[s]: d for s, d in store.delist_info().iter_rows() if s in kidx}
     succ = {kidx[s]: kidx.get(n, -1) for s, n in succ_of.items() if s in kidx}
-    classes = {kidx[s]: c for s, c in store.delisting_classes().items() if s in kidx}
+    classes = store.delist_classifier()
     first = sessions[0]
     return Market(
         sessions=tuple(sessions),
@@ -671,7 +672,7 @@ def simulate_picks(m: Market, picks: Picks, rules: SimRules, cfg: EngineConfig) 
         )
 
     def close_stale(p: _Pos, i: int, kind: str) -> None:
-        cls = m.delist_class.get(p.sid, "unknown")
+        cls = m.delist_class.class_at(m.sids[p.sid], m.sessions[i])
         if short:
             ref = p.last_close * cfg.short_cover_mult(cls)
         else:

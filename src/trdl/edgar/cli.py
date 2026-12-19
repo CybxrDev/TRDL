@@ -185,15 +185,16 @@ def plan_sync(
             )
         )
     if "companyfacts" in what:
-        plan.append(
-            PlanItem(
-                "companyfacts",
-                "companyfacts.zip",
-                True,
-                None,
-                note="XBRL (optional) not implemented: skipped",
-            )
-        )
+        from trdl.edgar.xbrl import COMPANYFACTS_URL, find_companyfacts
+
+        cf = find_companyfacts(paths)
+        if cf is not None and not refresh:
+            plan.append(PlanItem("companyfacts", COMPANYFACTS_URL, True, cf.stat().st_size))
+        else:
+            status, headers = client.head(COMPANYFACTS_URL)
+            size = int(headers.get("Content-Length") or headers.get("content-length") or 0)
+            plan.append(PlanItem("companyfacts", COMPANYFACTS_URL, False, size or None,
+                                 note=f"HEAD {status}"))  # fmt: skip
     return plan
 
 
@@ -283,6 +284,11 @@ def _execute_sync(
         latest = _latest_insider_quarter(settings)
         fetched = fetch_missing(client, latest, today) if latest else []
         print(f"insider: fetched {fetched or 'nothing new'}")
+    if "companyfacts" in what:
+        from trdl.edgar.xbrl import COMPANYFACTS_URL
+
+        r = client.get(COMPANYFACTS_URL, refresh=refresh)
+        print(f"companyfacts.zip: {r.source}, {r.bytes:,} B, sha256 {r.sha256[:16]}…")
 
 
 # ---- ingest ----------------------------------------------------------------------------------
@@ -321,7 +327,14 @@ def run_ingest(settings: Any, steps: tuple[str, ...], say: Callable[[str], None]
         rep = run_fullindex(settings, SecClient(settings), progress=say)
         return {"missing_accessions": rep.get("missing_accessions_total")}
 
+    def xbrl() -> dict[str, Any]:
+        from trdl.edgar.xbrl import build_xbrl
+
+        rep = build_xbrl(settings)
+        return {k: rep[k] for k in ("ciks_with_facts", "facts", "values_rows")}
+
     builders: dict[str, Callable[[], Any]] = {
+        "xbrl": xbrl,
         "filings": lambda: {"rows": ingest_submissions(settings).get("rows")},
         "cik-sid": lambda: {"rows": write_cik_sid(settings).get("rows")},
         "fullindex": fullindex,
@@ -336,8 +349,6 @@ def run_ingest(settings: Any, steps: tuple[str, ...], say: Callable[[str], None]
     for step in INGEST_STEPS:
         if step not in steps:
             continue
-        if step == "xbrl":
-            raise NotImplementedError("xbrl (optional) is not implemented")
         t0 = time.monotonic()
         out = builders[step]()
         say(f"{step}: {out} ({time.monotonic() - t0:,.0f} s)")
@@ -349,9 +360,6 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     from trdl.edgar.insider import InsiderSourceError
 
     steps: tuple[str, ...] = args.what or INGEST_DEFAULT
-    if "xbrl" in steps:
-        print("edgar ingest: xbrl (optional) is not implemented", file=sys.stderr)
-        return EXIT_USAGE
     try:
         run_ingest(_settings(), steps)
     except NotImplementedError as e:
