@@ -31,12 +31,15 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_DATA = 3
 
-SYNC_WHAT = ("submissions", "full-index", "insider", "headers", "companyfacts")
+SYNC_WHAT = ("submissions", "full-index", "insider", "headers", "companyfacts", "fsds")
 SYNC_DEFAULT = ("submissions", "full-index", "insider")
-INGEST_STEPS = ("filings", "cik-sid", "fullindex", "filing-events", "insider", "delist", "xbrl")
+INGEST_STEPS = (
+    "filings", "cik-sid", "fullindex", "filing-events", "insider", "delist", "xbrl", "sic",
+)  # fmt: skip
 INGEST_DEFAULT = ("filings", "cik-sid", "fullindex", "filing-events", "insider", "delist")
 EST_MASTER_BYTES = 3_400_000  # observed mean of master.gz 2015Q1..2026Q4
 EST_INSIDER_BYTES = 10_000_000  # spec §2
+EST_FSDS_BYTES = 80_000_000  # SIC history: FSDS quarterly zip (deleted after sub.txt is kept)
 GIB = 1024**3
 
 
@@ -195,6 +198,14 @@ def plan_sync(
             size = int(headers.get("Content-Length") or headers.get("content-length") or 0)
             plan.append(PlanItem("companyfacts", COMPANYFACTS_URL, False, size or None,
                                  note=f"HEAD {status}"))  # fmt: skip
+    if "fsds" in what:
+        from trdl.edgar.sic import done_quarters, ended_quarters, fsds_url
+
+        have = set(done_quarters(paths))
+        for q in ended_quarters(today):
+            plan.append(PlanItem("fsds", fsds_url(q), q in have, None if q in have
+                                 else EST_FSDS_BYTES, estimate=q not in have,
+                                 note="sub.txt kept, zip deleted"))  # fmt: skip
     return plan
 
 
@@ -207,12 +218,13 @@ def print_plan(plan: list[PlanItem], free: int, min_free_gib: float) -> int:
     for what, items in by.items():
         new = [p for p in items if not p.cached]
         print(f"{what}: {len(items) - len(new)} cached, {len(new)} to fetch")
-        for p in new[:6] if what == "full-index" else items:
+        many = what in ("full-index", "fsds")
+        for p in new[:6] if many else items:
             size = "size unknown" if p.size is None else f"{p.size / 1e6:,.1f} MB"
             size += " (est.)" if p.estimate else ""
             state = "cached" if p.cached else "fetch"
             print(f"  {state:6} {p.url}  {size}{'  ' + p.note if p.note else ''}")
-        if what == "full-index" and len(new) > 6:
+        if many and len(new) > 6:
             print(f"  ... {len(new) - 6} more")
     total = sum(p.size or 0 for p in todo)
     print(f"planned download: {total / 1e6:,.1f} MB in {len(todo)} file(s)")
@@ -289,6 +301,14 @@ def _execute_sync(
 
         r = client.get(COMPANYFACTS_URL, refresh=refresh)
         print(f"companyfacts.zip: {r.source}, {r.bytes:,} B, sha256 {r.sha256[:16]}…")
+    if "fsds" in what:
+        from trdl.edgar.sic import ended_quarters, sync_fsds
+
+        res = sync_fsds(settings, ended_quarters(today), client=client, say=print)
+        print(
+            f"fsds: {len(res['done'])} fetched ({res['zip_bytes'] / 1e6:,.1f} MB of zips, "
+            f"deleted), {len(res['skipped'])} already done, missing {res['missing'] or 'none'}"
+        )
 
 
 # ---- ingest ----------------------------------------------------------------------------------
@@ -333,7 +353,15 @@ def run_ingest(settings: Any, steps: tuple[str, ...], say: Callable[[str], None]
         rep = build_xbrl(settings)
         return {k: rep[k] for k in ("ciks_with_facts", "facts", "values_rows")}
 
+    def sic() -> dict[str, Any]:
+        from trdl.edgar.sic import build_sic_history
+
+        rep = build_sic_history(settings)
+        keys = ("n_quarters", "rows", "ciks_with_sic_change", "mapped_ciks_hindsight_only")
+        return {k: rep.get(k) for k in keys}
+
     builders: dict[str, Callable[[], Any]] = {
+        "sic": sic,
         "xbrl": xbrl,
         "filings": lambda: {"rows": ingest_submissions(settings).get("rows")},
         "cik-sid": lambda: {"rows": write_cik_sid(settings).get("rows")},
@@ -606,7 +634,7 @@ def register(top: Any, add: Callable[..., argparse.ArgumentParser]) -> None:
     p.add_argument(
         "--what",
         type=_csv_choice(INGEST_STEPS),
-        help=f"comma list of {','.join(INGEST_STEPS)} (default: all but xbrl)",
+        help=f"comma list of {','.join(INGEST_STEPS)} (default: all but xbrl, sic)",
     )
     add(edgar, "status", "edgar status", cmd_status, "tables, rows, hashes, vintages")
     p = add(edgar, "show", "edgar show", cmd_show, "events of a company, for hand-checks")

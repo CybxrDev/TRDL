@@ -49,6 +49,11 @@ class DataPaths:
         return self.raw_api / "sec"
 
     @property
+    def fsds_raw(self) -> Path:
+        """FSDS `sub.txt` kept verbatim (gzip) per quarter: `<q>/sub.txt.gz` (P-M7-2)."""
+        return self.sec_raw / "fsds"
+
+    @property
     def flatfiles(self) -> Path:
         """Extra flat-file root written by the download scripts (same layout as raw_root)."""
         return self.data_dir / "flatfiles"

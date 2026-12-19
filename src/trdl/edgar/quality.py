@@ -10,6 +10,7 @@ timestamps, Wilson 95 %); CIK -> sid mapping per form; insider join rate, null p
 value_suspect, amendments excluded, AFF10B5ONE coverage per quarter; acceptance time of day
 (after 16:00 ET, inside the 15-minute buffer); delisting classes by rule, `unknown` left, manual
 conflicts, and delisting/stale exits in logged runs whose class the generated table changes.
+Coverage of the M7 XBRL concepts per year (`xbrl_coverage`).
 """
 
 from __future__ import annotations
@@ -151,6 +152,85 @@ def _trades_affected(paths: DataPaths, classes: dict[str, str]) -> dict[str, Any
     return {"runs": runs, "delist_stale_exits": exits, "affected": affected, "by_class": by_class}
 
 
+XBRL_M7_COVERAGE = (
+    ("cost_of_revenue", "ttm"), ("gross_profit_full", "ttm"), ("buybacks", "ttm"),
+    ("rnd", "ttm"), ("eps_diluted", "ttm"),
+)  # fmt: skip
+
+
+def xbrl_coverage(paths: DataPaths) -> pl.DataFrame:
+    """Share of universe dollar volume with a non-null as-of value, per M7 concept and year.
+
+    Universe = bar rows (`bars_raw`, close × volume) on each month's last session whose ticker
+    maps to a sid (`identity/ticker_map`) with a point-in-time event-type CIK (`cik_sid`).
+    The value is the `ttm`, `years_ago = 0` reader value (`xbrl.lookup_values`: available on
+    or before the session, period end at most `MAX_AGE_DAYS` old). Empty frame if any input
+    is missing. One year of month-end rows in memory at a time."""
+    from trdl.edgar.cikmap import DEFAULT_EVENT_TYPES
+    from trdl.edgar.xbrl import lookup_values
+
+    vp, cs = paths.edgar / "xbrl_values.parquet", paths.edgar / "cik_sid.parquet"
+    tp = paths.identity("ticker_map")
+    years = sorted(paths.bars_raw.glob("year=*/data.parquet"))
+    if not (vp.is_file() and cs.is_file() and tp.is_file() and years):
+        return pl.DataFrame()
+    keys = [k for k, _ in XBRL_M7_COVERAGE]
+    values = (
+        pl.scan_parquet(vp)
+        .filter(pl.col("key").is_in(keys), pl.col("years_ago") == 0)
+        .select("cik", "key", "basis", "years_ago", "available_session", "value", "period_end")
+        .collect()
+    )
+    tm = pl.read_parquet(tp, columns=["ticker", "sid", "start", "end"])
+    cik_sid = (
+        pl.read_parquet(cs, columns=["cik", "sid", "start", "end", "type"])
+        .filter(pl.col("type").is_in(DEFAULT_EVENT_TYPES))
+        .drop("type")
+    )
+    rows: list[dict[str, Any]] = []
+    for yp in years:
+        b = pl.scan_parquet(yp).select(
+            "session", "ticker", (pl.col("close") * pl.col("volume")).alias("dv")
+        )
+        me = (
+            b.select("session").unique()
+            .group_by(pl.col("session").dt.strftime("%Y-%m").alias("_m"))
+            .agg(pl.col("session").max())
+            .select("session")
+        )  # fmt: skip
+        bars = b.join(me, on="session", how="semi").filter(pl.col("dv") > 0).collect()
+        if bars.height == 0:
+            continue
+        m = (
+            bars.join(tm, on="ticker", how="inner")
+            .filter(
+                (pl.col("start") <= pl.col("session"))
+                & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
+            )
+            .drop("start", "end")
+            .join(cik_sid, on="sid", how="inner")
+            .filter(
+                (pl.col("start").is_null() | (pl.col("start") <= pl.col("session")))
+                & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
+            )
+            .group_by("ticker", "session")
+            .agg(pl.col("sid").min(), pl.col("cik").min(), pl.col("dv").first())
+            .sort("session", "ticker")
+        )
+        if m.height == 0:
+            continue
+        k = m.select("sid", "session")
+        cik_of = m.with_row_index("_row").select("_row", "cik")
+        total = float(m["dv"].sum())
+        y = int(yp.parent.name.removeprefix("year="))
+        for key, basis in XBRL_M7_COVERAGE:
+            v = lookup_values(values, k, cik_of, key, basis, 0)
+            cov = float(m["dv"].filter(v.is_not_null()).sum())
+            pct = round(100 * cov / total, 2) if total else None
+            rows.append({"year": y, "concept": key, "basis": basis, "dv_share_pct": pct})
+    return pl.DataFrame(rows) if rows else pl.DataFrame()
+
+
 def edgar_section(paths: DataPaths) -> tuple[dict[str, Any] | None, dict[str, pl.DataFrame]]:
     if not (paths.edgar / "cik_sid.parquet").is_file() and not _files(paths, "filing_events"):
         return None, {}
@@ -280,6 +360,10 @@ def edgar_section(paths: DataPaths) -> tuple[dict[str, Any] | None, dict[str, pl
         }
     else:
         c["delist"] = None
+
+    cov = xbrl_coverage(paths)
+    frames["edgar_xbrl_coverage_m7"] = cov
+    c["xbrl_coverage_m7"] = cov.to_dicts()
     return c, frames
 
 
@@ -416,6 +500,21 @@ def render_edgar(c: dict[str, Any] | None) -> str:
             "(runs keep their recorded result; a re-run picks up the classes). Every report keeps "
             "the D-019d sensitivity line (unknown = −100 %).\n"
         )
+    cov = c.get("xbrl_coverage_m7") or []
+    if cov:
+        w("\n### XBRL concepts added in M7\n")
+        w(
+            "Share of universe dollar volume (month-end sessions, event-type CIK mapped) with a "
+            "non-null as-of `ttm` value. `gross_profit_full` = GrossProfit tag, else revenue − "
+            "cost of revenue of the same filing and period; `eps_diluted` is raw (unrestated).\n"
+        )
+        concepts = list(dict.fromkeys(r["concept"] for r in cov))
+        by = {(r["year"], r["concept"]): r["dv_share_pct"] for r in cov}
+        lines = ["| year | " + " | ".join(concepts) + " |", "|---" * (len(concepts) + 1) + "|"]
+        for yr in sorted({r["year"] for r in cov}):
+            cells = [_n(by.get((yr, k))) + " %" for k in concepts]
+            lines.append(f"| {yr} | " + " | ".join(cells) + " |")
+        w("\n".join(lines) + "\n")
     return "\n".join(out)
 
 
@@ -431,4 +530,4 @@ def _inline(d: Any) -> str:
     return str(d)
 
 
-__all__ = ["edgar_section", "render_edgar"]
+__all__ = ["edgar_section", "render_edgar", "xbrl_coverage"]

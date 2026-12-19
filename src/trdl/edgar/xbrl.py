@@ -35,6 +35,19 @@ As-of rules (normative):
   date.
 - Readers null a value whose period end is more than `MAX_AGE_DAYS` before t (stale filer).
 
+M7 additions (M7 spec §10; P-M7-8):
+- New flows `cost_of_revenue`, `buybacks`, `rnd` (same rules as the M4 flows).
+- `gross_profit_full` (derived **fact**): per (cik, start, end, accn) the `GrossProfit` value
+  if that filing reports it for that period, else `revenue − cost_of_revenue` of the **same
+  accession and period** (both present), else no fact. It then follows the flow rules.
+  `gross_profit` keeps its tag-only meaning (pre-registered H05/H06 stay reproducible).
+- `eps_diluted` (kind `per_share`, unit `USD/shares`): quarters only from direct 80–100-day
+  facts (never derived by subtraction); `ttm` = FY value at a fiscal-year end, else the sum of
+  4 contiguous direct quarters (ignores share-count changes within the year). Stored raw
+  (unrestated, split restatement happens at read time, M7 §8) with `period_end`.
+- The M4 (`LEGACY_KEYS`) and M7 keys are folded by `pit_values` in two independent passes, so
+  every M4 row of `xbrl_values` (including its informational `accn`) is unchanged.
+
 No lookahead: every row of `xbrl_values` is computed only from facts with
 `available_session ≤` that row's session (truncation invariance is tested).
 """
@@ -76,7 +89,7 @@ MAX_YEARS_AGO = YEARS_AGO[-1]
 @dataclass(frozen=True)
 class Concept:
     key: str
-    kind: str  # flow | instant
+    kind: str  # flow | instant | per_share
     unit: str
     tags: tuple[tuple[str, str], ...]  # (taxonomy, tag) in priority order
 
@@ -98,11 +111,30 @@ CONCEPTS: tuple[Concept, ...] = (
     Concept("shares_outstanding", "instant", "shares", (
         ("dei", "EntityCommonStockSharesOutstanding"),
         ("us-gaap", "CommonStockSharesOutstanding"))),
+    # ---- XBRL concept (spec M7 §10): appended, so the M4 keys keep their order
+    Concept("cost_of_revenue", "flow", "USD", (("us-gaap", "CostOfRevenue"),
+            ("us-gaap", "CostOfGoodsAndServicesSold"), ("us-gaap", "CostOfGoodsSold"))),
+    Concept("buybacks", "flow", "USD", (("us-gaap", "PaymentsForRepurchaseOfCommonStock"),)),
+    Concept("rnd", "flow", "USD", (("us-gaap", "ResearchAndDevelopmentExpense"),
+            ("us-gaap", "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"))),
+    Concept("eps_diluted", "per_share", "USD/shares", (("us-gaap", "EarningsPerShareDiluted"),)),
 )  # fmt: skip
-BY_KEY = {c.key: c for c in CONCEPTS}
+# Derived per filing and period from other facts (no tags of its own; see `derive_facts`).
+GROSS_PROFIT_FULL = Concept("gross_profit_full", "flow", "USD", ())
+BY_KEY = {c.key: c for c in (*CONCEPTS, GROSS_PROFIT_FULL)}
+LEGACY_KEYS = frozenset(
+    {"revenue", "gross_profit", "net_income", "operating_cash_flow", "total_assets",
+     "total_liabilities", "book_equity", "shares_outstanding"}
+)  # fmt: skip  # XBRL concepts: folded exactly as before M7
 FLOW_KEYS = tuple(c.key for c in CONCEPTS if c.kind == "flow")
 DERIVED_FLOW = {"accruals": ("net_income", "operating_cash_flow")}
-FUNDAMENTAL_CONCEPTS = (*FLOW_KEYS, *DERIVED_FLOW)  # DSL `fundamental(concept, basis)`
+DURATION_KINDS = frozenset({"flow", "per_share"})
+# DSL `fundamental(concept, basis)`: the M4 list first (unchanged order), then the M7 flows.
+FUNDAMENTAL_CONCEPTS = (
+    "revenue", "gross_profit", "net_income", "operating_cash_flow", "accruals",
+    "cost_of_revenue", "gross_profit_full", "buybacks", "rnd",
+)  # fmt: skip
+PER_SHARE_CONCEPTS = ("eps_diluted",)  # DSL `eps(...)` (M7 §8.3)
 BALANCE_CONCEPTS = ("total_assets", "total_liabilities", "book_equity")  # DSL `balance()`
 FLOW_BASES = ("ttm", "q", "fy")
 SUMMED_TAGS = frozenset({("dei", "EntityCommonStockSharesOutstanding")})
@@ -166,7 +198,7 @@ def parse_member(doc: Mapping[str, Any], min_filed: dt.date = MIN_FILED) -> pl.D
                 if not r.get("accn"):
                     continue
                 start = _date(r.get("start"))
-                if (c.kind == "flow") != (start is not None):
+                if (c.kind in DURATION_KINDS) != (start is not None):
                     continue
                 for k, v in (
                     ("cik", cik),
@@ -283,6 +315,30 @@ def select_versions(raw: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def derive_facts(facts: pl.DataFrame) -> pl.DataFrame:
+    """`facts` (`select_versions` output) plus `gross_profit_full` rows: per (cik, start, end,
+    accn) the filing's `GrossProfit`, else its `revenue − cost_of_revenue` for the same
+    period (both from that accession), else nothing. Mixed accessions never combine."""
+    k = ["cik", "start", "end", "accn"]
+    meta = ["fy", "fp", "form", "filed"]
+    gp = facts.filter(pl.col("key") == "gross_profit").select(
+        *k, pl.lit("gross_profit_full").alias("key"), "concept", "value", *meta
+    )
+    rev = facts.filter(pl.col("key") == "revenue").select(*k, pl.col("value").alias("_r"), *meta)
+    cor = facts.filter(pl.col("key") == "cost_of_revenue").select(*k, pl.col("value").alias("_c"))
+    diff = (
+        rev.join(cor, on=k, how="inner", nulls_equal=True)
+        .join(gp.select(k), on=k, how="anti", nulls_equal=True)
+        .select(
+            *k, pl.lit("gross_profit_full").alias("key"),
+            pl.lit("derived:revenue-cost_of_revenue").alias("concept"),
+            (pl.col("_r") - pl.col("_c")).alias("value"), *meta,
+        )
+    )  # fmt: skip
+    extra = pl.concat([gp, diff]).select(facts.columns).cast(facts.schema)  # type: ignore[arg-type]
+    return pl.concat([facts, extra])
+
+
 def attach_availability(
     facts: pl.DataFrame, acc: pl.DataFrame, sessions: pl.Series
 ) -> pl.DataFrame:
@@ -307,8 +363,17 @@ def attach_availability(
         out.join(first, on=["cik", "key", "start", "end"], how="left", nulls_equal=True)
         .with_columns((pl.col("accn") == pl.col("_first")).alias("first_reported"))
         .drop("_first")
-        .sort(
-            "cik", "key", "available_session", "acceptance_et", "accn", "end", nulls_last=False
+        .sort(  # total order (one row per cik, key, start, end, accn): `pit_values` and the
+            # YTD-difference quarters depend on row order, so ties must not exist (D-047)
+            "cik",
+            "key",
+            "available_session",
+            "acceptance_et",
+            "accn",
+            "end",
+            "start",
+            nulls_last=False,
+            maintain_order=True,
         )  # fmt: skip
     )
 
@@ -336,10 +401,11 @@ def _years_back(d: dt.date, k: int) -> dt.date:
 
 
 def quarters_and_years(
-    periods: Mapping[Period, float],
+    periods: Mapping[Period, float], derive: bool = True
 ) -> tuple[dict[dt.date, tuple[dt.date, float]], dict[dt.date, float]]:
     """(`{quarter_end: (quarter_start, value)}`, `{fy_end: value}`) from duration periods;
-    direct quarters win over YTD-difference ones."""
+    direct quarters win over YTD-difference ones. `derive=False` (per-share concepts): direct
+    80–100-day quarters only, never a YTD difference."""
     q: dict[dt.date, tuple[dt.date, float]] = {}
     fy: dict[dt.date, float] = {}
     by_start: dict[dt.date, list[tuple[dt.date, float]]] = {}
@@ -352,6 +418,8 @@ def quarters_and_years(
         elif FY_DAYS[0] <= n <= FY_DAYS[1]:
             fy[e] = v
         by_start.setdefault(s, []).append((e, v))
+    if not derive:
+        return q, fy
     for lst in by_start.values():
         lst.sort()
         for (e1, v1), (e2, v2) in zip(lst, lst[1:], strict=False):
@@ -376,9 +444,10 @@ def _ttm_at(e: dt.date, q: Mapping[dt.date, tuple[dt.date, float]], fy: Mapping[
     return total
 
 
-def flow_values(periods: Mapping[Period, float]) -> Valued:
-    """`{(basis, years_ago): (value, period_end)}` for one flow concept's known periods."""
-    q, fy = quarters_and_years(periods)
+def flow_values(periods: Mapping[Period, float], derive: bool = True) -> Valued:
+    """`{(basis, years_ago): (value, period_end)}` for one flow concept's known periods
+    (`derive=False`: per-share rules, direct quarters only)."""
+    q, fy = quarters_and_years(periods, derive)
     out: Valued = {}
     latest_q = max(q) if q else None
     latest_fy = max(fy) if fy else None
@@ -409,10 +478,30 @@ def instant_values(points: Mapping[dt.date, float]) -> Valued:
     return out
 
 
+def _key_values(key: str, state: Mapping[Any, float]) -> Valued:
+    kind = BY_KEY[key].kind
+    if kind == "instant":
+        return instant_values(state)  # type: ignore[arg-type]
+    return flow_values(state, derive=kind == "flow")  # type: ignore[arg-type]
+
+
 def pit_values(facts: pl.DataFrame) -> pl.DataFrame:
     """`xbrl_values` rows from `attach_availability` output. Within one (cik, session) the
     rows are applied in the input order (key, acceptance, accession), so a later filing's
-    version of a period wins. Pure Python over one pass of the rows (no per-group frames)."""
+    version of a period wins. The M4 keys (`LEGACY_KEYS`, + `accruals`) and the M7 keys are
+    folded in two independent passes (M4 rows stay byte-identical); output order is
+    (cik, available_session, key, basis, years_ago)."""
+    legacy = pl.col("key").is_in(sorted(LEGACY_KEYS))
+    parts = [
+        _pit_pass(facts.filter(legacy), DERIVED_FLOW),
+        _pit_pass(facts.filter(~legacy), {}),
+    ]
+    out = pl.concat(parts)
+    return out.sort("cik", "available_session", "key", "basis", "years_ago", maintain_order=True)
+
+
+def _pit_pass(facts: pl.DataFrame, derived: Mapping[str, tuple[str, str]]) -> pl.DataFrame:
+    """One pass of `pit_values` over the given facts. Pure Python over the rows."""
     cols: dict[str, list[Any]] = {k: [] for k in VALUES_SCHEMA}
     f = facts.select("cik", "available_session", "key", "start", "end", "value", "accn").sort(
         "cik", "available_session", maintain_order=True
@@ -425,14 +514,14 @@ def pit_values(facts: pl.DataFrame) -> pl.DataFrame:
             touched: set[str] = set()
             accn = ""
             for _, _, key, s, e, v, a in day:
-                state.setdefault(key, {})[(s, e) if BY_KEY[key].kind == "flow" else e] = v
+                dur = BY_KEY[key].kind in DURATION_KINDS
+                state.setdefault(key, {})[(s, e) if dur else e] = v
                 touched.add(key)
                 accn = a  # last filing applied this session (informational)
             current: dict[str, Valued] = {}
             for key in sorted(touched):
-                fn = flow_values if BY_KEY[key].kind == "flow" else instant_values
-                current[key] = fn(state[key])
-            for dkey, (a, b) in DERIVED_FLOW.items():
+                current[key] = _key_values(key, state[key])
+            for dkey, (a, b) in derived.items():
                 if a in touched or b in touched:
                     va = current.get(a) or flow_values(state.get(a, {}))
                     vb = current.get(b) or flow_values(state.get(b, {}))
@@ -515,7 +604,7 @@ def build_xbrl(
     parts = [*read_companyfacts(zp, ciks)] if ciks else []
     raw = pl.concat(parts) if parts else pl.DataFrame(schema=RAW_SCHEMA)
     n_raw = raw.height
-    facts = select_versions(raw)
+    facts = derive_facts(select_versions(raw))
     del raw
     data_sessions = pl.read_parquet(paths.calendar, columns=["session"])["session"].to_list()
     sessions = availability_calendar(data_sessions, MIN_FILED)
@@ -560,6 +649,8 @@ def build_xbrl(
 
 __all__ = [
     "BALANCE_CONCEPTS",
+    "LEGACY_KEYS",
+    "PER_SHARE_CONCEPTS",
     "COMPANYFACTS_URL",
     "CONCEPTS",
     "FLOW_BASES",
@@ -567,6 +658,7 @@ __all__ = [
     "accession_availability",
     "attach_availability",
     "build_xbrl",
+    "derive_facts",
     "find_companyfacts",
     "flow_values",
     "instant_values",
