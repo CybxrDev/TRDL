@@ -586,7 +586,7 @@ def test_universe_keys_and_portfolio_keys() -> None:
     ("extra", "code", "line", "col"),
     [
         ("entry: close > 6\n", "E206", 5, 1),
-        ("entry_short: x\n", "E305", 5, 1),
+        ("entry_short:\n  rank: x asc\n", "E205", 5, 1),
         ("entyr: x\n", "E202", 5, 1),
         ("portfolio:\n  max_per_sector: 2\n", "E305", 6, 3),
         ("portfolio:\n  max_postions: 2\n", "E202", 6, 3),

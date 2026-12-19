@@ -38,9 +38,12 @@ from trdl.dsl.errors import (
     E307,
     E308,
     E309,
+    E311,
+    E312,
     E401,
     E402,
     E403,
+    E410,
     E501,
     E502,
     E503,
@@ -257,6 +260,10 @@ class _Checker:
         self._condition(r.entry.when, _Ctx("entry"), "entry condition")
         if r.entry.rank is not None:
             self._rank(r.entry.rank)
+        if r.entry_short is not None:
+            self._condition(r.entry_short.when, _Ctx("entry_short"), "entry_short condition")
+            if r.entry_short.rank is not None:
+                self._rank(r.entry_short.rank)
         self._exit(r.exit)
         self._size(r.size)
         self._portfolio(r)
@@ -566,6 +573,14 @@ class _Checker:
         for arg in spec.args:
             node = bound[arg.name]
             where = f"{name}({arg.name})"
+            if arg.kind == "expr" and spec.category == "xs" and arg.name == "by":
+                bad = self._by_violation(node)
+                if bad is not None:
+                    self._mark_used(node)
+                    self.err(E410, bad.span, f"{where}: the group key cannot use "
+                             f"{_by_what(bad)}")  # fmt: skip
+                    failed = True
+                    continue
             if arg.kind == "expr":
                 dim, lx = self._expr(node, inner)
                 warm = max(warm, lx)
@@ -640,6 +655,19 @@ class _Checker:
         if result.startswith("="):
             result = dims[result[1:]] or F.NUMBER
         return result, warm + spec.warmup(windows)
+
+    def _by_violation(self, node: A.Expr) -> A.Expr | None:
+        """First cross-sectional call or position-state identifier inside a `by=` key (E410)."""
+        for n in A.walk(node):
+            if isinstance(n, A.Call):
+                spec = F.FUNCTIONS.get(n.name)
+                if spec is not None and spec.category == "xs":
+                    return n
+            elif isinstance(n, A.Ident) and n.name not in self.params:
+                spec = F.FUNCTIONS.get(n.name)
+                if spec is not None and spec.category == "state":
+                    return n
+        return None
 
     def _bind(self, spec: F.FunctionSpec, e: A.Call) -> dict[str, A.Expr] | None:
         sig = f"signature: {spec.signature()}"
@@ -737,7 +765,12 @@ class _Checker:
             self._condition(ex.when, _Ctx("exit.when", state_ok=True), "exit condition")
 
     def _size(self, s: A.Size) -> None:
-        if s.amount is not None:
+        if s.kind == "weight" and s.amount is not None:
+            dim = self._typed(s.amount, _Ctx("size"))
+            if dim is not None and dim not in F.NUMBER_LIKE | {F.DOLLARS}:
+                self.err(E304, s.amount.span, f"weight by must be a number or dollars (e.g. "
+                         f"close * shares_outstanding), got {_disp(dim)}")  # fmt: skip
+        elif s.amount is not None:
             dim = self._typed(s.amount, _Ctx("size"))
             vals = self._const_values(s.amount)
             if dim is not None and dim not in F.NUMBER_LIKE:
@@ -786,6 +819,73 @@ class _Checker:
             if rank is None or rank.top is None:
                 span = p.span if p is not None else r.span
                 self.err(E205, span, f"rebalance: {rebalance} needs an entry rank with 'top N'")
+            short = r.entry_short
+            if short is not None and (short.rank is None or short.rank.top is None):
+                self.err(E205, short.span, f"rebalance: {rebalance} needs an entry_short rank "
+                         "with 'top N'")  # fmt: skip
+        self._m7_portfolio(r, rebalance)
+
+    def _m7_portfolio(self, r: A.Rule, rebalance: str | None) -> None:
+        """sides-and-weights grammar (G2/G4): E311 sides, E312 weighting/re-weighting, the M7
+        portfolio keys."""
+        p = r.portfolio or A.Portfolio()
+        two_sided = r.direction == "long_short"
+        if two_sided and r.entry_short is None:
+            self.err(E311, r.entry.span, "direction: long_short needs an entry_short section",
+                     "add 'entry_short:' with 'when' (and 'rank ... top N')")  # fmt: skip
+        if r.entry_short is not None and not two_sided:
+            self.err(E311, r.entry_short.span, "entry_short needs direction: long_short")
+        for key in ("max_short_positions", "hold_rank_short"):
+            e = getattr(p, key)
+            if e is not None:
+                self._typed(e, _Ctx("portfolio"))
+                self._int_const(e, key, E309, 1)
+                if not two_sided:
+                    self.err(E311, e.span, f"{key} needs direction: long_short")
+        if p.net_target is not None:
+            self._net_target(p, two_sided)
+        if p.reweight_band is not None:
+            dim = self._typed(p.reweight_band, _Ctx("portfolio"))
+            if dim is not None and dim not in F.NUMBER_LIKE:
+                self.err(E304, p.reweight_band.span, f"reweight_band must be a fraction, got "
+                         f"{_disp(dim)}")  # fmt: skip
+            elif self._const_values(p.reweight_band) is None:
+                self.err(E309, p.reweight_band.span, "reweight_band must be a constant (literal "
+                         "or param)")  # fmt: skip
+            else:
+                self._fraction_const(p.reweight_band, "reweight_band", True, False)
+        daily = rebalance in (None, "daily")
+        if r.size.kind == "weight" and daily:
+            self.err(E312, r.size.span, "size: weight by needs rebalance: weekly or monthly "
+                     "(weights are normalised over the full target set)")  # fmt: skip
+        if p.reweight:
+            if daily:
+                self.err(E312, p.span, "reweight: yes needs rebalance: weekly or monthly")
+            if r.size.kind not in ("equal", "weight", "fixed"):
+                self.err(E312, r.size.span, f"reweight: yes needs size 'equal weight', "
+                         f"'weight by' or '<x> of equity', not {r.size.kind}")  # fmt: skip
+
+    def _net_target(self, p: A.Portfolio, two_sided: bool) -> None:
+        e = p.net_target
+        assert e is not None
+        if not two_sided:
+            self.err(E311, e.span, "net_target needs direction: long_short")
+        dim = self._typed(e, _Ctx("portfolio"))
+        if dim is not None and dim not in F.NUMBER_LIKE:
+            self.err(E304, e.span, f"net_target must be a fraction, got {_disp(dim)}")
+            return
+        vals = self._const_values(e)
+        if vals is None:
+            self.err(E309, e.span, "net_target must be a constant (literal or param)")
+            return
+        gross = self._const_values(p.max_gross) if p.max_gross is not None else [2.0]
+        if not gross:
+            return  # max_gross itself is reported
+        limit = min(gross)
+        bad = [v for v in vals if not abs(v) < limit]
+        if bad:
+            lim, got = _fmt(round(limit * 100, 9)), _fmt(round(bad[0] * 100, 9))
+            self.err(E309, e.span, f"|net_target| must be < max_gross ({lim}%), got {got}%")
 
     # ---------------------------------------------------------------- phase 7: warnings
     def _warnings(self) -> None:
@@ -810,6 +910,13 @@ class _Checker:
 
 # --------------------------------------------------------------------------------------------
 # Dimension algebra (§4.2)
+
+
+def _by_what(n: A.Expr) -> str:
+    if isinstance(n, A.Call):
+        return f"cross-sectional function '{n.name}'"
+    assert isinstance(n, A.Ident)
+    return f"position state '{n.name}'"
 
 
 def _disp(dim: str) -> str:

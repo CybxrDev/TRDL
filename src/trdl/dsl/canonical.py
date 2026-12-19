@@ -13,6 +13,11 @@ Invariants.
   slot's unit (``stop: 0.03`` == ``stop: 3%``, ``max_hold: 5`` == ``max_hold: 5d``,
   ``within=2`` == ``within=2d``), universe type/ticker lists are sorted and de-duplicated and
   params are sorted by name. `desugar` is idempotent and never changes semantics.
+* **M7 syntax (D-066 hash stability, M7 spec §1.1).** ``entry_short`` prints only when written
+  (right after ``entry``); ``direction: long_short`` makes ``max_gross: 200%`` explicit (single-
+  sided rules keep 100 %); the M7 portfolio keys are dropped by `desugar` when written at their
+  default (``max_short_positions`` = ``max_positions``, ``hold_rank_short`` = short ``top``,
+  ``net_target: 0%``, ``reweight: no``, ``reweight_band: 20%``) and printed only when set.
 * **Printer.** One fixed text per desugared AST (§11): section order of §3, keyed forms only,
   2-space indent, one key per line, minimal parentheses. Fraction literals print as ``%`` and
   sessions as ``<n>d`` because the dimension hint is semantic. A
@@ -55,6 +60,8 @@ DEFAULT_TYPES = ("CS",)
 DEFAULT_MAX_POSITIONS = 10
 DEFAULT_REBALANCE = "daily"
 DEFAULT_MAX_GROSS = 1.0
+DEFAULT_MAX_GROSS_LONG_SHORT = 2.0  # P-M7-3 / D-067
+DEFAULT_REWEIGHT_BAND = 0.20
 DEFAULT_BENCHMARK = "SPY"
 _MAX_POSITION_FLOOR = 0.10
 
@@ -189,6 +196,24 @@ def _default_max_position(max_positions: A.Expr) -> A.Expr | None:
     return A.Number(value, "fraction", "%")
 
 
+def _entry(e: A.Entry) -> A.Entry:
+    rank = e.rank
+    if rank is not None:
+        rank = dataclasses.replace(rank, expr=desugar_expr(rank.expr), top=_opt(rank.top))
+    return dataclasses.replace(e, when=desugar_expr(e.when), rank=rank)
+
+
+def _unless_default(e: A.Expr | None, default: A.Expr | None) -> A.Expr | None:
+    """``None`` when ``e`` is AST-equal to its (desugared) default: written-at-default keys
+    hash like omitted ones (M7 spec §1.1)."""
+    return None if e is not None and default is not None and A.ast_equal(e, default) else e
+
+
+def _unless_value(e: A.Expr | None, default: float) -> A.Expr | None:
+    """``None`` when ``e`` is the literal ``default`` (any unit spelling, e.g. ``0`` / ``0%``)."""
+    return None if isinstance(e, A.Number) and float(e.value) == default else e
+
+
 def desugar(rule: A.Rule) -> A.Rule:
     """The canonical AST of ``rule`` (see module docstring). Idempotent."""
     params = None
@@ -206,10 +231,10 @@ def desugar(rule: A.Rule) -> A.Rule:
         where=where,
     )
 
-    rank = rule.entry.rank
-    if rank is not None:
-        rank = dataclasses.replace(rank, expr=desugar_expr(rank.expr), top=_opt(rank.top))
-    entry = dataclasses.replace(rule.entry, when=desugar_expr(rule.entry.when), rank=rank)
+    entry = _entry(rule.entry)
+    rank = entry.rank
+    entry_short = _entry(rule.entry_short) if rule.entry_short is not None else None
+    direction = rule.direction or "long"
 
     ex = rule.exit
     exit_ = dataclasses.replace(
@@ -222,7 +247,7 @@ def desugar(rule: A.Rule) -> A.Rule:
     )
 
     s = rule.size
-    amount = _opt(s.amount, _frac) if s.kind != "equal" else _opt(s.amount)
+    amount = _opt(s.amount, _frac) if s.kind not in ("equal", "weight") else _opt(s.amount)
     size = dataclasses.replace(s, amount=amount, using=_opt(s.using))
 
     p = rule.portfolio or A.Portfolio()
@@ -234,10 +259,14 @@ def desugar(rule: A.Rule) -> A.Rule:
         max_position = _default_max_position(max_positions)
     max_gross = _opt(p.max_gross, _frac)
     if max_gross is None:
-        max_gross = A.Number(DEFAULT_MAX_GROSS, "fraction", "%")
+        default_gross = (
+            DEFAULT_MAX_GROSS_LONG_SHORT if direction == "long_short" else DEFAULT_MAX_GROSS
+        )
+        max_gross = A.Number(default_gross, "fraction", "%")
     hold_rank = _opt(p.hold_rank)
     if hold_rank is None and rank is not None:
         hold_rank = rank.top
+    short_top = entry_short.rank.top if entry_short and entry_short.rank else None
     portfolio = dataclasses.replace(
         p,
         max_positions=max_positions,
@@ -247,13 +276,19 @@ def desugar(rule: A.Rule) -> A.Rule:
         max_new_per_day=_opt(p.max_new_per_day),
         max_gross=max_gross,
         benchmark=p.benchmark or DEFAULT_BENCHMARK,
+        max_short_positions=_unless_default(_opt(p.max_short_positions), max_positions),
+        hold_rank_short=_unless_default(_opt(p.hold_rank_short), short_top),
+        net_target=_unless_value(_opt(p.net_target, _frac), 0.0),
+        reweight=True if p.reweight else None,
+        reweight_band=_unless_value(_opt(p.reweight_band, _frac), DEFAULT_REWEIGHT_BAND),
     )
     return dataclasses.replace(
         rule,
         entry=entry,
+        entry_short=entry_short,
         exit=exit_,
         size=size,
-        direction=rule.direction or "long",
+        direction=direction,
         params=params,
         universe=universe,
         portfolio=portfolio,
@@ -411,7 +446,17 @@ def _size_text(s: A.Size) -> str:
     if s.kind == "target_vol":
         using = format_expr(s.using) if s.using is not None else ""
         return f"target_vol {amount} using {using}"
+    if s.kind == "weight":
+        return f"weight by {amount}"
     return f"{amount} of equity"
+
+
+def _entry_block(header: str, e: A.Entry) -> str:
+    keys = [("when", format_expr(e.when))]
+    if e.rank is not None:
+        top = f" top {format_expr(e.rank.top)}" if e.rank.top is not None else ""
+        keys.append(("rank", f"{format_expr(e.rank.expr)} {e.rank.order}{top}"))
+    return _block(header, keys)
 
 
 def _sections(rule: A.Rule, floats: frozenset[str]) -> list[tuple[str, str]]:
@@ -438,12 +483,9 @@ def _sections(rule: A.Rule, floats: frozenset[str]) -> list[tuple[str, str]]:
         keys.append(("where", format_expr(u.where)))
     out.append(("universe", _block("universe", keys)))
 
-    keys = [("when", format_expr(rule.entry.when))]
-    rank = rule.entry.rank
-    if rank is not None:
-        top = f" top {format_expr(rank.top)}" if rank.top is not None else ""
-        keys.append(("rank", f"{format_expr(rank.expr)} {rank.order}{top}"))
-    out.append(("entry", _block("entry", keys)))
+    out.append(("entry", _entry_block("entry", rule.entry)))
+    if rule.entry_short is not None:
+        out.append(("entry_short", _entry_block("entry_short", rule.entry_short)))
 
     ex = rule.exit
     keys = [
@@ -466,7 +508,9 @@ def _sections(rule: A.Rule, floats: frozenset[str]) -> list[tuple[str, str]]:
         values: dict[str, object] = {f.name: getattr(p, f.name) for f in dataclasses.fields(p)}
         for k in PORTFOLIO_KEYS:
             v = values[k]
-            if isinstance(v, str):
+            if isinstance(v, bool):
+                keys.append((k, "yes" if v else "no"))
+            elif isinstance(v, str):
                 keys.append((k, _name(v) if k == "benchmark" else v))
             elif v is not None:
                 keys.append((k, format_expr(v)))  # type: ignore[arg-type]

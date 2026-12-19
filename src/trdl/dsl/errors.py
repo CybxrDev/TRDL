@@ -3,7 +3,7 @@
 Invariants:
 - Positions are 1-based. A `Span` covers ``(line, col)`` up to ``(end_line, end_col)`` with
   ``end_col`` **exclusive** (the token ``smaa`` at column 16 has ``end_col == 20``).
-- Every diagnostic carries a catalogue code (``E1xx``..``E5xx`` errors, ``W1xx`` warnings);
+- Every diagnostic carries a catalogue code (``E1xx``..``E6xx`` errors, ``W1xx`` warnings);
   the severity is derived from the code's prefix, never stored separately.
 - `render` output is deterministic: diagnostics are printed in the order given (callers sort
   by position, spec §7), each as a header, a source excerpt with carets, and an optional hint.
@@ -69,14 +69,20 @@ E306 = "E306"  # duplicate exit key
 E307 = "E307"  # no exit rule
 E308 = "E308"  # condition must be boolean
 E309 = "E309"  # invalid value for a key
+E311 = "E311"  # entry_short / short-side keys <=> direction: long_short
+E312 = "E312"  # weight by / reweight need rebalance weekly|monthly (and a compatible size)
 E401 = "E401"  # lag must be a positive integer constant
 E402 = "E402"  # position state outside exit.when
 E403 = "E403"  # position state windowed
+E410 = "E410"  # by= group key uses a cross-sectional call or position state
 E501 = "E501"  # param default/bounds out of order
 E502 = "E502"  # param default not on grid
 E503 = "E503"  # param step not positive
 E504 = "E504"  # param unit kinds differ
 E505 = "E505"  # duplicate or invalid param / override
+E601 = "E601"  # ensemble weights/params swept (range, grid or off-grid value)
+E602 = "E602"  # ensemble member file hash differs from the declared hash
+E603 = "E603"  # ensemble member param unknown or missing
 W101 = "W101"  # unused param
 W102 = "W102"  # no rank clause
 W103 = "W103"  # param without range
@@ -104,17 +110,23 @@ CODES: dict[str, str] = {
     E307: "no exit rule: positions would never close",
     E308: "condition must be true/false",
     E309: "invalid value for this key",
+    E311: "entry_short and direction: long_short go together",
+    E312: "weight by / reweight need rebalance: weekly or monthly",
     E401: (
         "lag must be a positive integer constant: x[n] looks n bars back; "
         "future values are never available"
     ),
     E402: "position state is only available inside exit.when",
     E403: "position state cannot be windowed",
+    E410: "a by= group key cannot use cross-sectional functions or position state",
     E501: "param must satisfy lo <= default <= hi",
     E502: "param default not on grid",
     E503: "param step must be > 0",
     E504: "param default, bounds and step must share one unit kind",
     E505: "duplicate or invalid param",
+    E601: "ensemble weights/params may not be swept",
+    E602: "ensemble member rule changed: its rule_body_hash differs from the declared hash",
+    E603: "ensemble member param unknown or missing (list every param of the member)",
     W101: "unused param",
     W102: "no rank clause: entries tie-broken by hash(sid, session)",
     W103: "param without range: fixed, never swept or stability-tested",

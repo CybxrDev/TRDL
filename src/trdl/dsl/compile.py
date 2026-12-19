@@ -235,7 +235,7 @@ def _combine(e: A.Expr, kids: list[Val], conv: _Conv) -> Val:
     if name in ("sign", "log", "sqrt"):
         fn = {"sign": sm.sign, "log": sm.log, "sqrt": sm.sqrt}[name]
         return Val(fn(kids[0].expr), F.NUMBER)
-    if name in ("min", "max", "if_else"):
+    if name in ("min", "max", "if_else", "coalesce"):
         a, b = kids[-2:]
         d = _unify(a.dim, b.dim)
         if d is None:
@@ -244,6 +244,8 @@ def _combine(e: A.Expr, kids: list[Val], conv: _Conv) -> Val:
         ea, eb = conv.to(a, sp, d), conv.to(b, sp, d)
         if name == "if_else":
             return Val(sm.if_else(kids[0].expr, ea, eb), d, sp)
+        if name == "coalesce":
+            return Val(sm.coalesce(ea, eb), d, sp)
         return Val((sm.min_ if name == "min" else sm.max_)(ea, eb), d, sp)
     raise CompileError(f"not an elementwise function: {name}")
 
@@ -579,14 +581,22 @@ class _Builder:
         mask = self.sets[sset]
         conv = _Conv()
         kids = [mask]
-        if spec.args:
+        # `by=`: the group key is its own node, computed before this one; a constant
+        # key is one group and compiles to the ungrouped expression. The CSE key (canonical
+        # text) carries `by` unless it is the omitted default.
+        by: pl.Expr | None = None
+        g = self.build(bound["by"], sset)
+        if g.const is None:
+            kids.append(g)
+            by = g.expr
+        if "x" in bound:
             x = self.build(bound["x"], sset)
             kids.append(x)
             ex = conv.to(x, RAW, x.dim) if x.dim in SPACED else x.expr
-            expr = spec.impl(ex, mask.expr)  # type: ignore[misc]
+            expr = spec.impl(ex, mask.expr, by)  # type: ignore[misc]
             dim = x.dim if spec.result == "=x" else spec.result
         else:
-            expr = spec.impl(mask.expr)  # type: ignore[misc]
+            expr = spec.impl(mask.expr, by)  # type: ignore[misc]
             dim = spec.result
         space = RAW if dim in SPACED else None
         warm = max((k.warm for k in kids[1:]), default=0)
@@ -984,6 +994,11 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
     """Compile a parsed rule that `check` accepted (`report` supplies the resolved params,
     integer-ness from the source spelling, and the rule warmup)."""
     report.raise_on_error()
+    p0 = rule.portfolio
+    if rule.entry_short is not None or rule.size.kind == "weight" or (p0 and p0.reweight):
+        # Parses/checks these; compiling them is portfolio compile. Never run them
+        # one-sided/unsized.
+        raise CompileError("entry_short / weight by / reweight are not compiled yet")
     r = _prepare_rule(rule, report)
     assert r.universe is not None and r.portfolio is not None
     bench = r.portfolio.benchmark or "SPY"

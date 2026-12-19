@@ -49,17 +49,21 @@ LIST_CALL = "[]"
 
 SECTIONS = (
     "name", "version", "description", "direction", "params", "universe",
-    "entry", "exit", "size", "portfolio",
+    "entry", "entry_short", "exit", "size", "portfolio",
 )  # fmt: skip
 REQUIRED_SECTIONS = ("name", "entry", "exit", "size")
-RESERVED_SECTIONS = frozenset({"entry_short"})
+RESERVED_SECTIONS: frozenset[str] = frozenset()
 UNIVERSE_KEYS = ("types", "tickers", "include_uncertain", "where")
 ENTRY_KEYS = ("when", "rank")
 EXIT_KEYS = ("stop", "target", "trailing", "max_hold", "when")
 PORTFOLIO_KEYS = (
     "max_positions", "max_position", "rebalance", "hold_rank",
     "max_new_per_day", "max_gross", "benchmark",
+    # sides-and-weights grammar (G2/G4): contextual key names, printed only when written and
+    # non-default
+    "max_short_positions", "hold_rank_short", "net_target", "reweight", "reweight_band",
 )  # fmt: skip
+DIRECTIONS = ("long", "short", "long_short")
 RESERVED_KEYS = frozenset({"max_per_sector"})
 SUGAR_KEYS = {"gain": "target", "loss": "stop", "drawdown": "trailing", "held": "max_hold"}
 
@@ -317,7 +321,10 @@ class _ExprParser:
             return items
         while True:
             tok = self.s.peek()
-            if tok.kind == "IDENT" and self.s.at("=", 1) and tok.text not in KEYWORDS:
+            # `by` is a keyword (rank by) but also the contextual `by=` keyword argument of
+            # the cross-sectional functions; `by =` was never valid elsewhere.
+            kw_ok = tok.text not in KEYWORDS or tok.text == "by"
+            if tok.kind == "IDENT" and self.s.at("=", 1) and kw_ok:
                 self.s.next()
                 self.s.next()
                 value = self.expr()
@@ -469,6 +476,7 @@ class _RuleParser:
             "params": self._sec_params,
             "universe": self._sec_universe,
             "entry": self._sec_entry,
+            "entry_short": self._sec_entry,
             "exit": self._sec_exit,
             "size": self._sec_size,
             "portfolio": self._sec_portfolio,
@@ -591,6 +599,7 @@ class _RuleParser:
             params=v.get("params"),  # type: ignore[arg-type]
             universe=v.get("universe"),  # type: ignore[arg-type]
             portfolio=v.get("portfolio"),  # type: ignore[arg-type]
+            entry_short=v.get("entry_short"),  # type: ignore[arg-type]
             span=span,
         )
 
@@ -646,12 +655,15 @@ class _RuleParser:
         def run() -> str:
             s = self._stream(self._all_tokens(sec), sec.end)
             tok = s.next()
-            if tok.kind != "IDENT" or tok.text not in ("long", "short"):
+            if tok.kind != "IDENT" or tok.text not in DIRECTIONS:
                 if tok.kind == "EOF":
                     s.pos -= 1
-                    s.unexpected("expected 'long' or 'short'")
+                    s.unexpected("expected 'long', 'short' or 'long_short'")
                 _fail(
-                    E309, tok.span, f"invalid direction {_describe(tok)}", "use 'long' or 'short'"
+                    E309,
+                    tok.span,
+                    f"invalid direction {_describe(tok)}",
+                    "use 'long', 'short' or 'long_short'",
                 )
             s.expect_end()
             return tok.text
@@ -843,13 +855,15 @@ class _RuleParser:
         return A.Rank(expr, tok.text, top, span=expr.span.merge(last))  # type: ignore[arg-type]
 
     def _sec_entry(self, sec: _Section) -> None:
+        """``entry`` and ``entry_short`` (M7 G2: same shape, bare or keyed)."""
+        name = sec.name.text
         span = sec.name.span.merge(sec.end)
         if self._bare_or_keyed(sec):
             keys = self._run_keys(sec, ENTRY_KEYS, {"when": self._expr_key, "rank": self._rank})
             if "when" not in keys:
-                if "entry" not in self.failed:
+                if name not in self.failed:
                     self.diags.append(
-                        diag(E205, sec.name.span, "section 'entry' needs a 'when' key")
+                        diag(E205, sec.name.span, f"section '{name}' needs a 'when' key")
                     )
                 return
             self._set(sec, A.Entry(keys["when"], keys.get("rank"), span=span))  # type: ignore[arg-type]
@@ -866,7 +880,7 @@ class _RuleParser:
             ):
                 if rank_at is not None:
                     self.diags.append(diag(E206, toks[0].span, "duplicate 'rank by' clause"))
-                    self.failed.add("entry")
+                    self.failed.add(name)
                     rank_toks = None
                     continue
                 rank_at, rank_toks = toks[0], list(toks[2:])
@@ -874,11 +888,11 @@ class _RuleParser:
                 rank_toks.extend(toks)
             elif rank_at is None:
                 when_toks.extend(toks)
-        when = self._unit("entry", lambda: self._expr(when_toks, sec.end))
+        when = self._unit(name, lambda: self._expr(when_toks, sec.end))
         rank = None
         if rank_toks is not None and rank_at is not None:
             end = rank_toks[-1].span if rank_toks else rank_at.span
-            rank = self._unit("entry", lambda: self._rank(rank_toks, end))  # type: ignore[arg-type]
+            rank = self._unit(name, lambda: self._rank(rank_toks, end))  # type: ignore[arg-type]
         if when is not None and (rank_at is None or rank is not None):
             self._set(sec, A.Entry(when, rank, span=span))  # type: ignore[arg-type]
 
@@ -906,6 +920,11 @@ class _RuleParser:
                 s.expect("weight", "'weight' (size: equal weight)")
                 s.expect_end()
                 return A.Size("equal", span=span)
+            if s.accept("weight"):  # M7 G4: `weight` was already a keyword, never an amount
+                s.expect("by", "'by' (size: weight by <expr>)")
+                amount = _expr_unit(s, self.src)
+                s.expect_end()
+                return A.Size("weight", amount, span=span)
             if s.accept("target_vol"):
                 amount = _expr_unit(s, self.src)
                 s.expect("using", "'using' (size: target_vol <x> using <expr>)")
@@ -948,6 +967,7 @@ class _RuleParser:
         )
         parsers["rebalance"] = rebalance
         parsers["benchmark"] = bench
+        parsers["reweight"] = self._word(dict(_BOOL_WORDS), "yes or no")
         keys = self._run_keys(sec, PORTFOLIO_KEYS, parsers)
         self._set(sec, A.Portfolio(**keys, span=span))  # type: ignore[arg-type]
 

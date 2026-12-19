@@ -199,7 +199,7 @@ class Exit:
     span: Span = _span()
 
 
-SizeKind = Literal["fixed", "equal", "risk", "target_vol"]
+SizeKind = Literal["fixed", "equal", "risk", "target_vol", "weight"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,7 +207,9 @@ class Size:
     """Sizing form (spec §3.4).
 
     - ``fixed``: ``<amount> of equity``; ``equal``: ``equal weight`` (no amount);
-    - ``risk``: ``risk <amount> of equity``; ``target_vol``: ``target_vol <amount> using <using>``.
+    - ``risk``: ``risk <amount> of equity``; ``target_vol``: ``target_vol <amount> using <using>``;
+    - ``weight``: ``weight by <amount>`` (M7 G4; ``amount`` is the raw weight expression,
+      evaluated at the signal close, never a fraction slot).
     """
 
     kind: SizeKind
@@ -218,7 +220,11 @@ class Size:
 
 @dataclass(frozen=True, slots=True)
 class Portfolio:
-    """Portfolio keys (spec §3.5); ``None`` = not written (default applies)."""
+    """Portfolio keys (spec §3.5); ``None`` = not written (default applies).
+
+    M7 keys (``max_short_positions`` .. ``reweight_band``, M7 spec §3.1/§5.1) stay ``None``
+    after `canonical.desugar` when they equal their default, so they never enter the hash.
+    """
 
     max_positions: Expr | None = None
     max_position: Expr | None = None
@@ -227,12 +233,23 @@ class Portfolio:
     max_new_per_day: Expr | None = None
     max_gross: Expr | None = None
     benchmark: str | None = None
+    max_short_positions: Expr | None = None
+    hold_rank_short: Expr | None = None
+    net_target: Expr | None = None
+    reweight: bool | None = None
+    reweight_band: Expr | None = None
     span: Span = _span()
+
+
+Direction = Literal["long", "short", "long_short"]
 
 
 @dataclass(frozen=True, slots=True)
 class Rule:
-    """A whole ``.trdl`` file. ``name/version/description`` are display-only metadata (P-5)."""
+    """A whole ``.trdl`` file. ``name/version/description`` are display-only metadata (P-5).
+
+    ``entry_short`` (M7 G2) is the short leg of a ``direction: long_short`` rule (E311 both ways).
+    """
 
     name: str
     entry: Entry
@@ -240,10 +257,11 @@ class Rule:
     size: Size
     version: str | None = None
     description: str | None = None
-    direction: Literal["long", "short"] | None = None
+    direction: Direction | None = None
     params: Params | None = None
     universe: Universe | None = None
     portfolio: Portfolio | None = None
+    entry_short: Entry | None = None
     span: Span = _span()
 
 
