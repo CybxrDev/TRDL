@@ -22,6 +22,7 @@ import datetime as dt
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import polars as pl
@@ -84,6 +85,18 @@ def equity_series(equity: pl.DataFrame | Sequence[EquityRow] | EquitySeries) -> 
         tuple(
             float(r.positions_value) if r.net_value is None else float(r.net_value) for r in rows
         ),
+    )
+
+
+def read_equity_csv(path: Path) -> pl.DataFrame:
+    """A run's `equity.csv` with `session` as Date and every value column as Float64.
+
+    Schema is forced (no inference): a long run can start with integer-looking values (e.g.
+    `positions_value` 0) and switch to floats after the inference window."""
+    df = pl.read_csv(path, infer_schema=False)
+    return df.with_columns(
+        pl.col("session").str.to_date(),
+        *(pl.col(c).cast(pl.Float64) for c in df.columns if c != "session"),
     )
 
 

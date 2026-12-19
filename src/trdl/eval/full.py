@@ -17,6 +17,10 @@ Invariants.
   approximation, informational).
 * D-059 minute mode (C13) runs only with `minute=True` (a `variant` run on R, i.e. dev+val,
   same strategy hash); otherwise C13 is `pending`.
+* D-065 funnel: an existing stage-1 screen record (`eval.screen.find_screen`, verified against
+  the run log) for the same strategy hash is reused — attached to the report (dev-period
+  screen verdict, run ids) instead of being recomputed; the panel / input cache it warmed
+  serves the dev years of the R run. No screen ⇒ a note (not a refusal).
 * A component that cannot run (e.g. R too short for walk-forward folds) leaves its inputs
   None ⇒ the criterion is `insufficient` (a fail), with the reason in `notes`.
 """
@@ -40,6 +44,7 @@ from trdl.engine.portfolio import TradeRecord
 from trdl.eval import metrics as em
 from trdl.eval import stats as st
 from trdl.eval.baselines import BaselineReport, period_key, run_baselines
+from trdl.eval.metrics import read_equity_csv
 from trdl.eval.regimes import (
     BenchmarkStore,
     RegimeConfig,
@@ -49,12 +54,14 @@ from trdl.eval.regimes import (
     regime_report,
 )
 from trdl.eval.runner import RESEARCH, Evaluator, PeriodArg, RunOutcome
+from trdl.eval.screen import find_screen
 from trdl.eval.stability import StabilityResult, stability
 from trdl.eval.trials import TrialStatus, trial_status
 from trdl.eval.verdict import Evidence, MinuteEvidence, Verdict, VerdictCriteria, judge
 from trdl.eval.walkforward import WFConfig, WFResult, walk_forward
 from trdl.safeguards.periods import effective_periods
 from trdl.safeguards.runlog import CodeVersion
+from trdl.strategies import strategy_hash as strategy_hash_of
 
 COMPONENTS = ("baselines", "wf", "anchored", "stability", "regimes")
 
@@ -130,6 +137,7 @@ class FullEval:
     cfg: EngineConfig
     notes: tuple[str, ...]
     timings: Mapping[str, float]
+    screen: Mapping[str, Any] | None = None  # D-065 stage-1 screen record, if one exists
 
 
 def new_eval_id(now: dt.datetime | None = None) -> str:
@@ -219,16 +227,6 @@ def alpha_vs(daily: pl.DataFrame, bench: pl.DataFrame) -> st.AlphaResult | None:
     return st.alpha_newey_west(j.get_column("ret").to_numpy(), j.get_column("b").to_numpy())
 
 
-def read_equity_csv(path: Path) -> pl.DataFrame:
-    """A run's `equity.csv` with every value column as Float64 (a long run can start with
-    integer-looking values, e.g. `positions_value` 0, and switch to floats later)."""
-    df = pl.read_csv(path, infer_schema=False)
-    return df.with_columns(
-        pl.col("session").str.to_date(),
-        *(pl.col(c).cast(pl.Float64) for c in df.columns if c != "session"),
-    )
-
-
 def _f(x: float | None) -> float | None:
     return None if x is None or not math.isfinite(x) else float(x)
 
@@ -238,41 +236,7 @@ def _f(x: float | None) -> float | None:
 
 def run_minute(ev: Evaluator, params: Mapping[str, Any], period: PeriodArg) -> RunOutcome:
     """The rule with the minute fill model on `period` (logged as a `variant`)."""
-    from trdl.engine.engine import run_backtest
-    from trdl.engine.minute_mode import MinuteMode
-    from trdl.eval.runner import _outcome
-    from trdl.minute.cache import MinuteCache, MinuteSource
-
-    t0 = time.perf_counter()
-    spec = ev.resolve(period)
-    strategy = ev.load(params)
-    store = ev._store(ev.cfg)
-    mm = MinuteMode(MinuteSource(MinuteCache(ev.settings)), store.ticker_map())
-    res = run_backtest(
-        strategy,
-        spec,
-        ev.cfg,
-        ev.settings,
-        family=ev.family or strategy.display_name,
-        run_kind="variant",
-        store=store,
-        runlog=ev.runlog,
-        code_version=ev.code_version,
-        minute=mm,
-        eval_id=ev.eval_id,
-        rule_body_hash=strategy.rule_body_hash,
-    )
-    return _outcome(
-        res,
-        spec,
-        ev.cfg,
-        run_kind="variant",
-        eval_id=ev.eval_id,
-        params=dict(params),
-        variant={"fill_model_minute": 1.0},
-        seconds=time.perf_counter() - t0,
-        cache={},
-    )
+    return ev.run(params, period, run_kind="variant", minute=True)
 
 
 # --------------------------------------------------------------------------- driver
@@ -310,6 +274,13 @@ def run_full(
             timings[name] = time.perf_counter() - t0
             say(f"{name} done in {timings[name]:.0f}s")
 
+    screen = find_screen(ev.runlog, strategy_hash_of(strategy, ev.cfg))
+    if screen is not None:
+        say(f"stage-1 screen {screen['screen_id']}: {screen['one_line']} (reused: dev "
+            "results shown in the report; the evaluator cache it warmed is reused)")  # fmt: skip
+    else:
+        notes.append("no stage-1 screen record for this strategy hash (D-065: `trdl eval "
+                     "screen` first)")  # fmt: skip
     main, variants = timed("main+variants", lambda: ev.evaluate(params, research))
     m = main.metrics
 
@@ -472,6 +443,7 @@ def run_full(
         cfg=ev.cfg,
         notes=tuple(notes),
         timings=timings,
+        screen=screen,
     )
 
 

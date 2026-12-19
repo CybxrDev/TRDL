@@ -187,6 +187,8 @@ def test_eval_page_verdict_first_criteria_and_tables(ew: EvalWorld) -> None:
 
 
 def test_eval_charts_strategy_spy_band(ew: EvalWorld) -> None:
+    # evals now write it; test the absent case first
+    (_eval_dir(ew) / C.BAND_FILE).unlink(missing_ok=True)
     html = ew.client.get(f"/evals/{ew.eval_id}").text
     svgs = _svgs(html)
     assert len(svgs) == 4  # equity, drawdown, years, sensitivity

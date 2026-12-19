@@ -328,8 +328,7 @@ def evaluate_regimes(
     spec = ev.resolve(outcome.period)  # refuses the holdout outside the holdout flow
     store = BenchmarkStore(ev.settings, cfg.benchmark, code_version=ev.code_version)
     bench, breaks = load_benchmark(store, spec.start, spec.end, cfg)
-    eq = pl.read_csv(outcome.run_dir / "equity.csv", try_parse_dates=True)
-    series = em.equity_series(eq.with_columns(pl.col("session").cast(pl.Date)))
+    series = em.equity_series(em.read_equity_csv(outcome.run_dir / "equity.csv"))
     labels = label_sessions(series.sessions, bench, cfg)
     return regime_report(
         series,

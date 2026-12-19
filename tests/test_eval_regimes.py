@@ -263,3 +263,25 @@ def test_evaluate_regimes_on_evaluator_run(settings: Settings) -> None:
     assert sum(r.pnl for r in trend) == pytest.approx(mtm, rel=1e-9, abs=1e-6)
     with pytest.raises(HoldoutError):
         ev.resolve((m.d(START), D(2025, 1, 5)))
+
+
+def test_evaluate_regimes_equity_csv_late_floats(settings: Settings) -> None:
+    """Regression (verdict bug, regimes path): integer-looking values in the first > 100 rows of
+    `equity.csv` and floats later must not break schema inference (schema is forced)."""
+    m = random_mkt(LA_SESS, seed=11)
+    _with_spy(m)
+    build(settings, m)
+    ev = Evaluator(SMA_DIP, settings, EngineConfig(), eval_id="ev-reg2", code_version=clean)
+    out = ev.run({}, (m.d(START), m.d(-1)))
+    sess = out.daily.get_column("session").to_list()
+    assert len(sess) > 110
+    rows = ["session,equity,cash,positions_value"]
+    for i, d in enumerate(sess):
+        if i < 105:
+            rows.append(f"{d},100000,100000,0")
+        else:
+            rows.append(f"{d},100001.5,20970.75,79030.75")
+    (out.run_dir / "equity.csv").write_text("\n".join(rows) + "\n")
+    rep = evaluate_regimes(ev, out, SMALL)
+    trend = [r for r in rep.rows if r.dimension == "trend"]
+    assert sum(r.sessions for r in trend) == len(sess)

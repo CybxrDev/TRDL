@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import Any
 
+from trdl.eval.baselines import BAND_FILE
 from trdl.eval.full import FullEval
 from trdl.eval.metrics import YearRow
 from trdl.eval.verdict import FAILING, PENDING, PROMISING, T_LA_TESTS, fmt
@@ -102,6 +103,7 @@ def report_dict(fe: FullEval) -> dict[str, Any]:
             "engine_config": fe.cfg.to_dict(),
             "notes": list(fe.notes),
             "timings_s": dict(fe.timings),
+            "screen": dict(fe.screen) if fe.screen else None,
         }
     )
 
@@ -151,6 +153,11 @@ def csv_files(fe: FullEval) -> dict[str, bytes]:
         "per_year.csv": _csv(py, py_cols),
         "regimes.csv": fe.regimes.csv_bytes() if fe.regimes else _csv([], ["dimension"]),
         "periods.csv": _csv([dataclasses.asdict(p) for p in fe.periods]),
+        **(
+            {BAND_FILE: band}
+            if fe.baselines is not None and (band := fe.baselines.band_csv_bytes()) is not None
+            else {}
+        ),
     }
 
 
@@ -193,6 +200,13 @@ def render_markdown(fe: FullEval) -> str:
         f"{_n(fe.dsr_neff, 3)} (informational); SR0 hurdle {_n(fe.trials.sr0_ann)} ann. "
         "(robust V[SR], D-063; "
         f"raw-variance hurdle {_n(fe.trials.sr0_raw_ann)}, DSR {_n(fe.dsr_raw, 3)})",
+        "- stage-1 screen (D-065, dev only): "
+        + (
+            f"**{fe.screen['one_line']}** (`{fe.screen['screen_id']}`, dev Sharpe "
+            f"{_n(fe.screen['metrics']['sharpe'])}, {fe.screen['metrics']['n_trades']} trades)"
+            if fe.screen
+            else "none on record"
+        ),
         "",
         "## Criteria (failing first)",
         "",

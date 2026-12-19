@@ -391,10 +391,13 @@ def test_cli_unlock_and_status(cli_env: Path, capsys: pytest.CaptureFixture[str]
     assert "holdout: 2025-01-01 .. latest (unknown" in out and "unlocks: 0" in out
 
     argv = ["holdout", "unlock", "--strategy-hash", h, "--reason", "frozen after val"]
-    assert cli.main([*argv, "--strategy-name", "sma-dip"]) == cli.EXIT_OK
-    assert h in capsys.readouterr().out
+    # The CLI unlock needs a frozen record (`trdl rule freeze`); full CLI flow in
+    # tests/test_holdout_flow.py. The append-only lock API itself is unchanged:
+    assert cli.main([*argv, "--strategy-name", "sma-dip"]) == cli.EXIT_HOLDOUT
+    assert "no frozen rule" in capsys.readouterr().err
+    log = RunLog(cli_env / "runs" / "runlog.duckdb")
+    HoldoutLock(log, git_sha=lambda: "c0ffee").unlock(h, "frozen after val", "sma-dip")
     assert cli.main(argv) == cli.EXIT_HOLDOUT
-    assert "already unlocked" in capsys.readouterr().err
 
     cal = cli_env / "parquet" / "calendar.parquet"
     cal.parent.mkdir(parents=True)

@@ -546,6 +546,45 @@ def distribution(
 # --------------------------------------------------------------------------- orchestration
 
 
+BAND_KIND = "random_select"
+BAND_FILE = "baseline_band.csv"
+BAND_PERCENTILES = (5, 50, 95)
+
+
+@dataclass(frozen=True)
+class SeedBand:
+    """Per-session p5/p50/p95 of the `random_select` seed equity curves (informational chart
+    band only; no criterion reads it). Linear-interpolated percentiles, NaN ignored."""
+
+    sessions: tuple[dt.date, ...]
+    p5: tuple[float, ...]
+    p50: tuple[float, ...]
+    p95: tuple[float, ...]
+
+    @classmethod
+    def of(cls, sessions: Sequence[dt.date], curves: Sequence[Sequence[float]]) -> SeedBand:
+        arr = np.asarray(curves, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != len(sessions) or arr.shape[0] == 0:
+            raise ValueError("need >= 1 seed curve with one value per session")
+        out = np.full((3, len(sessions)), np.nan)
+        ok = ~np.all(np.isnan(arr), axis=0)
+        if ok.any():
+            out[:, ok] = np.nanpercentile(arr[:, ok], list(BAND_PERCENTILES), axis=0)
+        return cls(tuple(sessions), *(tuple(float(v) for v in row) for row in out))
+
+    def csv_bytes(self) -> bytes:
+        """`session,p5,p50,p95` (ISO dates, repr floats, NaN empty) — the format
+        `dashboard.charts.read_band_csv` reads."""
+
+        def cell(v: float) -> str:
+            return "" if math.isnan(v) else repr(v)
+
+        lines = ["session,p5,p50,p95"]
+        for d, a, b, c in zip(self.sessions, self.p5, self.p50, self.p95, strict=True):
+            lines.append(f"{d.isoformat()},{cell(a)},{cell(b)},{cell(c)}")
+        return ("\n".join(lines) + "\n").encode()
+
+
 @dataclass(frozen=True)
 class BaselineReport:
     period: str
@@ -558,6 +597,10 @@ class BaselineReport:
     market_seconds: float = 0.0
     seconds: float = 0.0
     run_ids: tuple[str, ...] = field(default=())
+    band: SeedBand | None = None  # random_select seed equity band (dashboard chart)
+
+    def band_csv_bytes(self) -> bytes | None:
+        return self.band.csv_bytes() if self.band is not None else None
 
     def rows(self) -> list[dict[str, Any]]:
         """`baselines.csv` rows: one per baseline."""
@@ -679,12 +722,15 @@ def run_baselines(
     validate: int = 0,
     run_kind: str = "baseline",
     log: bool = True,
+    unlock: Any = None,
 ) -> BaselineReport:
     """All §8.1 baselines of one rule/param point on `period` through evaluator `ev`
     (`eval.runner.Evaluator`: its cache, run log, holdout policy). `main`: the strategy's
     `RunOutcome` on that period (run as a `backtest` if None). `validate=N`: the first N seeds
     of each kind also run through the full engine (logged, `run_kind`) and are compared with
-    the fast simulator (`BaselineReport.validations`)."""
+    the fast simulator (`BaselineReport.validations`). `unlock`: the holdout unlock of the
+    strategy (holdout flow only) — the market data read is gated by it like the
+    strategy's own run."""
     from collections import Counter as _C
 
     from trdl.eval.cache import PANEL_DATA_PREFIXES, FeatureKnobs, cached_panel_strategy
@@ -711,13 +757,16 @@ def run_baselines(
             stats=_C(),
         )
     pf = strategy.portfolio_spec()
-    m = load_market(store, wrapped, cfg, spec.start, spec.end, benchmark=pf.benchmark)
+    m = load_market(
+        store, wrapped, cfg, spec.start, spec.end, unlock=unlock, benchmark=pf.benchmark
+    )
     t_market = time.perf_counter() - t0
     templates = trade_templates(main.trades, main.daily)
     init = float(cfg.initial_cash)
     dists: dict[str, Distribution] = {}
     seeds_used: dict[str, list[tuple[Picks, FastResult]]] = {}
     frac = _rebalance_fraction(strategy) if pf.rebalance != "daily" else None
+    band_curves: list[list[float]] = []
     for kind in kinds:
         t1 = time.perf_counter()
         rebalance = kind == "random_select" and pf.rebalance != "daily"
@@ -733,6 +782,8 @@ def run_baselines(
             rebalance_frac=frac,
         )
         seeds_used[kind] = res[:validate]
+        if kind == BAND_KIND:
+            band_curves = [r.equity for _, r in res]
         dists[kind] = distribution(
             kind,
             [r for _, r in res],
@@ -743,6 +794,9 @@ def run_baselines(
             time.perf_counter() - t1,
             mode="rebalance" if rebalance else "signal",
         )
+    band = None
+    if BAND_KIND in seeds_used and band_curves:
+        band = SeedBand.of(m.sessions, band_curves)
     spy = spy_buy_and_hold(m, cfg)
     ew_g, ew_n = ew_index(m, cfg)
     comps: list[Comparison] = []
@@ -778,6 +832,7 @@ def run_baselines(
         market_seconds=t_market,
         seconds=time.perf_counter() - t0,
         run_ids=tuple(run_ids),
+        band=band,
     )
     if log:
         run_ids += _log(ev, spec, report, strategy, run_kind, m.sessions)

@@ -45,7 +45,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 [tool.pytest.ini_options]
 markers = ["slow: long-running test (deselect with -m 'not slow')"]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not slow'"
 
 [tool.ruff.lint.per-file-ignores]
 "scripts/**" = ["E501"]

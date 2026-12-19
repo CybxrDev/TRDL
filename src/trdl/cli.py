@@ -160,13 +160,16 @@ def _runs_verify(args: argparse.Namespace) -> int:
 
 
 def _holdout_unlock(args: argparse.Namespace) -> int:
-    from trdl.safeguards.holdout import HoldoutError, HoldoutLock
+    """M3 §10 step 2: needs a valid frozen record (`trdl rule freeze`) and a clean tree; the
+    strategy name is the frozen rule's display name (`--strategy-name` is ignored)."""
+    from trdl.eval.holdout_flow import unlock
+    from trdl.safeguards.holdout import HoldoutError
 
     log = _runlog()
     if log is None:
         return EXIT_OTHER
     try:
-        u = HoldoutLock(log).unlock(args.strategy_hash, args.reason, args.strategy_name)
+        u = unlock(load_settings(), args.strategy_hash, args.reason, runlog=log)
     except HoldoutError as e:
         print(f"holdout: {e}", file=sys.stderr)
         return EXIT_HOLDOUT
@@ -897,12 +900,13 @@ def _register_walkforward(top: argparse._SubParsersAction) -> None:  # type: ign
         )
         return EXIT_OK
 
-    p = _add(top, "walkforward", "walkforward", run, "walk-forward inside R (M3 §8.2)")
-    p.add_argument("file")
-    p.add_argument("--mode", choices=("rolling", "anchored"), default="rolling")
-    p.add_argument("--min-is-trades", type=int, default=30)
-    p.add_argument("--workers", type=int, default=1)
-    p.add_argument("--eval-id", default=None)
+    for group, path in ((top, "walkforward"), (_eval_group(top), "eval walkforward")):
+        p = _add(group, "walkforward", path, run, "walk-forward inside R (M3 §8.2)")
+        p.add_argument("file")
+        p.add_argument("--mode", choices=("rolling", "anchored"), default="rolling")
+        p.add_argument("--min-is-trades", type=int, default=30)
+        p.add_argument("--workers", type=int, default=1)
+        p.add_argument("--eval-id", default=None)
 
 
 def _register_stability_regimes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -1040,6 +1044,9 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
         except HoldoutError as e:
             print(f"refused: {e}", file=sys.stderr)
             return EXIT_HOLDOUT
+        except OSError as e:
+            print(f"cannot read rule: {e}", file=sys.stderr)
+            return EXIT_USAGE
         print(f"report: {out / 'report.md'}  (report_sha256 {sha[:16]}…, "
               f"{time.perf_counter() - t0:.0f}s)")  # fmt: skip
         print(f"verdict: {fe.verdict.one_line()}")
@@ -1053,15 +1060,195 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
         sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
             dest="sub", required=True
         )
-    p = _add(sub, "full", "eval full", run, "full research evaluation + verdict (C1..C13)")
+    for name in ("full", "run"):  # `eval run` = spec §11 name, same command
+        p = _add(sub, name, f"eval {name}", run, "full research evaluation + verdict (C1..C13)")
+        p.add_argument("file")
+        p.add_argument("--param", action="append", metavar="K=V", help="param override")
+        p.add_argument("--seeds", type=int, default=200)
+        p.add_argument("--workers", type=int, default=1)
+        p.add_argument("--minute", action="store_true",
+                       help="also run the D-059 minute-mode check (C13), else pending")  # fmt: skip
+        p.add_argument("--skip", default="", help="comma list of " + ",".join(
+            ("baselines", "wf", "anchored", "stability", "regimes")))  # fmt: skip
+
+
+def _eval_group(top: argparse._SubParsersAction) -> argparse._SubParsersAction:  # type: ignore[type-arg]
+    group = top.choices.get("eval") if hasattr(top, "choices") else None
+    sub = None
+    if group is not None:
+        sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
+    if sub is None:
+        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
+            dest="sub", required=True
+        )
+    return sub
+
+
+def _register_freeze_holdout_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """holdout-flow (spec §10): `trdl rule freeze FILE [--param K=V] --eval EVAL_ID [--force-reason
+    TEXT]`, `trdl eval holdout STRATEGY_HASH [--seeds K]` (the single holdout evaluation of a
+    frozen, unlocked strategy; never reads the live rule file) and `trdl eval final H [H …]`
+    (final report + Holm/Bonferroni across the candidates). Refusals exit 3; FAILED_HOLDOUT
+    (or any candidate not CONFIRMED in `eval final`) exits 5."""
+
+    def guarded(body: Handler) -> Handler:
+        def run(args: argparse.Namespace) -> int:
+            from trdl.dsl.errors import RuleErrors
+            from trdl.eval.holdout_flow import FreezeError
+            from trdl.safeguards.holdout import HoldoutError
+
+            try:
+                return body(args)
+            except ConfigError as e:
+                print(f"config error: {e}", file=sys.stderr)
+                return EXIT_OTHER
+            except RuleErrors as e:
+                print(str(e), file=sys.stderr)
+                return EXIT_USAGE
+            except (FreezeError, HoldoutError) as e:
+                print(f"refused: {e}", file=sys.stderr)
+                return EXIT_HOLDOUT
+            except OSError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return EXIT_OTHER
+
+        return run
+
+    def freeze_cmd(args: argparse.Namespace) -> int:
+        from pathlib import Path
+
+        from trdl.eval.holdout_flow import freeze
+
+        params: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return EXIT_USAGE
+            params[key.strip()] = value.strip()
+        fr, path = freeze(Path(args.file), load_settings(), args.eval_id, params,
+                          force_reason=args.force_reason, allow_off_grid=args.off_grid)  # fmt: skip
+        print(f"frozen: {path}")
+        print(f"strategy_hash: {fr.strategy_hash}")
+        print(f"rule_body_hash: {fr.rule_body_hash}")
+        print(f"code_git_sha: {fr.code_git_sha}  eval: {fr.eval_id}  verdict: {fr.verdict}"
+              + (f"  (FORCED: {fr.force_reason})" if fr.forced else ""))  # fmt: skip
+        print(f"trials at freeze (N_raw): {fr.n_trials_raw_at_freeze}")
+        return EXIT_OK
+
+    def holdout_cmd(args: argparse.Namespace) -> int:
+        from trdl.eval.holdout_flow import CONFIRMED, run_holdout, write_holdout
+
+        settings = load_settings()
+        log = RunLog.from_settings(settings)
+
+        def say(m: str) -> None:
+            print(f"  {m}", file=sys.stderr, flush=True)
+
+        res = run_holdout(settings, args.strategy_hash, seeds=args.seeds, runlog=log,
+                          progress=say)  # fmt: skip
+        out, sha = write_holdout(res, log, settings)
+        print(f"holdout run: {res.main.run_id}  eval: {res.eval_id}")
+        print(f"final report: {out / 'final.md'}  (report_sha256 {sha[:16]}…)")
+        print(f"holdout verdict: {res.verdict.one_line()}")
+        return EXIT_OK if res.verdict.verdict == CONFIRMED else EXIT_VERDICT
+
+    def final_cmd(args: argparse.Namespace) -> int:
+        from trdl.eval.holdout_flow import CONFIRMED, final_report
+
+        try:
+            out, cands = final_report(load_settings(), args.strategy_hash)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
+        print(f"final report: {out / 'final.md'}")
+        ok = True
+        for c in cands:
+            v = c.holdout_eval.verdict if c.holdout_eval else "holdout not run"
+            ok &= v == CONFIRMED
+            print(f"{c.frozen.display_name} {c.frozen.strategy_hash[:12]}: research "
+                  f"{c.frozen.verdict}, holdout {v}")  # fmt: skip
+        return EXIT_OK if ok else EXIT_VERDICT
+
+    rule_group = top.choices["rule"]
+    rule = next(a for a in rule_group._actions if isinstance(a, argparse._SubParsersAction))
+    p = _add(rule, "freeze", "rule freeze", guarded(freeze_cmd),
+             "freeze a rule evaluated PROMISING (M3 §10)")  # fmt: skip
     p.add_argument("file")
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
-    p.add_argument("--seeds", type=int, default=200)
-    p.add_argument("--workers", type=int, default=1)
-    p.add_argument("--minute", action="store_true",
-                   help="also run the D-059 minute-mode check (C13), else pending")  # fmt: skip
-    p.add_argument("--skip", default="", help="comma list of " + ",".join(
-        ("baselines", "wf", "anchored", "stability", "regimes")))  # fmt: skip
+    p.add_argument("--off-grid", action="store_true", help="allow off-grid overrides")
+    p.add_argument("--eval", dest="eval_id", required=True, help="research eval id")
+    p.add_argument("--force-reason", default=None,
+                   help="freeze despite a REJECT verdict (recorded; PENDING never)")  # fmt: skip
+    sub = _eval_group(top)
+    p = _add(sub, "holdout", "eval holdout", guarded(holdout_cmd),
+             "single holdout evaluation of a frozen, unlocked strategy")  # fmt: skip
+    p.add_argument("strategy_hash")
+    p.add_argument("--seeds", type=int, default=200, help="random_select seeds (H3 needs 200)")
+    p = _add(sub, "final", "eval final", guarded(final_cmd),
+             "final report + Holm/Bonferroni across candidates")  # fmt: skip
+    p.add_argument("strategy_hash", nargs="+")
+
+
+def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl eval screen FILE [--param K=V] [--seeds K]` (D-065 stage 1: dev backtest — a
+    counted trial — + 2x costs + random baselines; PASS/FAIL on `ScreenCriteria`; exit 0 =
+    PASS, 5 = FAIL). `eval run` / `eval walkforward` / `eval stability` / `eval baselines` are
+    registered next to their implementations (spec §11)."""
+
+    def screen_cmd(args: argparse.Namespace) -> int:
+        import time
+        from pathlib import Path
+
+        from trdl.dsl.errors import RuleErrors
+        from trdl.eval.screen import SCREEN_PASS, run_screen, write_screen
+        from trdl.safeguards.holdout import HoldoutError
+
+        params: dict[str, str] = {}
+        for item in args.param or ():
+            key, sep, value = item.partition("=")
+            if not sep or not key.strip() or not value.strip():
+                print(f"--param {item!r}: expected k=v", file=sys.stderr)
+                return EXIT_USAGE
+            params[key.strip()] = value.strip()
+        t0 = time.perf_counter()
+        try:
+            settings = load_settings()
+            log = RunLog.from_settings(settings)
+
+            def say(m: str) -> None:
+                print(f"  {m}", file=sys.stderr, flush=True)
+
+            res = run_screen(Path(args.file), settings, params, seeds=args.seeds, runlog=log,
+                             progress=say)  # fmt: skip
+            out, _ = write_screen(res, log, settings)
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        except RuleErrors as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
+        except HoldoutError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_HOLDOUT
+        m = res.main.metrics
+        print(f"screen: {out / 'screen.md'}  ({time.perf_counter() - t0:.0f}s)")
+        print(f"dev: sharpe {_fmt_num(m.sharpe)}  cagr {_fmt_pct(m.cagr)}  trades {m.trades.n}"
+              f"  2x-costs sharpe {_fmt_num(res.cost2.metrics.sharpe)}")  # fmt: skip
+        for r in res.results:
+            print(f"  {r.id} {r.status:<12} {r.value}  [{r.threshold}]")
+        print(f"screen verdict: {res.one_line()}")
+        return EXIT_OK if res.verdict == SCREEN_PASS else EXIT_VERDICT
+
+    p = _add(_eval_group(top), "screen", "eval screen", screen_cmd,
+             "cheap stage-1 screen on dev (D-065)")  # fmt: skip
+    p.add_argument("file")
+    p.add_argument("--param", action="append", metavar="K=V", help="param override")
+    p.add_argument("--seeds", type=int, default=200, help="random seeds per kind (S3 needs 200)")
+
+
+def _fmt_num(v: object) -> str:
+    return "n/a" if not isinstance(v, int | float) else f"{v:.2f}"
 
 
 def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -1167,6 +1354,8 @@ def build_parser() -> argparse.ArgumentParser:
     _register_walkforward(top)
     _register_stability_regimes(top)
     _register_eval_full(top)
+    _register_freeze_holdout_eval(top)
+    _register_eval(top)
 
     return parser
 

@@ -20,6 +20,10 @@ Invariants.
   by m, so each per-side cost is exactly m × the default one; `haircut_unknown=h` /
   `short_cover_mult_unknown=c` set the unknown-delisting haircut / short cover multiple.
   They reuse the cached inputs and panel.
+* **Minute mode** (`run(..., minute=True)`, D-059 / M5 §6): the same run with the minute fill
+  model (a fresh `MinuteMode` over the minute cache per run, so the logged minute-source hash
+  covers exactly that run's reads); the strategy hash is unchanged, the logged engine config
+  carries `fill_model`. The outcome's `variant` records `fill_model_minute=1`.
 * **Workers.** `run_many(..., workers=K)` runs jobs in K ≤ 3 spawned processes; each job is an
   independent deterministic run, so outcomes equal the K=1 outcomes (order = job order).
 """
@@ -73,6 +77,8 @@ VARIANTS: dict[str, dict[str, float]] = {
 }
 """Standard variants (§4/§7): gross of costs, 2× costs, unknown delisting = total loss (longs)
 / cover at 2× the last close (shorts, D-019d)."""
+
+MINUTE_TAG = "fill_model_minute"  # RunOutcome.variant key of a minute-mode run
 
 PeriodArg = str | PeriodSpec | tuple[dt.date | str, dt.date | str]
 
@@ -207,6 +213,7 @@ class RunJob:
     period: PeriodArg
     run_kind: str = "backtest"
     variant: Mapping[str, float] | None = None
+    minute: bool = False
 
 
 # --------------------------------------------------------------------------- evaluator
@@ -324,10 +331,17 @@ class Evaluator:
         *,
         run_kind: str = "backtest",
         variant: Mapping[str, float] | None = None,
+        minute: bool = False,
     ) -> RunOutcome:
-        """Load the rule with `params`, run it on `period`, log it."""
+        """Load the rule with `params`, run it on `period`, log it (`minute=True`: minute fill
+        model, D-059)."""
         return self.run_strategy(
-            self.load(params), period, run_kind=run_kind, variant=variant, params=params
+            self.load(params),
+            period,
+            run_kind=run_kind,
+            variant=variant,
+            params=params,
+            minute=minute,
         )
 
     def run_strategy(
@@ -338,6 +352,7 @@ class Evaluator:
         run_kind: str = "backtest",
         variant: Mapping[str, float] | None = None,
         params: Mapping[str, Any] | None = None,
+        minute: bool = False,
     ) -> RunOutcome:
         """Run any engine strategy (e.g. a baseline's random strategy) with this evaluator's
         cache, run log tags and holdout policy."""
@@ -371,10 +386,14 @@ class Evaluator:
             inputs=store if isinstance(store, CachingStore) else None,
             eval_id=self.eval_id,
             rule_body_hash=getattr(strategy, "rule_body_hash", None),
+            minute=self._minute_mode(store) if minute else None,
         )
         cache = Counter(getattr(store, "stats", Counter())) - before
         cache.update(panel_stats)
         self.stats.update(cache)
+        tags = dict(variant) if variant else {}
+        if minute:
+            tags[MINUTE_TAG] = 1.0
         return _outcome(
             res,
             spec,
@@ -382,10 +401,17 @@ class Evaluator:
             run_kind=run_kind,
             eval_id=self.eval_id,
             params=dict(params if params is not None else getattr(strategy, "params", {})),
-            variant=dict(variant) if variant else None,
+            variant=tags or None,
             seconds=time.perf_counter() - t0,
             cache=dict(cache),
         )
+
+    def _minute_mode(self, store: Store) -> Any:
+        """A fresh minute fill model over the minute cache (M5 §6)."""
+        from trdl.engine.minute_mode import MinuteMode
+        from trdl.minute.cache import MinuteCache, MinuteSource
+
+        return MinuteMode(MinuteSource(MinuteCache(self.settings)), store.ticker_map())
 
     def run_variants(
         self,
@@ -413,8 +439,8 @@ class Evaluator:
         if not 1 <= workers <= MAX_WORKERS:
             raise ValueError(f"workers must be in 1..{MAX_WORKERS}")
         if workers == 1 or len(jobs) < 2:
-            return [self.run(j.params, j.period, run_kind=j.run_kind, variant=j.variant)
-                    for j in jobs]  # fmt: skip
+            return [self.run(j.params, j.period, run_kind=j.run_kind, variant=j.variant,
+                             minute=j.minute) for j in jobs]  # fmt: skip
         spec = self._worker_spec()
         with ProcessPoolExecutor(
             max_workers=min(workers, len(jobs)),
@@ -546,7 +572,9 @@ def _worker_init(spec: Mapping[str, Any]) -> None:
 
 def _worker_run(job: RunJob) -> RunOutcome:
     assert _WORKER is not None, "worker not initialised"
-    return _WORKER.run(job.params, job.period, run_kind=job.run_kind, variant=job.variant)
+    return _WORKER.run(
+        job.params, job.period, run_kind=job.run_kind, variant=job.variant, minute=job.minute
+    )
 
 
 __all__ = [
