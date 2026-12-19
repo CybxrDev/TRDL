@@ -10,6 +10,7 @@ import argparse
 import dataclasses
 import sys
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from trdl.config import ConfigError, load_settings
 from trdl.safeguards.runlog import RunLog
@@ -352,7 +353,14 @@ def _run_backtest(
     cfg = EngineConfig(costs_enabled=not args.no_costs)
     try:
         settings = load_settings()
-        res = run_backtest(strategy, period, cfg, settings, family=family)  # type: ignore[arg-type]
+        kw: dict[str, Any] = {}
+        if getattr(args, "fill_model", "daily") == "minute":
+            from trdl.data.store import Store
+            from trdl.minute.cli import minute_mode
+
+            kw["store"] = Store(settings)
+            kw["minute"] = minute_mode(settings, kw["store"])
+        res = run_backtest(strategy, period, cfg, settings, family=family, **kw)  # type: ignore[arg-type]
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return EXIT_OTHER
@@ -386,12 +394,86 @@ def _run_backtest(
     return EXIT_OK
 
 
+def _keeper(text: str, cs: object) -> Callable[[object], None]:
+    """`after` hook writing the rule source and `canonical_full` into a run dir."""
+
+    def keep_source(res: object) -> None:
+        from trdl.data.paths import atomic_write_bytes
+
+        settings = load_settings()
+        run_dir = res.run_dir  # type: ignore[attr-defined]
+        atomic_write_bytes(run_dir / "rule.trdl", text.encode("utf-8"), settings)
+        full = cs.canonical_full.encode("utf-8")  # type: ignore[attr-defined]
+        atomic_write_bytes(run_dir / "rule.canonical.trdl", full, settings)
+
+    return keep_source
+
+
+def _compare_fills(
+    strategy: object, args: argparse.Namespace, family: str | None, after: Callable[[object], None]
+) -> int:
+    """Run `compare_fills` on `--period` or `--start [--end]`; print run ids, report path,
+    headline differences and timings. Exit 3 on a holdout refusal."""
+    import logging
+
+    from trdl.config import EngineConfig
+    from trdl.data.store import StoreError
+    from trdl.minute.cli import compare_fills
+    from trdl.safeguards.holdout import HoldoutError
+    from trdl.safeguards.periods import PeriodError
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    if (args.period is None) == (args.start is None):
+        print("give either --period or --start [--end]", file=sys.stderr)
+        return EXIT_USAGE
+    if args.period is not None and args.end is not None:
+        print("--end is only valid with --start", file=sys.stderr)
+        return EXIT_USAGE
+    period = args.period if args.period is not None else (args.start, args.end)
+    cfg = EngineConfig(costs_enabled=not args.no_costs)
+    try:
+        res = compare_fills(strategy, period, cfg, load_settings(), family=family, after=after)
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except HoldoutError as e:
+        print(f"holdout refused: {e}", file=sys.stderr)
+        return EXIT_HOLDOUT
+    except PeriodError as e:
+        print(f"period error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except StoreError as e:
+        print(f"data error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    rep = res.report
+    print(f"daily_run_id: {res.daily.run.run_id}")
+    print(f"minute_run_id: {res.minute.run.run_id}  run_kind: {res.minute.run.run_kind}")
+    print(f"report: {res.out_dir}")
+    t = rep["trades"]
+    print(f"trades: daily {t['daily']}  minute {t['minute']}  matched {t['matched']}")
+    e = rep["entry_diff_bps_all"]
+    mean = "n/a" if e["mean"] is None else f"{e['mean']:.2f}"
+    print(f"entry_diff_bps_mean: {mean}")
+    print(f"daily_stop_minute_target: {rep['daily_stop_minute_target']}  "
+          f"daily_target_minute_stop: {rep['daily_target_minute_stop']}")  # fmt: skip
+    n = rep["net_pnl"]
+    print(f"net_pnl: daily {n['daily']:.2f}  minute {n['minute']:.2f}  "
+          f"difference {n['difference']:.2f}")  # fmt: skip
+    fb = ", ".join(f"{k}={v}" for k, v in rep["minute_fallback"].items()) or "-"
+    print(f"minute_fallback: {fb}")
+    print("timings: " + "  ".join(f"{k}={v}" for k, v in res.timings.items()))
+    print(f"verdict: {'INVESTIGATE' if rep['investigate'] else 'ok'}")
+    return EXIT_OK
+
+
 def _period_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--period", choices=["dev", "val", "holdout"])
     p.add_argument("--start")
     p.add_argument("--end")
     p.add_argument("--family")
     p.add_argument("--no-costs", action="store_true")
+    p.add_argument("--fill-model", choices=["daily", "minute"], default="daily",
+                   help="intraday fill model (M5 §6; minute reads the minute cache)")  # fmt: skip
 
 
 def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -701,7 +783,6 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
         return EXIT_OK
 
     def backtest(args: argparse.Namespace) -> int:
-        from trdl.data.paths import atomic_write_bytes
         from trdl.dsl.indicators.events import EventDataUnavailable
 
         got = _load(args)
@@ -709,12 +790,7 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             return EXIT_USAGE
         text, cs = got
 
-        def keep_source(res: object) -> None:
-            settings = load_settings()
-            run_dir = res.run_dir  # type: ignore[attr-defined]
-            atomic_write_bytes(run_dir / "rule.trdl", text.encode("utf-8"), settings)
-            full = cs.canonical_full.encode("utf-8")  # type: ignore[attr-defined]
-            atomic_write_bytes(run_dir / "rule.canonical.trdl", full, settings)
+        keep_source = _keeper(text, cs)
 
         try:
             import contextlib
@@ -725,6 +801,26 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             with contextlib.suppress(ConfigError):
                 attach_provider(cs, load_settings())
             return _run_backtest(cs, args, args.family or cs.display_name, keep_source)  # type: ignore[attr-defined]
+        except EventDataUnavailable as e:
+            print(f"event data unavailable: {e}", file=sys.stderr)
+            return EXIT_USAGE
+
+    def compare_fills(args: argparse.Namespace) -> int:
+        """`trdl compare-fills FILE` (M5 §7): daily run + minute `variant` run + report."""
+        from trdl.dsl.indicators.events import EventDataUnavailable
+
+        got = _load(args)
+        if got is None:
+            return EXIT_USAGE
+        text, cs = got
+        try:
+            import contextlib
+
+            from trdl.edgar.provider import attach_provider
+
+            with contextlib.suppress(ConfigError):
+                attach_provider(cs, load_settings())
+            return _compare_fills(cs, args, args.family or cs.display_name, _keeper(text, cs))  # type: ignore[attr-defined]
         except EventDataUnavailable as e:
             print(f"event data unavailable: {e}", file=sys.stderr)
             return EXIT_USAGE
@@ -748,6 +844,13 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
             p.add_argument("--write", action="store_true", help="rewrite the file in place")
         if name == "backtest":
             _period_args(p)
+    p = _add(top, "compare-fills", "compare-fills", compare_fills,
+             "run a rule in daily and minute fill mode and compare (M5 §7)")  # fmt: skip
+    p.add_argument("file")
+    p.add_argument("--param", action="append", metavar="K=V", help="param override")
+    p.add_argument("--off-grid", action="store_true",
+                   help="allow off-grid overrides (recorded as _off_grid)")  # fmt: skip
+    _period_args(p)
 
 
 def _register_edgar(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]

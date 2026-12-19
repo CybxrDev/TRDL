@@ -10,9 +10,13 @@ Invariants:
   the bar. Re-running an identical hash does not add a trial; any param change does (D-048:
   extra hashes only make the bar stricter).
 - Each trial is represented by its latest (highest `seq`) `ok` counted run.
-- `V[SR]` is the sample variance (ddof=1) of per-session (non-annualised) Sharpe ratios across
-  trials, floored at `1/T` (T = sessions of the sample being judged; R for `trials status`).
-  Fewer than 2 trials with a Sharpe => the floor.
+- `V[SR]` (D-063, used by the verdict and as `var_sr` / `sr0`): the ROBUST variance
+  `(1.4826·MAD)²` of per-session (non-annualised) Sharpe ratios across trials, floored at `1/T`
+  (T = sessions of the sample being judged; R for `trials status`). Cost-killed or broken
+  trials (SR far from the bulk) barely move it. The spec-§5 sample variance (ddof=1, same floor)
+  is still reported as `var_sr_raw` / `sr0_raw`. Fewer than 2 trials with a Sharpe => floor.
+- Units: every SR here is per-session; `sharpe_daily_of` converts the M1 annualised field
+  (`/√252`); `*_ann` fields are `× √252`.
 - `N_eff` is informational only (the verdict uses `N_raw`): participation ratio
   `(Σλ)²/Σλ²` of the correlation matrix of trials' daily returns, read from each trial's
   `equity.csv`, restricted to R sessions and aligned on their common sessions. Missing files
@@ -69,8 +73,12 @@ class TrialStatus:
     n_sharpe_missing: int
     n_eff: NEff
     n_equity_missing: int
-    sr0: float  # per-session expected max SR under the null for N_raw trials
+    sr0: float  # per-session expected max SR under the null for N_raw trials (robust V, D-063)
     sr0_ann: float  # sr0 * sqrt(252)
+    var_sr_raw: float = 0.0  # spec §5 sample variance (floored), informational since D-063
+    var_raw_floored: bool = True
+    sr0_raw: float = 0.0
+    sr0_raw_ann: float = 0.0
 
 
 def sharpe_daily_of(metrics_json: str | None) -> float | None:
@@ -125,6 +133,22 @@ def var_sr(sharpes: Sequence[float], t_sessions: int) -> tuple[float, float, boo
     if len(sharpes) < 2:
         return floor, floor, True
     v = float(np.var(np.asarray(sharpes, dtype=float), ddof=1))
+    return (floor, floor, True) if v < floor else (v, floor, False)
+
+
+MAD_SCALE = 1.4826  # MAD → σ for normal data
+
+
+def var_sr_robust(sharpes: Sequence[float], t_sessions: int) -> tuple[float, float, bool]:
+    """`(V, floor, floored)`: `(1.4826·MAD)²` of per-session SRs floored at `1/T` (D-063)."""
+    if t_sessions < 1:
+        raise ValueError(f"t_sessions must be >= 1, got {t_sessions}")
+    floor = 1.0 / t_sessions
+    if len(sharpes) < 2:
+        return floor, floor, True
+    a = np.asarray(sharpes, dtype=float)
+    mad = float(np.median(np.abs(a - np.median(a))))
+    v = (MAD_SCALE * mad) ** 2
     return (floor, floor, True) if v < floor else (v, floor, False)
 
 
@@ -219,7 +243,9 @@ def trial_status(
     for t in trials:
         by_family[t.research_family] = by_family.get(t.research_family, 0) + 1
     sharpes = [t.sharpe_daily for t in trials if t.sharpe_daily is not None]
-    v, floor, floored = var_sr(sharpes, t_sessions)
+    v, floor, floored = var_sr_robust(sharpes, t_sessions)
+    v_raw, _, raw_floored = var_sr(sharpes, t_sessions)
+    sr0_raw = expected_max_sr(max(len(trials), 1), v_raw)
     rets, missing = load_trial_returns(trials, runs_dir, r_start, r_end)
     sr0 = expected_max_sr(max(len(trials), 1), v)
     return TrialStatus(
@@ -234,6 +260,10 @@ def trial_status(
         n_equity_missing=missing,
         sr0=sr0,
         sr0_ann=sr0 * math.sqrt(ANN),
+        var_sr_raw=v_raw,
+        var_raw_floored=raw_floored,
+        sr0_raw=sr0_raw,
+        sr0_raw_ann=sr0_raw * math.sqrt(ANN),
     )
 
 

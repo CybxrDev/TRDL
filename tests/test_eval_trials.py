@@ -23,6 +23,7 @@ from trdl.eval.trials import (
     sharpe_daily_of,
     trial_status,
     var_sr,
+    var_sr_robust,
 )
 from trdl.hashing import canonical_json
 from trdl.safeguards.runlog import RunInput, RunLog
@@ -199,6 +200,8 @@ def test_trial_status_with_missing_equity(log: RunLog, settings: Settings) -> No
     assert st.var_floored and st.var_sr == 1 / 2000  # var(0.01,0.02,0.03)=1e-4 < 5e-4
     assert st.sr0 == pytest.approx(expected_max_sr(3, 1 / 2000))
     assert st.sr0_ann == pytest.approx(st.sr0 * math.sqrt(252))
+    assert st.var_raw_floored and st.var_sr_raw == 1 / 2000  # raw still reported (D-063)
+    assert st.sr0_raw_ann == pytest.approx(st.sr0_ann)
 
 
 def test_hurdle_rises_with_n() -> None:
@@ -233,6 +236,36 @@ def test_cli_trials_status(
     assert "T=2000 sessions" in out
     assert "N_raw: 2 (global, D-023; by family: a=1, b=1)" in out
     assert "N_eff: n/a" in out and "2 missing equity.csv" in out
-    assert "V[SR]: 0.0005 (floored at 1/T)" in out
+    assert "V[SR] (robust, D-063): 0.0005 (floored at 1/T)" in out
+    assert "raw V[SR] (sample variance, informational): 0.0005" in out
     sr0_ann = expected_max_sr(2, 1 / 2000) * math.sqrt(252)
     assert f"SR0 hurdle (annualised, N=N_raw): {sr0_ann:.3f}" in out
+
+
+# --------------------------------------------------------------------------- D-063 robust V[SR]
+
+
+def test_var_sr_robust_mad_and_floor() -> None:
+    assert var_sr_robust([], 2000) == (1 / 2000, 1 / 2000, True)
+    assert var_sr_robust([0.3], 2000)[2]
+    v, floor, floored = var_sr_robust([0.0, 0.1, 0.2], 2000)  # median 0.1, MAD 0.1
+    assert v == pytest.approx((1.4826 * 0.1) ** 2) and not floored and floor == 1 / 2000
+    assert var_sr_robust([0.01, 0.011, 0.012], 2000)[2]  # tiny dispersion => floor
+    with pytest.raises(ValueError):
+        var_sr_robust([0.1, 0.2], 0)
+
+
+def test_robust_hurdle_ignores_cost_killed_outliers() -> None:
+    """D-063: a few broken trials (annualised SR ≈ −6) blow up the raw variance but barely
+    move the robust one; the raw figure is still computed."""
+    rng = np.random.default_rng(0)
+    sane = list(rng.normal(0.02, 0.02, 15))  # per-session SRs
+    broken = [-6 / math.sqrt(252)] * 3
+    t = 2000
+    v_sane, _, _ = var_sr_robust(sane, t)
+    v_rob, _, _ = var_sr_robust(sane + broken, t)
+    v_raw, _, _ = var_sr(sane + broken, t)
+    assert v_rob / v_sane < 2.0  # robust: small change
+    assert v_raw / v_rob > 10.0  # raw: dominated by the outliers
+    hurdle = lambda v: expected_max_sr(18, v) * math.sqrt(252)  # noqa: E731
+    assert hurdle(v_raw) > 2.0 > hurdle(v_rob)
