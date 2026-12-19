@@ -67,7 +67,11 @@ def test_builtin_strategy_hashes() -> None:
 
 
 def test_engine_cfg_for_hash_is_asdict_today() -> None:
-    assert base.engine_cfg_for_hash(EngineConfig()) == dataclasses.asdict(EngineConfig())
+    """At the default config the hashed dict is exactly the pre-M7 `asdict` (M7 fields drop)."""
+    full = dataclasses.asdict(EngineConfig())
+    pre = {k: v for k, v in full.items() if k in config.PRE_M7_FIELDS}
+    assert base.engine_cfg_for_hash(EngineConfig()) == pre
+    assert set(full) - set(pre) == config.M7_FIELDS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,16 +83,16 @@ class _FakeM7Config(EngineConfig):
 def test_hash_omit_if_default(monkeypatch: pytest.MonkeyPatch) -> None:
     rel = "rules/examples/sma_dip.trdl"
     cs = load_rule(ROOT / rel)
-    omit = frozenset({"fake_m7_knob", "fake_m7_tiers"})
+    omit = frozenset({"fake_m7_knob", "fake_m7_tiers"}) | config.HASH_OMIT_IF_DEFAULT
     monkeypatch.setattr(base, "HASH_OMIT_IF_DEFAULT", omit)
     # at its default the extra field is invisible: same dict, same golden hash
-    assert base.engine_cfg_for_hash(_FakeM7Config()) == dataclasses.asdict(EngineConfig())
+    assert base.engine_cfg_for_hash(_FakeM7Config()) == base.engine_cfg_for_hash(EngineConfig())
     assert strategy_hash(cs, _FakeM7Config()) == RULES[rel]["strategy_hash"]  # type: ignore[arg-type]
     # at another value it enters the hash
     for changed in (_FakeM7Config(fake_m7_knob=0.6), _FakeM7Config(fake_m7_tiers=("b",))):
         assert strategy_hash(cs, changed) != RULES[rel]["strategy_hash"]  # type: ignore[arg-type]
     # an unlisted extra field always enters the hash
-    monkeypatch.setattr(base, "HASH_OMIT_IF_DEFAULT", frozenset())
+    monkeypatch.setattr(base, "HASH_OMIT_IF_DEFAULT", config.HASH_OMIT_IF_DEFAULT)
     assert strategy_hash(cs, _FakeM7Config()) != RULES[rel]["strategy_hash"]  # type: ignore[arg-type]
 
 
@@ -107,12 +111,12 @@ def test_registry_check_on_real_config() -> None:
 
 def test_registry_check_raises() -> None:
     names = {f.name for f in dataclasses.fields(_FakeM7Config)}
-    new = frozenset({"fake_m7_knob", "fake_m7_tiers"})
+    new = frozenset({"fake_m7_knob", "fake_m7_tiers"}) | config.M7_FIELDS
     config.check_hash_omit(names, new, new)  # consistent
     with pytest.raises(RuntimeError, match="not registered in M7_FIELDS"):
-        config.check_hash_omit(names, frozenset(), frozenset())
+        config.check_hash_omit(names, config.M7_FIELDS, config.M7_FIELDS)
     with pytest.raises(RuntimeError, match="missing from HASH_OMIT_IF_DEFAULT"):
-        config.check_hash_omit(names, new, frozenset({"fake_m7_knob"}))
+        config.check_hash_omit(names, new, new - {"fake_m7_tiers"})
     with pytest.raises(RuntimeError, match="pre-M7"):
         config.check_hash_omit(names, new, new | {"max_participation"})
 

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -28,6 +26,7 @@ from trdl.dsl.check import check_source
 from trdl.dsl.errors import RuleErrors
 from trdl.dsl.parser import LIST_CALL, parse, parse_expr
 from trdl.hashing import sha256_json
+from trdl.strategies.base import engine_cfg_for_hash
 
 ALL_EXAMPLES = {**EXAMPLES, "short": SHORT}
 
@@ -357,7 +356,7 @@ def test_strategy_hash_fields_fixed_per_p5() -> None:
             "version": "dsl-v1",
             "rule_text": body,
             "params": params,
-            "engine_cfg": dataclasses.asdict(cfg),
+            "engine_cfg": engine_cfg_for_hash(cfg),  # = asdict minus M7 fields at default
         }
     )
     assert got == want

@@ -140,12 +140,15 @@ def render_summary(
     warnings: Sequence[str] = (),
     roots: Sequence[Path] = (),
     assumptions: Sequence[str] = (),
+    general_assumptions: Sequence[str] = (),
 ) -> str:
     """Render `summary.md`. `hashes` e.g. strategy/data_snapshot/results/code; `metrics` is the
     engine's metrics dict (rendered as-is); `exclusions` e.g. `{"null_type": n,
     "identity_uncertain": n}`; `warnings` are appended to the automatic trade warnings.
     `assumptions` (short runs, M2 §9.4) render as a labelled "Short-side assumptions" section,
-    with the borrow fees and dividends paid by the shorts; omitted when empty."""
+    with the borrow fees and dividends paid by the shorts; omitted when empty.
+    `general_assumptions` (any run: data notes, execution/cost assumptions) render under a
+    plain "Assumptions" heading; omitted when empty."""
     out = [
         f"# Run {run_id}",
         "",
@@ -190,6 +193,10 @@ def render_summary(
             f"dividends paid: ${fmt(-sum((t.dividends_cash for t in sh), 0.0))} "
             f"({len(sh)} short trades)"
         )
+
+    if general_assumptions:
+        out += ["", "## Assumptions", ""]
+        out += [f"- {a}" for a in general_assumptions]
 
     out += ["", "## Universe exclusions", ""]
     out += [f"- {k}: {v}" for k, v in sorted((exclusions or {}).items())] or ["- (none)"]

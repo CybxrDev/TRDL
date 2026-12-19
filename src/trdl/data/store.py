@@ -89,6 +89,19 @@ ACTIONS_SCHEMA: dict[str, pl.DataType] = {**APPLIED_SCHEMA, "session": pl.Date()
 
 _DEFAULTS = EngineConfig()
 
+CA_HISTORY_WARMUP = _DEFAULTS.feature_max_span_sessions
+"""Warm-up sessions of the per-year loads behind `Store.ca_history` (enough for D-044's
+previous-bar gap; D-043 then sees the same previous bar as a default chunk)."""
+
+HISTORY_SPLITS_SCHEMA: dict[str, pl.DataType] = {
+    "sid": pl.Utf8(),
+    "ex_date": pl.Date(),  # session the portfolio acts on (first session ≥ execution date)
+    "ratio": pl.Float64(),  # applied share ratio r (2-for-1 → 2)
+}
+"""`Store.ca_history` splits (same columns as `strategies.panel.SPLITS_SCHEMA`)."""
+HISTORY_SUSPECTS_SCHEMA: dict[str, pl.DataType] = {"sid": pl.Utf8(), "session": pl.Date()}
+"""`Store.ca_history` D-044 suspects (same columns as `strategies.panel.SUSPECTS_SCHEMA`)."""
+
 
 class StoreError(Exception):
     """Invalid read request or missing/corrupt derived data."""
@@ -201,6 +214,7 @@ class Store:
         self.paths = DataPaths.from_settings(settings)
         root = settings.project_root
         self._code_version = code_version or (lambda: code_git_sha(root))
+        self._ca_years: dict[tuple[int, dt.date], tuple[pl.DataFrame, pl.DataFrame]] = {}
 
     # ------------------------------------------------------------------ static tables
 
@@ -368,6 +382,79 @@ class Store:
         sp = self._splits.filter(pl.col("execution_date").is_between(s, e))
         dv = self._dividends.filter(pl.col("ex_date").is_between(s, e))
         return sp, dv
+
+    def ca_history(
+        self,
+        start: dt.date,
+        end: dt.date,
+        unlock: HoldoutUnlock | UnlockLike | None = None,
+        strategy_hash: str | None = None,
+        *,
+        before: dt.date | None = None,
+    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """(splits `HISTORY_SPLITS_SCHEMA`, suspects `HISTORY_SUSPECTS_SCHEMA`) acting on the
+        calendar sessions strictly before `before` (default `start`), sorted by (sid, date).
+
+        Guarded as the read `[start, end]` it belongs to (like `iter_chunks`, whose warm-up
+        also lies before `start`); `before` must lie in `[start, end]`, so nothing after the
+        read's end — in practice nothing at or after the chunk's first session — is loaded.
+
+        Splits are the ones `bars.adjust` applied (D-034; D-043 mismatches excluded), keyed by
+        the session the portfolio acts on; suspects are `Chunk.suspect_ca()` rows (D-044).
+        Year y is computed from a load of y's sessions `< before` with `CA_HISTORY_WARMUP`
+        warm-up sessions, i.e. from bars dated before `before` only (no lookahead; the
+        result for any date d < before does not depend on `before`). Holdout-guarded like
+        every read."""
+        s, e = self._guard(start, end, unlock, strategy_hash)
+        b = s if before is None else _check_date(before, "before")
+        if not s <= b <= e:
+            raise StoreError(f"before {b} is outside the guarded read {s}..{e}")
+        prior = [d for d in self._calendar if d < b]
+        if not prior:
+            return (
+                pl.DataFrame(schema=HISTORY_SPLITS_SCHEMA),
+                pl.DataFrame(schema=HISTORY_SUSPECTS_SCHEMA),
+            )
+        parts = [
+            self._ca_year(y, min(prior[-1], dt.date(y, 12, 31)))
+            for y in range(prior[0].year, prior[-1].year + 1)
+        ]
+        sp = pl.concat([p[0] for p in parts]).sort("sid", "ex_date")
+        su = pl.concat([p[1] for p in parts]).sort("sid", "session")
+        return sp, su
+
+    def _ca_year(self, year: int, hi: dt.date) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """Applied splits and suspects of `year`'s sessions ≤ `hi` (cached; caller guards)."""
+        key = (year, hi)
+        got = self._ca_years.get(key)
+        if got is not None:
+            return got
+        cal = self._calendar
+        idx = [i for i, d in enumerate(cal) if dt.date(year, 1, 1) <= d <= hi]
+        if not idx:
+            out = (
+                pl.DataFrame(schema=HISTORY_SPLITS_SCHEMA),
+                pl.DataFrame(schema=HISTORY_SUSPECTS_SCHEMA),
+            )
+        else:
+            own = cal[idx[0] : idx[-1] + 1]
+            warm = cal[max(0, idx[0] - CA_HISTORY_WARMUP) : idx[0]]
+            ch = self._load_chunk(year, own[0], own[-1], own, warm, _DEFAULTS.dividend_min_factor)
+            sp = ch.actions.filter(pl.col("kind") == "split").select(
+                pl.col("sid").cast(pl.Utf8),
+                pl.col("session").alias("ex_date"),
+                pl.col("value").cast(pl.Float64).alias("ratio"),
+            )
+            su = ch.suspect_ca(max_gap_sessions=CA_HISTORY_WARMUP).select(
+                pl.col("sid").cast(pl.Utf8), "session"
+            )
+            del ch
+            out = (
+                sp.cast(HISTORY_SPLITS_SCHEMA).sort("sid", "ex_date"),  # type: ignore[arg-type]
+                su.cast(HISTORY_SUSPECTS_SCHEMA).sort("sid", "session"),  # type: ignore[arg-type]
+            )
+        self._ca_years[key] = out
+        return out
 
     def iter_chunks(
         self,

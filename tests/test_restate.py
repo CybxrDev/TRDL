@@ -8,11 +8,12 @@ from collections import Counter
 
 import polars as pl
 import pytest
-from test_engine import CFG, LA_SESS, START, base_mkt, build, clean, random_mkt, sid
+from test_engine import CFG, LA_SESS, START, Mkt, base_mkt, build, clean, random_mkt, sid
 from test_engine_panel import VecDip, run
 
 from trdl.config import Settings
 from trdl.data.restate import NOTE_SUSPECT, NOTE_UNLINKED, restate
+from trdl.data.store import Store
 from trdl.engine.engine import results_hash, run_backtest
 from trdl.strategies.panel import SPLITS_SCHEMA, SUSPECTS_SCHEMA, PanelContext
 
@@ -199,13 +200,59 @@ def test_prepare_panel_fills_splits_and_suspects_without_future_rows(
         assert ctx.suspects.filter(pl.col("session") > last).height == 0
         assert sid(c) not in ctx.splits["sid"].to_list()  # D-043 mismatch never applied
     applied = sorted((sid(t), d, to / f) for t, d, f, to in m.splits if t != c)
-    for ctx in strat.ctxs:
-        own = [r for r in applied if ctx.first_signal_session <= r[1] <= ctx.sessions[-1]]
-        assert ctx.splits.rows() == own
+    for ctx in strat.ctxs:  # full applied table up to the chunk's last session (not only own)
+        upto = [r for r in applied if r[1] <= ctx.sessions[-1]]
+        assert ctx.splits.rows() == upto
     assert (sid(a), m.d(k0), 2.0) in y1.splits.rows()
     assert (sid(b), m.d(k1), 2.0) in y2.splits.rows()
     assert (sid(c), m.d(ks)) in y2.suspects.rows()
     assert (sid(c), m.d(ks)) not in y1.suspects.rows()
+    assert (sid(a), m.d(k0), 2.0) in y2.splits.rows()  # earlier chunk's split carried forward
+
+
+def _split_mkt(k: int, t: str = "R01") -> Mkt:
+    m = random_mkt(LA_SESS, seed=11)
+    for i in range(k, len(m.sessions)):  # consistent 2:1 split on session k
+        o, h, lo, cl, vol = m.bars[t][m.d(i)]
+        m.bars[t][m.d(i)] = (o / 2, h / 2, lo / 2, cl / 2, vol * 2)
+    m.splits.append((t, m.d(k), 1.0, 2.0))
+    return m
+
+
+def test_ctx_has_split_before_chunk_start_and_restates_prior_year_fact(
+    settings: Settings,
+) -> None:
+    """Regression (restatement review): a fact dated in the prior year, a January split, and a run
+    starting after it: the split must be in ctx.splits, so the fact is restated."""
+    jan = next(i for i, d in enumerate(LA_SESS) if d.year == 2024) + 5  # a January session
+    start = next(i for i, d in enumerate(LA_SESS) if d >= dt.date(2024, 3, 1))
+    m = _split_mkt(jan)
+    strat = CtxDip()
+    run(settings, m, strat, lo=start)
+    (ctx,) = strat.ctxs
+    assert ctx.first_signal_session > m.d(jan)
+    assert ctx.splits is not None and ctx.suspects is not None
+    assert (sid("R01"), m.d(jan), 2.0) in ctx.splits.rows()
+    t, ref = ctx.sessions[-1], dt.date(2023, 10, 31)
+    out = restate(vals((sid("R01"), t, ref, 100.0)), ctx.splits, ctx.suspects)
+    assert out.to_list() == [200.0]
+
+
+def test_store_ca_history_is_truncation_invariant(settings: Settings) -> None:
+    k = next(i for i, d in enumerate(LA_SESS) if d.year == 2024) + 5
+    m = _split_mkt(k)
+    m.splits.append(("R05", m.d(START + 25), 1.0, 87.0))  # D-043 mismatch: never applied
+    build(settings, m)
+    st = Store(settings, code_version=clean)
+    late, _ = st.ca_history(m.d(0), m.d(-1), before=m.d(-1))
+    early, _ = st.ca_history(m.d(k), m.d(-1))
+    assert (sid("R01"), m.d(k), 2.0) in late.rows()
+    assert sid("R05") not in late["sid"].to_list()
+    assert early.rows() == late.filter(pl.col("ex_date") < m.d(k)).rows()
+    assert all(d < m.d(k) for d in early["ex_date"])
+    sp, su = st.ca_history(m.d(0), m.d(-1))
+    assert sp.height == su.height == 0
+    assert sp.schema == pl.Schema(SPLITS_SCHEMA) and su.schema == pl.Schema(SUSPECTS_SCHEMA)
 
 
 def test_ctx_fields_do_not_change_results(settings: Settings) -> None:
@@ -225,6 +272,8 @@ def test_data_notes_hook_copies_non_empty_counter(settings: Settings) -> None:
     assert res.metrics["data_notes"] == {NOTE_SUSPECT: 3}
     summary = (res.run_dir / "summary.md").read_text()
     assert f"{NOTE_SUSPECT} 3" in summary
+    assert "## Assumptions" in summary  # long-only run: not under the short-side heading
+    assert "Short-side assumptions" not in summary
     res2 = run_backtest(CtxDip(Counter()), (m.d(START), m.d(-1)), CFG, settings, code_version=clean)
     assert "data_notes" not in res2.metrics
     assert res.results_hash == res2.results_hash

@@ -21,6 +21,7 @@ from trdl.config import CostTier, EngineConfig
 
 Side = Literal["buy", "sell"]
 _SIDES = ("buy", "sell")
+_VENUES = ("open", "close")
 
 
 @dataclass(frozen=True)
@@ -70,14 +71,20 @@ def cost_bps(
     shares: int,
     adv_sh_raw: float | None,
     cfg: EngineConfig,
+    venue: Literal["open", "close"] = "open",
 ) -> CostBreakdown:
     """Per-side cost in bps for trading `shares` at raw reference price `price_ref`.
+
+    `venue` (M7 §7, P-M7-6): a close fill pays exactly what an open fill pays (same tier
+    half-spread and slippage, same impact; no auction discount is claimed).
 
     - half_spread = max(tier half-spread, half_tick_usd / price_ref · 1e4)
     - slippage    = tier slippage
     - impact      = impact_coeff_bps · sqrt(shares / adv_sh_raw); unknown or non-positive ADV
       with shares > 0 is treated conservatively as full-ADV participation (= impact_coeff_bps).
     """
+    if venue not in _VENUES:
+        raise ValueError(f"venue must be 'open' or 'close', got {venue!r}")
     if not (_known(price_ref) and price_ref > 0):
         raise ValueError(f"price_ref must be a positive number, got {price_ref!r}")
     if shares < 0:
