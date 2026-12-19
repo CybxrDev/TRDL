@@ -151,7 +151,7 @@ def test_security_headers_and_no_cors(client: TestClient) -> None:
     assert "default-src 'self'" in csp and "script-src 'self'" in csp
     assert "frame-ancestors 'none'" in csp and "style-src 'self'" in csp
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["referrer-policy"] == "same-origin"  # no-referrer breaks form Origin
     assert not any(h.startswith("access-control-") for h in r.headers)
     cookie = r.headers["set-cookie"]
     assert "SameSite=Strict" in cookie and "HttpOnly" in cookie

@@ -9,8 +9,12 @@ Invariants:
   writes before dispatch and after the worker returns, so writes never interleave.
 - Holdout: a request naming `holdout`, or dates reaching the holdout lock start, is refused
   (`HoldoutRefused`, HTTP 403) **before** anything is queued. `holdout_eval` cannot be
-  submitted here at all: it exists only as the job the holdout-flow unlock flow creates (not built
-  yet). The library's own holdout guard (`Evaluator.resolve`) refuses as well.
+  submitted through `submit`/`build_record` at all: it exists only as the job
+  `JobManager.submit_holdout_eval` creates, which only the holdout unlock view
+  (`views/holdout.py`) calls right after a successful holdout-flow `unlock` — at most one
+  such job per strategy hash, ever. The library (`run_holdout`) refuses without an unlock or
+  on a second attempt, and the evaluator's holdout guard refuses as well.
+- `screen` (D-065 stage 1, `trdl eval screen`) runs on the development period only.
 - Cancel: a flag file `<job_id>.cancel`, checked by the worker's progress hook (⇒
   `JobCancelled`). If the worker has not returned `CANCEL_GRACE_S` after the request, its
   process is terminated, the pool recreated and the job marked `cancelled`. A cancelled job
@@ -41,8 +45,16 @@ from typing import Any
 from trdl.config import Secret, Settings
 from trdl.safeguards.periods import PeriodError, effective_periods, holdout_lock_start
 
-KINDS = ("check_data", "backtest", "eval", "holdout_eval", "runs_verify", "quality_report")
-RULE_KINDS = frozenset({"backtest", "eval"})
+KINDS = (
+    "check_data",
+    "backtest",
+    "eval",
+    "screen",
+    "holdout_eval",
+    "runs_verify",
+    "quality_report",
+)
+RULE_KINDS = frozenset({"backtest", "eval", "screen"})
 STATUSES = ("queued", "running", "done", "failed", "cancelled", "interrupted")
 TERMINAL = frozenset({"done", "failed", "cancelled", "interrupted"})
 PERIOD_ALIASES = {"dev": "dev", "val": "val", "validation": "val", "research": "research"}
@@ -244,6 +256,8 @@ def build_record(
         rec["period"] = check_period(period, environ)
         if kind == "eval" and rec["period"] != "research":
             raise InvalidJob("eval jobs run on the research period (dev + validation)")
+        if kind == "screen" and rec["period"] != "dev":
+            raise InvalidJob("screen jobs run on the development period only (D-065)")
         from trdl.dashboard.views.rules import find_rule, valid_name
 
         if not isinstance(rule_name, str) or not valid_name(rule_name):
@@ -350,6 +364,62 @@ class JobManager:
             self._ensure_thread()
         self._wake.set()
         return public(rec)
+
+    def submit_holdout_eval(
+        self, strategy_hash: str, unlock_id: str, display_name: str = ""
+    ) -> dict[str, Any]:
+        """Queue THE holdout evaluation of a just-unlocked strategy.
+
+        Called only by the holdout unlock view after the holdout-flow `unlock` succeeded. Refuses
+        (`HoldoutRefused`) if any `holdout_eval` job for this hash was ever created, so a
+        successful unlock yields exactly one job. Not subject to the queue limit (the unlock
+        has already been recorded; it must not be left without its job). The worker re-checks
+        the unlock and `run_holdout` refuses second attempts."""
+        from trdl.safeguards.holdout import HoldoutError, validate_strategy_hash
+
+        try:
+            validate_strategy_hash(strategy_hash)
+        except HoldoutError as e:
+            raise InvalidJob(str(e)) from None
+        if not isinstance(unlock_id, str) or not unlock_id:
+            raise InvalidJob("missing unlock id")
+        rec: dict[str, Any] = {
+            "job_id": new_job_id(),
+            "kind": "holdout_eval",
+            "status": "queued",
+            "created_utc": utc_now(),
+            "started_utc": None,
+            "finished_utc": None,
+            "rule_name": None,
+            "display_name": display_name or None,
+            "rule_sha256": None,
+            "params": {},
+            "period": "holdout",
+            "strategy_hash": strategy_hash,
+            "unlock_id": unlock_id,
+            "progress": {"phase": "queued", "done": 0, "total": 0, "message": ""},
+            "result": None,
+            "error": None,
+        }
+        with self._lock:
+            if self.holdout_jobs(strategy_hash):
+                raise HoldoutRefused(
+                    f"a holdout evaluation job for {strategy_hash} already exists "
+                    "(one per unlock, D-022)"
+                )
+            self.store.write(rec)
+            self._queue.append(rec["job_id"])
+            self._ensure_thread()
+        self._wake.set()
+        return public(rec)
+
+    def holdout_jobs(self, strategy_hash: str) -> list[dict[str, Any]]:
+        """Every `holdout_eval` job record ever created for `strategy_hash` (newest first)."""
+        return [
+            public(r)
+            for r in self.store.list()
+            if r.get("kind") == "holdout_eval" and r.get("strategy_hash") == strategy_hash
+        ]
 
     def get(self, job_id: str) -> dict[str, Any]:
         return public(self.store.read(job_id))

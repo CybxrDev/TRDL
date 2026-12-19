@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Holdout{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Holdout</h1>
+    <p class="muted">Frozen strategies and the locked holdout period. Each frozen strategy can be evaluated on the holdout once, after a typed unlock. Holdout results never feed back into the rule or the criteria (D-006, D-022).</p>
+  </div>
+</div>
+
+{% if busy %}<div class="banner banner-warn" role="status">Run log busy (a job is writing it). Unlock and holdout state may be missing; reload in a moment.</div>{% endif %}
+
+{% if rows %}
+<div class="table-wrap">
+<table class="data holdout-list">
+  <thead><tr>
+    <th>Strategy</th><th>Hash</th><th>Research verdict</th><th class="num">Trials at freeze</th><th>Frozen (UTC)</th><th>Unlock</th><th>Holdout</th><th></th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}{% set fr = r.frozen %}
+  <tr>
+    <td>{% if fr %}<strong>{{ fr.display_name }}</strong>{% if fr.overrides %}<br><span class="muted small">{% for k, v in fr.overrides.items() %}{{ k }}={{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}{% else %}<span class="tag tag-bad">unreadable</span>{% endif %}</td>
+    <td><code title="{{ r.hash }}">{{ r.short }}</code></td>
+    <td>{% if fr %}<span class="tag {{ 'tag-good' if fr.verdict == 'PROMISING' else 'tag-bad' }}">{{ fr.verdict }}</span>{% if fr.force_reason %} <span class="tag tag-warn" title="{{ fr.force_reason }}">forced</span>{% endif %}{% endif %}</td>
+    <td class="num">{{ fr.n_trials_raw_at_freeze if fr else "" }}</td>
+    <td class="nowrap">{{ fr.frozen_at_utc[:16].replace("T", " ") if fr else "" }}</td>
+    <td>{% if r.unlock %}<span class="tag tag-warn">unlocked</span> <span class="muted small">{{ r.unlock.unlocked_at_utc.strftime("%Y-%m-%d %H:%M") }}</span>{% else %}<span class="tag tag-lock">locked</span>{% endif %}</td>
+    <td>{% if r.holdout_eval %}<span class="tag {{ 'tag-good' if r.holdout_eval.verdict == 'CONFIRMED' else 'tag-bad' }}">{{ r.holdout_eval.verdict }}</span>
+        {% elif r.job %}<a href="/jobs/{{ r.job.job_id }}">job {{ r.job.status }}</a>
+        {% elif r.unlock %}<span class="muted">not evaluated</span>
+        {% else %}<span class="muted">—</span>{% endif %}</td>
+    <td><a href="/holdout/{{ r.hash }}">{% if not r.unlock %}Review / unlock{% else %}Details{% endif %}</a></td>
+  </tr>
+  {% if r.error %}<tr><td colspan="8" class="neg small">{{ r.error }}</td></tr>{% endif %}
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="muted small">Global trials now: <strong>{{ n_raw_now if n_raw_now is not none else "n/a" }}</strong>. The holdout is one test per candidate; with several candidates, <code>trdl eval final H1 H2 …</code> reports Holm and Bonferroni adjusted p-values across them.</p>
+{% else %}
+<section class="panel empty-state">
+  <h2>No frozen strategies yet</h2>
+  <p>A strategy reaches the holdout only after a full research evaluation and an explicit freeze. Freezing records the rule, params, engine config, code version and the trial count, and makes the file read-only.</p>
+  <ol>
+    <li>Run a full research eval of the rule (Run page, “Full research eval”).</li>
+    <li>If its verdict is PROMISING, freeze it from a clean, committed tree:
+      <pre class="cmd">trdl rule freeze rules/user/&lt;rule&gt;.trdl --eval &lt;eval_id&gt;</pre></li>
+    <li>Come back here to review the frozen record and unlock the holdout for it.</li>
+  </ol>
+  <p class="muted small">Freezing is done from the command line on purpose: it needs a clean git tree and binds the code version.</p>
+</section>
+{% endif %}
+{% endblock %}

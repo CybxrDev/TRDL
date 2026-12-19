@@ -4,9 +4,11 @@ Invariants:
 - Every handler calls the same library functions as the CLI (`Evaluator`, `RunLog.verify`,
   `verify_manifest`/`snapshot_hash`, `quality.build_report`); the dashboard adds no research
   logic.
-- Holdout: `holdout_eval` is refused here too (defence in depth; only the holdout-flow flow may run
-  it), and the `Evaluator` is built with `allow_holdout=False`, so its guard refuses any
-  period touching the holdout whatever the record says.
+- Holdout: `holdout_eval` runs `holdout_flow.run_holdout` for the record's strategy hash only
+  when the run log's unlock for it is the record's unlock id (records are created only by the
+  Unlock view); `run_holdout` itself refuses without an unlock, on a dirty tree or a
+  second attempt. Every other handler builds the `Evaluator` with `allow_holdout=False`, so
+  its guard refuses any period touching the holdout whatever the record says.
 - The rule run is the source snapshot taken at submission; its sha256 must still match
   `rule_sha256` (a tampered record fails instead of running something else).
 - `Progress` writes the record's `progress` at most every `throttle` seconds and raises
@@ -224,15 +226,92 @@ def quality_report(
     return {"out_dir": out_dir, "headline": {str(k): str(v) for k, v in res.headline.items()}}
 
 
-def holdout_eval(rec: Mapping[str, Any], settings: Settings, progress: Progress) -> dict[str, Any]:
-    from trdl.safeguards.holdout import HoldoutError
+def _failing_line(what: str, results: Any) -> str:
+    bad = [r.id for r in results if r.status != "pass"]
+    return f"{what}: " + (f"not passed {', '.join(bad)}" if bad else "every criterion passed")
 
-    raise HoldoutError("holdout evaluation runs only through the holdout-flow holdout flow")
+
+SCREEN_STEPS = ("dev backtest", "dev 2x costs", "baselines")
+"""`eval.screen.run_screen` steps, announced as ``"<step> …"`` through its `progress`."""
+
+
+def screen(rec: Mapping[str, Any], settings: Settings, progress: Progress) -> dict[str, Any]:
+    """`trdl eval screen` (D-065 stage 1, development period only): `eval.screen.run_screen`
+    + `write_screen`, exactly as the CLI does."""
+    from trdl.eval.screen import run_screen, write_screen
+    from trdl.safeguards.runlog import RunLog
+
+    if rec.get("period") != "dev":
+        raise ValueError("screen jobs run on the development period only")
+    total = len(SCREEN_STEPS)
+
+    def say(message: str) -> None:
+        step = message.rstrip(" …").strip()
+        done = SCREEN_STEPS.index(step) if step in SCREEN_STEPS else 0
+        progress(step or "screen", done, total, message)
+
+    progress("load", 0, total, "loading rule and data")
+    log = RunLog.from_settings(settings)
+    res = run_screen(_source(rec), settings, dict(rec["params"]), runlog=log, progress=say)
+    progress("write", total, total, "writing screen record")
+    out, _ = write_screen(res, log, settings)
+    return {
+        "screen_id": res.screen_id,
+        "run_id": res.main.run_id,
+        "verdict": res.verdict,
+        "verdict_line": _failing_line("stage-1 screen on dev", res.results),
+        "strategy_hash": res.strategy_hash,
+    }
+
+
+def holdout_eval(
+    rec: Mapping[str, Any],
+    settings: Settings,
+    progress: Progress,
+    *,
+    code_version: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """The single holdout evaluation of a frozen, unlocked strategy: `eval.holdout_flow`
+    `run_holdout` + `write_holdout`, exactly as `trdl eval holdout H` does.
+
+    The record must name the strategy hash and the unlock id it was created for; the unlock
+    in the run log must be that one. Everything else (frozen record, clean tree, code sha =
+    unlock sha, no earlier attempt) is enforced by `run_holdout` itself. `code_version` is
+    for tests only (the job record can never carry one)."""
+    from trdl.eval.holdout_flow import run_holdout, write_holdout
+    from trdl.safeguards.holdout import HoldoutError, HoldoutLock
+    from trdl.safeguards.runlog import RunLog
+
+    h, uid = rec.get("strategy_hash"), rec.get("unlock_id")
+    if rec.get("kind") != "holdout_eval" or not isinstance(h, str) or not isinstance(uid, str):
+        raise HoldoutError("holdout evaluation runs only through the holdout unlock flow")
+    log = RunLog.from_settings(settings)
+    ul = HoldoutLock(log).get(h)
+    if ul is None or ul.unlock_id != uid:
+        raise HoldoutError(f"no holdout unlock {uid} for {h} (D-006)")
+    steps = ("holdout strategy run", "holdout baselines")
+
+    def say(message: str) -> None:
+        done = 1 if message.startswith("holdout baselines") else 0
+        progress(steps[done], done, len(steps), message)
+
+    progress("load", 0, len(steps), "loading the frozen rule")
+    res = run_holdout(settings, h, runlog=log, code_version=code_version, progress=say)
+    progress("write", len(steps), len(steps), "writing holdout report")
+    write_holdout(res, log, settings)
+    return {
+        "holdout_eval_id": res.eval_id,
+        "run_id": res.main.run_id,
+        "strategy_hash": h,
+        "verdict": res.verdict.verdict,
+        "verdict_line": _failing_line("holdout evaluation", res.verdict.results),
+    }
 
 
 HANDLERS: dict[str, Handler] = {
     "backtest": backtest,
     "eval": research_eval,
+    "screen": screen,
     "check_data": check_data,
     "runs_verify": runs_verify,
     "quality_report": quality_report,

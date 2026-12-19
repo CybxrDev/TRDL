@@ -39,7 +39,7 @@
       <select id="period" name="period">
         {% for p in periods %}<option value="{{ p.value }}"{% if form.period == p.value %} selected{% endif %}>{{ p.label }} ({{ p.start }} .. {{ p.end }})</option>{% endfor %}
       </select>
-      <p class="muted small">Backtests take development or validation; a full eval always runs on R. The holdout is not offered here: it opens only through the typed unlock on the Holdout page.</p>
+      <p class="muted small">Backtests take development or validation; a full eval always runs on R; a screen always runs on development. The holdout is not offered here: it opens only through the typed unlock on the Holdout page.</p>
     </div>
 
     <div class="field">

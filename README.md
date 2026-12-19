@@ -91,6 +91,44 @@ error.
   and raw files are never adjusted. Delisted holdings are closed explicitly, with a
   pessimistic 30% haircut when the delisting cause is unknown.
 
+## Dashboard
+
+```sh
+uv run trdl dashboard              # http://127.0.0.1:8765/ (opens a browser)
+uv run trdl dashboard --port 8800 --no-browser
+```
+
+A local, single-user web UI over the same library functions as the CLI. It binds 127.0.0.1
+only (there is no `--host`), checks the `Host`/`Origin` headers and a per-start CSRF token on
+every POST, and writes only under `data/dashboard/` and `rules/user/` (plus what the library
+itself writes: run log, run/eval dirs). Stop it with Ctrl+C; jobs left queued or running are
+marked `interrupted` at the next start.
+
+| page | what it does |
+|---|---|
+| Home, Rules | edit and live-check rules (`rules/examples/` read-only, `rules/user/` editable) |
+| Run | queue a backtest (dev / validation), a stage-1 screen (dev) or a full research eval (R); shows "this will be trial #N+1" and the DSR hurdle first |
+| Jobs | one job at a time in a background worker; progress, cancel, links to results |
+| Evals / runs / trades | verdict before any chart; criteria, charts, per-trade check cards with raw bars |
+| Trials | run-log history, global trial count, hurdle, `runs verify` |
+| Screens | `trdl eval screen` records (PASS selects a rule for the full eval; it is not evidence) |
+| Holdout | frozen candidates (`trdl rule freeze`), the typed unlock, the holdout verdict and final report |
+| Data quality | the latest `trdl quality report`, regenerate as a job |
+
+The header on every page shows the global trial count N_raw, the DSR hurdle, the last
+run-log verification, the data snapshot hash and the holdout lock.
+
+**Holdout.** Freezing stays on the command line (it needs a clean, committed tree). For a
+frozen strategy, the Holdout page lists every frozen candidate with its trial count at freeze,
+and the unlock form requires the typed phrase `UNLOCK <first 12 hex of the hash>`, a reason
+of at least 20 characters and the "I will not modify this strategy after seeing holdout
+results" box. The server then calls the library `unlock` (clean tree, once per hash, binds the
+git sha); any refusal is shown verbatim. On success it queues exactly one holdout evaluation
+job (`run_holdout` + `write_holdout`); no other page or API can start one, and nothing is ever
+unlocked automatically. No page shows holdout-dated prices except the completed holdout
+evaluation of that strategy; the data quality page hides report lines that name holdout
+sessions.
+
 ## Data caveats
 
 Read these before believing a number. `docs/DATA.md` covers what was verified about

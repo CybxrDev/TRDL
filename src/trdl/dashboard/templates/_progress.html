@@ -7,12 +7,16 @@
   {% if not j.terminal %}
     {% if j.pct is not none %}<progress max="100" value="{{ j.pct }}">{{ j.pct }} %</progress>{% else %}<progress></progress>{% endif %}
     {% if j.message %}<p class="muted small">{{ j.message }}</p>{% endif %}
+    {% if j.kind == "holdout_eval" %}
+    <p class="muted small">The holdout evaluation cannot be cancelled here: a stopped holdout evaluation can never be repeated for this strategy (D-022).</p>
+    {% else %}
     <form hx-post="/jobs/{{ j.job_id }}/cancel" hx-swap="none" class="inline-form">
       <button type="submit" class="secondary">Cancel</button>
     </form>
+    {% endif %}
   {% elif j.status == "done" %}
     {% set res = j.result or {} %}
-    {% if res.verdict_line %}<div class="banner {{ 'banner-good' if res.verdict == 'PROMISING' else 'banner-bad' }}"><strong>{{ res.verdict }}</strong> {{ res.verdict_line }}</div>{% endif %}
+    {% if res.verdict_line %}<div class="banner {{ 'banner-good' if res.verdict in ('PROMISING', 'PASS', 'CONFIRMED') else 'banner-bad' }}"><strong>{{ res.verdict }}</strong> {{ res.verdict_line }}</div>{% endif %}
     {% if j.kind == "runs_verify" %}
       <div class="banner {{ 'banner-good' if res.ok else 'banner-bad' }}">{{ "Hash chains intact." if res.ok else "Verification FAILED." }}</div>
       <table class="compact">

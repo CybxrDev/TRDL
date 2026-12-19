@@ -98,6 +98,12 @@ RUN_KINDS = (
         "Main run, variants, baselines, walk-forward, stability "
         "and regimes on R (dev + validation), then the verdict.",
     ),
+    (
+        "screen",
+        "Stage-1 screen",
+        "Cheap first look on development only (D-065): backtest, 2× costs and random "
+        "baselines; PASS selects the rule for a full eval. Counts as a trial.",
+    ),
 )
 PERIOD_CHOICES = (
     ("dev", "Development"),
@@ -163,6 +169,8 @@ async def run_submit(request: Request) -> Response:
             else "choose a backtest or a full research eval"  # fmt: skip
         ctx = _run_context(request, form) | {"error": msg}
         return render(request, "run.html", ctx, status=status)
+    if form["kind"] == "screen":
+        form["period"] = "dev"  # a screen is development-only (D-065); no choice to make
     try:
         rec = manager(request).submit(
             form["kind"], form["rule_name"], form["params"] or None, form["period"]
@@ -179,13 +187,17 @@ def _results_links(request: Request, rec: dict[str, Any]) -> list[tuple[str, str
     res = rec.get("result") or {}
     links: list[tuple[str, str]] = []
     eval_id, run_id = res.get("eval_id"), res.get("run_id")
+    if res.get("screen_id") and "screen" in views:
+        links.append(("Screen results", f"/screens/{res['screen_id']}"))
+    if rec.get("kind") == "holdout_eval" and rec.get("strategy_hash") and "holdout" in views:
+        links.append(("Holdout result", f"/holdout/{rec['strategy_hash']}"))
     if eval_id and "results" in views:
         links.append(("Evaluation results", f"/evals/{eval_id}"))
     if run_id and "results" in views:
         links.append(("Run results", f"/runs/{run_id}"))
     if run_id and "trades" in views:
         links.append(("Trades", f"/runs/{run_id}/trades"))
-    if rec.get("kind") in ("backtest", "eval", "runs_verify") and "trials" in views:
+    if rec.get("kind") in ("backtest", "eval", "screen", "runs_verify") and "trials" in views:
         links.append(("Trial history", "/trials"))
     if rec.get("kind") == "quality_report" and "quality" in views:
         links.append(("Data quality", "/quality"))
@@ -195,7 +207,13 @@ def _results_links(request: Request, rec: dict[str, Any]) -> list[tuple[str, str
 def _redirect_target(request: Request, rec: dict[str, Any]) -> str | None:
     views = getattr(request.app.state, "views", [])
     res = rec.get("result") or {}
-    if rec.get("status") != "done" or "results" not in views:
+    if rec.get("status") != "done":
+        return None
+    if res.get("screen_id") and "screen" in views:
+        return f"/screens/{res['screen_id']}"
+    if rec.get("kind") == "holdout_eval" and rec.get("strategy_hash") and "holdout" in views:
+        return f"/holdout/{rec['strategy_hash']}"
+    if "results" not in views:
         return None
     if res.get("eval_id"):
         return f"/evals/{res['eval_id']}"

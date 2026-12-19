@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Screen {{ rec.verdict }} · {{ rec.display_name }}{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/screens">Screens</a> / <code>{{ rec.screen_id }}</code></p>
+
+{# Verdict first: banner and failing criteria before any number. #}
+<section aria-label="Screen verdict">
+  <div class="banner {{ 'banner-good' if rec.verdict == 'PASS' else 'banner-bad' }} verdict-banner" role="status">
+    <strong class="verdict-word">SCREEN {{ rec.verdict }}</strong>
+    <span>{% if rec.verdict == 'PASS' %}selected for a full research evaluation. This is a selection step on development data only, not evidence of an edge.{% else %}{{ failing|length }} of {{ results|length }} screen criteria not passed: not worth a full research evaluation as it stands.{% endif %}</span>
+  </div>
+  {% if verified is none %}
+  <div class="banner banner-warn" role="status">Run log busy: could not check this record against the run log; reload in a moment.</div>
+  {% elif not verified %}
+  <div class="banner banner-bad" role="alert"><strong>This record does not match the run log.</strong> Its main run is missing, not ok, or has a different results hash; treat every number below as untrusted and run <code>trdl runs verify --deep</code>.</div>
+  {% endif %}
+  {% if failing %}
+  <h2>Not passed</h2>
+  <ul class="failing-list">{% for r in failing %}<li><strong>{{ r.id }}</strong> {{ r.name }}: {{ r.value }} <span class="muted">(needs {{ r.threshold }})</span></li>{% endfor %}</ul>
+  {% endif %}
+</section>
+
+<div class="page-head">
+  <div>
+    <h1>{{ rec.display_name }}</h1>
+    <p class="muted">development {{ rec.period.start }} .. {{ rec.period.end }} · strategy <code title="{{ rec.strategy_hash }}">{{ (rec.strategy_hash or "")[:12] }}</code> · params {% if rec.params %}{% for k, v in rec.params.items() %}<code>{{ k }}={{ v }}</code> {% endfor %}{% else %}defaults{% endif %}</p>
+  </div>
+</div>
+
+<section class="tiles" aria-label="Development metrics">
+  <div class="tile tile-key"><div class="tile-label">Sharpe (dev, ann.)</div><div class="tile-value {{ m.sharpe|r_sign }}">{{ m.sharpe|r_num }}</div><div class="tile-note">net of default costs</div></div>
+  <div class="tile"><div class="tile-label">CAGR (dev)</div><div class="tile-value {{ m.cagr|r_sign }}">{{ m.cagr|r_pct }}</div><div class="tile-note">total {{ m.total_return|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Max drawdown</div><div class="tile-value">{{ m.max_dd|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Round trips</div><div class="tile-value">{{ m.n_trades|r_num(0) }}</div><div class="tile-note">win rate {{ m.win_rate|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Exposure (gross)</div><div class="tile-value">{{ m.exposure_gross|r_pct }}</div><div class="tile-note">turnover {{ m.turnover_ann|r_num(1) }}× / yr</div></div>
+  <div class="tile"><div class="tile-label">SPY buy &amp; hold</div><div class="tile-value {{ (rec.spy or {}).total_return|r_sign }}">{{ (rec.spy or {}).total_return|r_pct }}</div><div class="tile-note">total return, same period</div></div>
+</section>
+
+<h2>Screen criteria</h2>
+<table class="data criteria">
+  <thead><tr><th>id</th><th>Criterion</th><th>Result</th><th>Value</th><th>Threshold</th></tr></thead>
+  <tbody>
+  {% for r in results %}
+  <tr class="crit-{{ r.status }}"><td><strong>{{ r.id }}</strong></td><td>{{ r.name }}</td><td><span class="tag {{ 'tag-good' if r.status == 'pass' else 'tag-bad' }}">{{ r.status|upper }}</span></td><td>{{ r.value }}</td><td class="muted">{{ r.threshold }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted small">Thresholds are deliberately looser than the research criteria C2/C5; the full evaluation (C1–C13 on dev + validation) decides.</p>
+
+<h2>Runs</h2>
+<ul class="plain">
+  <li>Main dev backtest (counted trial): <code>{{ rec.main_run_id }}</code>{% if 'results' in views %} · <a href="/runs/{{ rec.main_run_id }}">results</a>{% endif %}{% if 'trades' in views %} · <a href="/runs/{{ rec.main_run_id }}/trades">trades</a>{% endif %}</li>
+  <li>2× costs variant: <code>{{ rec.cost2_run_id }}</code>{% if 'results' in views %} · <a href="/runs/{{ rec.cost2_run_id }}">results</a>{% endif %}</li>
+  <li>Baselines: {% for b in rec.baseline_run_ids or [] %}<code>{{ b }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>
+</ul>
+{% if rec.verdict == 'PASS' %}<p><a class="button" href="/run">Run the full research evaluation</a></p>{% endif %}
+{% if rec.timings_s %}<p class="muted small">Timings: {% for k, v in rec.timings_s.items() %}{{ k }} {{ "%.0f"|format(v) }} s{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{% endblock %}

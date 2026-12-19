@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Screens{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Stage-1 screens</h1>
+    <p class="muted">A cheap first look on the development period (D-065): one backtest, the same at 2× costs, and random-entry baselines. A PASS only selects a rule for the full research evaluation; it is not evidence of an edge. Every screened rule counts as a trial.</p>
+  </div>
+</div>
+
+<form method="post" action="/run" class="panel inline-form screen-form">
+  <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+  <input type="hidden" name="kind" value="screen">
+  <input type="hidden" name="period" value="dev">
+  <label for="screen-rule"><strong>Screen a rule</strong></label>
+  {% if rules %}
+  <select id="screen-rule" name="rule_name">{% for r in rules %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select>
+  <input type="text" name="params" placeholder="params, e.g. dip=0.93" aria-label="Param overrides" autocomplete="off">
+  <button type="submit">Queue screen</button>
+  {% else %}<span class="muted">No rules yet. <a href="/rules">Create one</a> first.</span>{% endif %}
+  <span class="muted small">Runs on development only; equivalent to <code>trdl eval screen FILE</code>.</span>
+</form>
+
+{% if screens %}
+<div class="table-wrap">
+<table class="data">
+  <thead><tr><th>Screen</th><th>Verdict</th><th>Strategy</th><th>Params</th><th class="num">Sharpe (dev)</th><th class="num">Round trips</th><th>Not passed</th><th>Run log</th></tr></thead>
+  <tbody>
+  {% for s in screens %}{% set m = s.metrics or {} %}
+  <tr>
+    <td class="nowrap"><a href="/screens/{{ s.screen_id }}"><code>{{ s.screen_id }}</code></a></td>
+    <td><span class="tag {{ 'tag-good' if s.verdict == 'PASS' else 'tag-bad' }}">{{ s.verdict }}</span></td>
+    <td>{{ s.display_name }} <code class="muted small" title="{{ s.strategy_hash }}">{{ (s.strategy_hash or "")[:10] }}</code></td>
+    <td>{% if s.params %}{% for k, v in s.params.items() %}<code>{{ k }}={{ v }}</code> {% endfor %}{% else %}<span class="muted">defaults</span>{% endif %}</td>
+    <td class="num {{ m.sharpe|r_sign }}">{{ m.sharpe|r_num }}</td>
+    <td class="num">{{ m.n_trades|r_num(0) }}</td>
+    <td>{% for r in s.results or [] %}{% if r.status != 'pass' %}<span class="tag tag-bad" title="{{ r.name }}: {{ r.value }}">{{ r.id }}</span> {% endif %}{% endfor %}</td>
+    <td>{% if s.verified is none %}<span class="muted">busy</span>{% elif s.verified %}<span class="tag tag-good">matches</span>{% else %}<span class="tag tag-bad">mismatch</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<section class="panel empty-state">
+  <h2>No screens yet</h2>
+  <p>Queue one above, or run <code>trdl eval screen rules/user/&lt;rule&gt;.trdl</code>. Records are written to <code>data/evals/sc-…/screen.json</code>.</p>
+</section>
+{% endif %}
+{% endblock %}

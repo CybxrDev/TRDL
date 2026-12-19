@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Data quality{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Data quality</h1>
+    <p class="muted">The latest <code>trdl quality report</code>: sessions, bar sanity, suspicious jumps, splits and dividends, identity, vintages{% if sections %}, plus {{ sections|sort|join(" and ") }} sections{% endif %}. All prices are raw (as traded).</p>
+  </div>
+  <form method="post" action="/quality/regenerate" class="inline-form">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <button type="submit">Regenerate report</button>
+  </form>
+</div>
+{% if last_job %}<p class="muted small">Last regenerate job: <a href="/jobs/{{ last_job.job_id }}">{{ last_job.created_utc[:16].replace("T", " ") }}</a> {% set j = last_job %}{% include "_status_tag.html" %}</p>{% endif %}
+
+{% if report %}
+<div class="quality-layout">
+  <nav class="panel toc" aria-label="Report sections">
+    <h2>Contents</h2>
+    {% if reports|length > 1 %}
+    <form method="get" action="/quality" class="report-pick">
+      <label for="report" class="muted small">Report</label>
+      <select id="report" name="report">
+        {% for r in reports if r.report_id %}<option value="{{ r.report_id }}"{% if report.report_id == r.report_id %} selected{% endif %}>{{ r.label }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="secondary">Show</button>
+    </form>
+    {% endif %}
+    <ul class="plain toc-list">
+      {% for t in toc %}<li class="toc-l{{ t.level }}"><a href="#{{ t.anchor }}">{{ t.text }}</a>{% if t.tag %} <span class="tag tag-accent">{{ t.tag }}</span>{% endif %}</li>{% endfor %}
+    </ul>
+  </nav>
+  <article class="markdown-body quality-report">
+    <p class="muted small report-meta">Showing <code class="path">{{ shown_path }}</code> · {{ report.label }}</p>
+    {% if hidden %}
+    <div class="banner banner-warn" role="status"><strong>{{ hidden }} line{{ "s" if hidden != 1 }} hidden.</strong> They name sessions on or after the holdout lock ({{ lock or "unknown" }}); the dashboard never shows holdout-period prices outside a completed holdout evaluation (D-005). The file on disk is unchanged.</div>
+    {% endif %}
+    {{ html|safe }}
+  </article>
+</div>
+{% else %}
+<section class="panel empty-state">
+  <h2>No data quality report yet</h2>
+  <p>The report is built from the local data store by <code>trdl quality report</code> and written to <code>data/reports/quality/&lt;timestamp&gt;/quality.md</code> with its detail CSVs. Use <strong>Regenerate report</strong> above to build it as a background job (it reads every bar file once, so it takes a few minutes on the full store).</p>
+</section>
+{% endif %}
+{% endblock %}

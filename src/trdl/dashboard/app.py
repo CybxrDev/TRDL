@@ -47,7 +47,16 @@ TEMPLATES_DIR = PKG_DIR / "templates"
 STATIC_DIR = PKG_DIR / "static"
 DEFAULT_PORT = 8765
 LOGGER_NAME = "trdl.dashboard"
-VIEW_MODULES = ("rules", "jobs", "results", "trades", "trials", "holdout", "quality")
+VIEW_MODULES = (
+    "rules",
+    "jobs",
+    "results",
+    "trades",
+    "trials",
+    "screen",
+    "holdout",
+    "quality",
+)
 
 log = logging.getLogger(LOGGER_NAME)
 

@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% block title %}Holdout · {{ fr.display_name if fr else row.short }}{% endblock %}
+{% macro vtag(v) %}<span class="tag {{ 'tag-good' if v in ('PROMISING', 'CONFIRMED', 'pass') else ('tag-warn' if v in ('PENDING', 'pending') else 'tag-bad') }}">{{ v|upper }}</span>{% endmacro %}
+{% block content %}
+<p class="crumbs"><a href="/holdout">Holdout</a> / <code title="{{ row.hash }}">{{ row.short }}</code></p>
+
+{% set rv = ((cand.research if cand else {}) or {}).get("verdict") or {} %}
+<div class="page-head">
+  <div>
+    <h1>{{ fr.display_name if fr else "Frozen strategy" }}</h1>
+    <p class="muted">strategy <code class="hash">{{ row.hash }}</code></p>
+  </div>
+  <div>{% if row.unlock %}<span class="tag tag-warn">unlocked</span>{% else %}<span class="tag tag-lock">holdout locked</span>{% endif %}</div>
+</div>
+
+{% if refusal %}
+<div class="banner banner-bad" role="alert" id="refusal"><strong>Refused.</strong> <span class="refusal-text">{{ refusal }}</span></div>
+{% endif %}
+{% if busy %}<div class="banner banner-warn" role="status">Run log busy (a job is writing it); reload in a moment.</div>{% endif %}
+{% if integrity %}<div class="banner banner-bad" role="alert"><strong>Frozen record check failed.</strong> {{ integrity }}</div>{% endif %}
+{% if cand_error %}<div class="banner banner-bad" role="alert"><strong>Research evaluation unavailable.</strong> {{ cand_error }}</div>{% endif %}
+
+{% if ho %}
+{# ---------------------------------------------------------------- completed holdout evaluation #}
+{% set hv = ho.verdict or {} %}{% set hm = ho.metrics or {} %}
+<section aria-label="Holdout verdict">
+  <div class="banner {{ 'banner-good' if hv.verdict == 'CONFIRMED' else 'banner-bad' }} verdict-banner" role="status">
+    <strong class="verdict-word">{{ hv.verdict }}</strong> <span>{% if hv.failing %}not passed: {{ hv.failing|join(", ") }}{% else %}H1–H3 all pass on the holdout{% endif %}</span>
+  </div>
+  <p class="muted small">Holdout {{ (ho.holdout or {}).start }} .. {{ (ho.holdout or {}).end }} · evaluation <code>{{ ho.eval_id }}</code> · code <code>{{ (ho.code_git_sha or "")[:10] }}</code></p>
+  <p class="muted small">{{ ho.note }}</p>
+</section>
+<section class="tiles" aria-label="Holdout metrics">
+  <div class="tile tile-key"><div class="tile-label">Sharpe (holdout)</div><div class="tile-value {{ hm.sharpe|r_sign }}">{{ hm.sharpe|r_num }}</div><div class="tile-note">research R: {{ (cand.research.metrics or {}).sharpe|r_num }}</div></div>
+  <div class="tile"><div class="tile-label">CAGR (holdout)</div><div class="tile-value {{ hm.cagr|r_sign }}">{{ hm.cagr|r_pct }}</div><div class="tile-note">total {{ hm.total_return|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Max drawdown</div><div class="tile-value">{{ hm.max_dd|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Round trips</div><div class="tile-value">{{ (hm.trades or {}).n|r_num(0) }}</div><div class="tile-note">win rate {{ (hm.trades or {}).win_rate|r_pct }}</div></div>
+</section>
+<h2>Holdout criteria</h2>
+<table class="data criteria">
+  <thead><tr><th>id</th><th>Criterion</th><th>Result</th><th>Value</th><th>Threshold</th></tr></thead>
+  <tbody>{% for r in hv.results or [] %}<tr><td><strong>{{ r.id }}</strong></td><td>{{ r.name }}</td><td>{{ vtag(r.status) }}</td><td>{{ r.value }}</td><td class="muted">{{ r.threshold }}</td></tr>{% endfor %}</tbody>
+</table>
+<p class="links">{% if ho.main_run_id %}<a class="button" href="/runs/{{ ho.main_run_id }}">Holdout run</a> <a class="button secondary-button" href="/runs/{{ ho.main_run_id }}/trades">Holdout trades</a>{% endif %}
+  <a class="button secondary-button" href="/evals/{{ fr.eval_id }}">Research evaluation</a></p>
+{% if final_html %}
+<section class="panel markdown-body final-md" aria-label="Final report">
+  {{ final_html|safe }}
+</section>
+{% endif %}
+<p class="muted small">For a batch report over several candidates (Holm and Bonferroni adjusted p-values): <code>trdl eval final {{ row.hash }} …</code></p>
+
+{% elif row.job %}
+{# ---------------------------------------------------------------- holdout job queued / running / ended #}
+<div class="banner {{ 'banner-bad' if row.job.status in ('failed', 'cancelled', 'interrupted') else 'banner-warn' }}" role="status">
+  <strong>Holdout evaluation job {{ row.job.status }}.</strong>
+  <a href="/jobs/{{ row.job.job_id }}">Open the job</a>.
+  {% if row.job.status in ('failed', 'cancelled', 'interrupted') %}
+  The dashboard never starts a second holdout job. If the library has not recorded a holdout run yet, <code>trdl eval holdout {{ row.hash }}</code> on the command line is the only way on; otherwise this strategy's holdout is spent.
+  {% endif %}
+</div>
+{% elif row.unlock %}
+<div class="banner banner-warn" role="status">
+  <strong>Unlocked {{ row.unlock.unlocked_at_utc.strftime("%Y-%m-%d %H:%M") }} UTC</strong> (<code>{{ row.unlock.unlock_id }}</code>, outside the dashboard). The dashboard starts holdout evaluations only for unlocks it made; run <code>trdl eval holdout {{ row.hash }}</code>.
+</div>
+{% endif %}
+
+{% if fr %}
+<div class="split">
+<section class="panel" aria-labelledby="frozen-h">
+  <h2 id="frozen-h">Frozen record</h2>
+  <dl class="kv-list">
+    <dt>Research verdict</dt><dd>{{ vtag(fr.verdict) }}{% if rv.one_line and rv.one_line != fr.verdict %} <span class="muted">{{ rv.one_line }}</span>{% endif %}</dd>
+    {% if fr.force_reason %}<dt>Frozen despite</dt><dd><span class="tag tag-warn">forced</span> {{ fr.force_reason }}</dd>{% endif %}
+    <dt>Research eval</dt><dd><a href="/evals/{{ fr.eval_id }}"><code>{{ fr.eval_id }}</code></a></dd>
+    <dt>Params</dt><dd>{% if fr.overrides %}{% for k, v in fr.overrides.items() %}<code>{{ k }}={{ v }}</code> {% endfor %}{% else %}defaults{% endif %}</dd>
+    <dt>Frozen at</dt><dd>{{ fr.frozen_at_utc[:19].replace("T", " ") }} UTC</dd>
+    <dt>Code at freeze</dt><dd><code>{{ fr.code_git_sha[:12] }}</code></dd>
+    <dt>Trials at freeze (N<sub>raw</sub>)</dt><dd><strong>{{ fr.n_trials_raw_at_freeze }}</strong>{% if n_raw_now is not none %} <span class="muted">· now {{ n_raw_now }}</span>{% endif %}</dd>
+    <dt>Rule body hash</dt><dd><code class="hash">{{ fr.rule_body_hash[:16] }}</code></dd>
+  </dl>
+  {% if rv.results %}
+  <h3>Research criteria</h3>
+  <table class="compact">
+    <tbody>{% for r in rv.results %}<tr><th scope="row">{{ r.id }} {{ r.name }}</th><td>{{ vtag(r.status) }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <details><summary>Frozen rule source</summary><pre class="cmd">{{ fr.source }}</pre></details>
+</section>
+
+<section class="panel" aria-labelledby="cands-h">
+  <h2 id="cands-h">Frozen candidates <span class="muted count">{{ rows|length }}</span></h2>
+  <p class="muted small">Every strategy frozen so far. Each holdout look is one more test; the final report adjusts for all of them.</p>
+  <table class="data">
+    <thead><tr><th>Strategy</th><th>Hash</th><th>Verdict</th><th class="num nowrap">Trials at freeze</th><th>State</th></tr></thead>
+    <tbody>
+    {% for r in rows %}{% set f = r.frozen %}
+    <tr{% if r.hash == row.hash %} class="current" aria-current="true"{% endif %}>
+      <td>{% if r.hash == row.hash %}<strong>{{ f.display_name if f else "?" }}</strong>{% else %}<a href="/holdout/{{ r.hash }}">{{ f.display_name if f else "?" }}</a>{% endif %}</td>
+      <td><code>{{ r.short }}</code></td>
+      <td>{% if f %}{{ vtag(f.verdict) }}{% endif %}</td>
+      <td class="num">{{ f.n_trials_raw_at_freeze if f else "" }}</td>
+      <td>{% if r.holdout_eval %}{{ vtag(r.holdout_eval.verdict) }}{% elif r.unlock %}<span class="tag tag-warn">unlocked</span>{% else %}<span class="tag tag-lock">locked</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">Global trials now: <strong>{{ n_raw_now if n_raw_now is not none else "n/a" }}</strong>.</p>
+</section>
+</div>
+
+{% if not row.unlock and not row.job %}
+{# ---------------------------------------------------------------- unlock #}
+<section class="panel unlock-panel" aria-labelledby="unlock-h">
+  <h2 id="unlock-h">Unlock the holdout for this strategy</h2>
+  <div class="banner banner-warn">
+    <strong>This can be done once, and cannot be undone.</strong>
+    Unlocking records your reason and the current code version in the append-only run log, then queues the single holdout evaluation of the frozen record above (one strategy run plus 200 random-entry baselines). The result is final: a failed holdout cannot be retried, and any change to the rule, params or engine config afterwards is a new strategy with no holdout.
+  </div>
+  <h3>Checked by the library when you submit</h3>
+  <ul class="checks">
+    <li>{% if integrity %}<span class="tag tag-bad">no</span>{% else %}<span class="tag tag-good">ok</span>{% endif %} frozen record intact and recompiles to this hash</li>
+    <li>{% if code.dirty is none %}<span class="tag tag-warn">?</span> code version unavailable{% elif code.dirty or code.sha == 'nogit' %}<span class="tag tag-bad">no</span> code tree is dirty or not a git checkout (<code>{{ code.sha }}</code>): commit first{% else %}<span class="tag tag-good">ok</span> clean code tree at <code>{{ code.sha[:12] }}</code>; the unlock binds this sha{% endif %}</li>
+    <li><span class="tag tag-good">ok</span> not unlocked before (once per strategy hash)</li>
+  </ul>
+
+  {% if errors %}
+  <div class="banner banner-bad" role="alert" id="form-errors"><strong>Not unlocked.</strong>
+    <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/holdout/{{ row.hash }}/unlock" class="unlock-form" autocomplete="off">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="confirm">Type <code class="phrase">{{ phrase }}</code> to confirm</label>
+      <input type="text" id="confirm" name="confirm" value="{{ form.confirm }}" required spellcheck="false" autocapitalize="off">
+    </div>
+    <div class="field">
+      <label for="reason">Reason <span class="muted">(at least {{ min_reason }} characters; recorded in the run log)</span></label>
+      <textarea id="reason" name="reason" rows="3" required minlength="{{ min_reason }}">{{ form.reason }}</textarea>
+    </div>
+    <div class="field">
+      <label class="check"><input type="checkbox" name="ack" value="yes" required> {{ checkbox_text }}</label>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="danger">Unlock and run the holdout evaluation</button>
+      <a href="/holdout">Cancel</a>
+    </div>
+  </form>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

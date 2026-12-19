@@ -7,7 +7,7 @@ Invariants:
   origin when the header is present, the CSRF cookie, and the same token in the `X-CSRF-Token`
   header or the `csrf_token` form field. The token is random per server start and is compared
   against the server copy as well as the cookie (double submit + server check).
-- Every response carries the CSP / nosniff / no-referrer / frame headers; no CORS headers.
+- Every response carries the CSP / nosniff / same-origin referrer / frame headers; no CORS headers.
 - `Scrubber` replaces configured secret values and `Authorization` / `key=` style patterns with
   `***`; it is applied to error pages and to every log line (tracebacks included).
 """
@@ -43,7 +43,9 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
         "frame-ancestors 'none'",
     ),
     ("x-content-type-options", "nosniff"),
-    ("referrer-policy", "no-referrer"),
+    # same-origin, not no-referrer: with no-referrer browsers send `Origin: null` on plain
+    # form POSTs, which the Origin check rejects. No referrer ever leaves the origin.
+    ("referrer-policy", "same-origin"),
     ("x-frame-options", "DENY"),
     ("cache-control", "no-store"),
 )

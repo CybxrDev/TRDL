@@ -151,3 +151,32 @@ class Reader:
         with self._lock:
             self.derived[name] = (key, value)
         return value
+
+
+class SnapshotLog:
+    """A read-only stand-in for `RunLog`, backed by one `Snapshot`, so pages can call the
+    library's read functions (`holdout_flow.load_candidate`, `research_report`,
+    `screen.find_screen`, `HoldoutLock.get`) without ever opening the run log for writing.
+    Only the read API exists here; any write attempt is an AttributeError."""
+
+    def __init__(self, path: Path, snap: Snapshot) -> None:
+        self.path = path
+        self._snap = snap
+
+    def list_runs(self, family: str | None = None) -> list[RunRecord]:
+        return [r for r in self._snap.runs if family is None or r.research_family == family]
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        return self._snap.run(run_id)
+
+    def list_evals(self) -> list[EvalRecord]:
+        return list(self._snap.evals)
+
+    def get_eval(self, eval_id: str) -> EvalRecord | None:
+        return next((e for e in self._snap.evals if e.eval_id == eval_id), None)
+
+    def get_unlock(self, strategy_hash: str) -> UnlockRecord | None:
+        return next((u for u in self._snap.unlocks if u.strategy_hash == strategy_hash), None)
+
+    def list_unlocks(self) -> list[UnlockRecord]:
+        return list(self._snap.unlocks)

@@ -4,7 +4,7 @@
 <p><a href="/run">&larr; Run</a></p>
 <div class="page-head">
   <div>
-    <h1>{{ {'backtest': 'Backtest', 'eval': 'Full research eval', 'runs_verify': 'Run-log verification', 'check_data': 'Data check', 'quality_report': 'Data quality report', 'holdout_eval': 'Holdout evaluation'}.get(job.kind, job.kind) }}{% if job.rule_name %} · {{ job.rule_name }}{% endif %}</h1>
+    <h1>{{ {'backtest': 'Backtest', 'eval': 'Full research eval', 'runs_verify': 'Run-log verification', 'check_data': 'Data check', 'quality_report': 'Data quality report', 'holdout_eval': 'Holdout evaluation', 'screen': 'Stage-1 screen'}.get(job.kind, job.kind) }}{% if job.rule_name or job.display_name %} · {{ job.rule_name or job.display_name }}{% endif %}</h1>
     <p class="muted"><code>{{ job.job_id }}</code></p>
   </div>
 </div>
@@ -19,6 +19,8 @@
     <dl class="kv-list">
       <dt>Kind</dt><dd>{{ job.kind }}</dd>
       {% if job.rule_name %}<dt>Rule</dt><dd><a href="/rules/{{ job.rule_name }}">{{ job.rule_name }}</a></dd>{% endif %}
+      {% if job.strategy_hash %}<dt>Strategy</dt><dd><a href="/holdout/{{ job.strategy_hash }}"><code>{{ job.strategy_hash[:12] }}</code></a></dd>{% endif %}
+      {% if job.unlock_id %}<dt>Unlock</dt><dd><code>{{ job.unlock_id }}</code></dd>{% endif %}
       {% if job.rule_sha256 %}<dt>Rule file sha256</dt><dd><code title="{{ job.rule_sha256 }}">{{ job.rule_sha256[:16] }}</code></dd>{% endif %}
       {% if job.period %}<dt>Period</dt><dd>{{ job.period }}</dd>{% endif %}
       {% if job.params %}<dt>Params</dt><dd><code>{% for k, v in job.params.items() %}{{ k }}={{ v }}{% if not loop.last %}, {% endif %}{% endfor %}</code></dd>{% endif %}
