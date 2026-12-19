@@ -24,6 +24,7 @@ Invariants.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,6 +125,12 @@ class CompiledStrategy:
     @property
     def warnings(self) -> list[Diagnostic]:
         return self.report.warnings
+
+    @property
+    def data_notes(self) -> Counter[str]:
+        """The plan's run data notes (SIC `sic_rows_*`), read by the engine's restatement hook
+        into `metrics["data_notes"]`; empty for rules that read no SIC."""
+        return self.plan.data_notes
 
     # ------------------------------------------------------------------ engine checks
     @property

@@ -210,12 +210,35 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
     known = w.events.filter(pl.col("available_session") <= c_hi)
     sessions = cal[lo : hi + 1]
     facts = _fundamental_facts(cal, w.bars["sid"].n_unique())
+    hist, now = _sic_tables(cal, w.bars["sid"].n_unique())
     prov = _WithFundamentals(
-        InMemoryEventProvider(known, sessions),
+        InMemoryEventProvider(  # SIC filings known at the cut; today's SIC is never truncated
+            known,
+            sessions,
+            sic_history=hist.filter(pl.col("available_session") <= c_hi),
+            sic_now=now,
+        ),
         facts.filter(pl.col("available_session") <= c_hi),  # filings known at the cut
     )
     ctx = PanelContext(sessions, cal[first], prov)
     return Case(frame, ctx)
+
+
+@functools.cache
+def _sic_tables(cal: tuple[dt.date, ...], n_sids: int) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Synthetic SIC history (`cik` = sid): per sid filings every 31 sessions with a SIC
+    change every other filing, some only after every cut (hindsight rows before them), plus
+    today's SIC (`companies`); one sid has no SIC at all."""
+    hist, now = [], []
+    for i in range(1, n_sids - 1):
+        sid = f"S{i:03d}"
+        start = 7 * (i % 20)
+        for k, j in enumerate(range(start, len(cal), 31)):
+            hist.append((sid, 1000 + 100 * (i % 7) + 10 * (k // 2) + i % 3, cal[j]))
+        now.append((sid, str(9000 + i)))
+    h = pl.DataFrame(hist, schema={"cik": pl.String, "sic": pl.Int32,
+                                   "available_session": pl.Date}, orient="row")  # fmt: skip
+    return h, pl.DataFrame(now, schema={"cik": pl.String, "sic": pl.String}, orient="row")
 
 
 @functools.cache

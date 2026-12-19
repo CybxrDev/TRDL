@@ -366,6 +366,12 @@ def _spec_list() -> list[FunctionSpec]:
         doc="as-of-t balance-sheet value from XBRL filings available ≤ t")  # fmt: skip
     add(name="shares_outstanding", category="event", result=SHARES, args=(ago,),
         doc="as-of-t shares outstanding (all classes), filings available ≤ t")  # fmt: skip
+    # -- SIC (M7 spec §2.1-§2.2): bare identifiers backed by the event provider
+    # (`values("sic", {"level", "hindsight_ok"})`); point-in-time, hindsight → null unless
+    # `universe: sic_hindsight: yes` (D-069 M-6).
+    for name, digits in (("sic", 4), ("sic3", 3), ("sic2", 2)):
+        add(name=name, category="event", result=NUMBER, call_form=False,
+            doc=f"{digits}-digit SIC at t (filings available ≤ t), null if unknown")  # fmt: skip
     return out
 
 

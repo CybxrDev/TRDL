@@ -34,6 +34,14 @@ warm-up filings must not pile up on the first data session).
 Exactness: window sums use integer cents and integer owner counts (cumulative sums + backward
 as-of joins), so results do not depend on float summation order.
 
+* `sic` (value, number; M7 §2.1): `level` (4 | 3 | 2, default 4: `sic`,
+  `floor(sic/10)`, `floor(sic/100)`), `hindsight_ok` (bool, default **false**, D-069 M-6). The
+  4-digit SIC at t by the §2.1 as-of rule (`trdl.edgar.sic.sic_asof`): basis `pit` when a
+  filing with `available_session ≤ t` gives it, else `hindsight` (a later filing's or today's
+  SIC). `hindsight` values are null unless `hindsight_ok`; no CIK at t / nothing known → null.
+  `sic_basis` (value, string): the basis per row (`pit` | `hindsight` | null), used by the
+  compiler for the `sic_rows_*` data notes only.
+
 **No lookahead contract.** The value at (sid, t) depends only on events with
 `available_session ≤ t` (every join is a backward as-of on the session index). The provider
 assigns `available_session` from the EDGAR acceptance timestamp (data rule 4, M4 §3.2).
@@ -49,6 +57,8 @@ import polars as pl
 
 KINDS = ("filed", "insider_buy", "insider_sell")
 VALUE_KINDS = ("insider_value", "insider_count", "days_since_filed")
+SIC_KINDS = ("sic", "sic_basis")
+SIC_DIVISOR = {4: 1, 3: 10, 2: 100}  # level → divisor (`sic`, `sic3`, `sic2`)
 ROLES = ("any", "officer", "director", "ceo_cfo", "officer_or_director")
 SIDES = ("buy", "sell")
 MAX_WINDOW = 252  # spec M4 §7 (E303)
@@ -154,6 +164,27 @@ def event_kind(kind: str, args: Mapping[str, Any]) -> str:
     if kind == "days_since_filed":
         return "filed"
     return kind
+
+
+def sic_output(kind: str, args: Mapping[str, Any], resolved: pl.DataFrame) -> pl.Series:
+    """`sic` / `sic_basis` from `resolved` (`sic`, `basis` per key row, `sic_asof` output).
+
+    Strict by default (D-069 M-6): a `hindsight` SIC is null unless `hindsight_ok` is true."""
+    if kind == "sic_basis":
+        return resolved.get_column("basis").cast(pl.String).alias(kind)
+    if kind != "sic":
+        raise ValueError(f"unknown SIC kind {kind!r}; expected one of {SIC_KINDS}")
+    extra = set(args) - {"level", "hindsight_ok"}
+    if extra:
+        raise ValueError(f"sic: unknown argument(s) {sorted(extra)}")
+    level = args.get("level", 4)
+    if isinstance(level, bool) or level not in SIC_DIVISOR:
+        raise ValueError(f"sic: `level` must be one of {sorted(SIC_DIVISOR)}")
+    ok = pl.col("basis") == "pit"
+    if bool(args.get("hindsight_ok", False)):
+        ok = ok | (pl.col("basis") == "hindsight")
+    v = pl.col("sic").cast(pl.Int64) // SIC_DIVISOR[int(level)]
+    return resolved.select(pl.when(ok).then(v).cast(pl.Float64).alias(kind)).to_series()
 
 
 def form_base(form: str) -> str:
@@ -421,6 +452,11 @@ class InMemoryEventProvider:
     the data calendar. `mapped` (`sid, start, end`, inclusive, null = open) gives the sid→CIK
     mapping intervals for the null-vs-0 rule of `insider_value`/`insider_count`; None ⇒
     every sid counts as mapped.
+
+    SIC: `sic_history` (`cik, sic, available_session`, `sic_history.parquet` rows) and
+    `sic_now` (`cik, sic`: today's SIC, the hindsight fallback) enable the `sic` kinds;
+    `ciks` (`sid, cik, start, end`, inclusive, null = open) maps sids to CIKs, None ⇒ cik = sid.
+    Without `sic_history` and `sic_now`, `sic` raises `EventDataUnavailable`.
     """
 
     def __init__(
@@ -428,22 +464,69 @@ class InMemoryEventProvider:
         events: pl.DataFrame,
         sessions: Sequence[dt.date] | pl.Series,
         mapped: pl.DataFrame | None = None,
+        *,
+        sic_history: pl.DataFrame | None = None,
+        sic_now: pl.DataFrame | None = None,
+        ciks: pl.DataFrame | None = None,
     ) -> None:
         self._core = EventCalendar(sessions)
         self._events = self._core.place(events.with_columns(pl.col("sid").cast(pl.String)))
         self._mapped = mapped
+        self._sic = (sic_history, sic_now)
+        self._ciks = ciks
 
     def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         return self._core.flags(kind, args, self._events, keys)
 
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        if kind in SIC_KINDS:
+            return self._sic_values(kind, args, keys)
         return self._core.values(kind, args, self._events, keys, self._mapped)
+
+    def _sic_values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
+        from trdl.edgar.sic import sic_asof  # lazy: dsl does not depend on edgar at import
+
+        hist, now = self._sic
+        if hist is None and now is None:
+            raise EventDataUnavailable("sic needs edgar/sic_history.parquet or companies SIC")
+        empty_h = pl.DataFrame(
+            schema={"cik": pl.String, "sic": pl.Int32, "available_session": pl.Date}
+        )
+        empty_c = pl.DataFrame(schema={"cik": pl.String, "sic": pl.String})
+        k = keys.select(pl.col("sid").cast(pl.String), pl.col("session").cast(pl.Date))
+        if self._ciks is None:
+            kc = k.with_columns(pl.col("sid").alias("cik"))
+        else:
+            iv = self._ciks.select(pl.col("sid").cast(pl.String), pl.col("cik").cast(pl.String),
+                                   "start", "end")  # fmt: skip
+            hit = (
+                k.with_row_index("_row")
+                .join(iv, on="sid", how="inner")
+                .filter(
+                    (pl.col("start").is_null() | (pl.col("start") <= pl.col("session")))
+                    & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
+                )
+                .group_by("_row")
+                .agg(pl.col("cik").min())
+            )
+            kc = (
+                k.with_row_index("_row")
+                .join(hit, on="_row", how="left")
+                .sort("_row")
+                .select("session", "cik")
+            )
+        resolved = sic_asof(
+            hist if hist is not None else empty_h, now if now is not None else empty_c, kc
+        )
+        return sic_output(kind, args, resolved)
 
 
 __all__ = [
     "KINDS",
     "MAX_WINDOW",
     "ROLES",
+    "SIC_DIVISOR",
+    "SIC_KINDS",
     "SIDES",
     "VALUE_KINDS",
     "EventCalendar",
@@ -454,4 +537,5 @@ __all__ = [
     "event_kind",
     "lookback",
     "resolve_args",
+    "sic_output",
 ]
