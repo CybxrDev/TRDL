@@ -857,7 +857,7 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
 
 
 def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """`trdl ensemble check|hash|register FILE` (M7 §7a.1/§7a.2).
+    """`trdl ensemble check|hash|register|run|screen|eval FILE` (M7 §7a, ensemble registry).
 
     Member paths resolve against the project root (cwd when no settings). `register` appends
     the canonical text to the chained `ensembles` table once per `ensemble_hash` (a second
@@ -944,15 +944,63 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
         print(f"registered ensemble {rec.ensemble_hash} (seq {rec.seq}, code {rec.code_git_sha})")
         return EXIT_OK
 
+    def run_(args: argparse.Namespace) -> int:
+        from trdl.dsl.errors import RuleErrors
+        from trdl.eval.ensemble import EnsembleEvaluator
+        from trdl.safeguards.holdout import HoldoutError
+
+        try:
+            settings = load_settings()
+            ev = EnsembleEvaluator(Path(args.file), settings, root=_root())
+            out = ev.run({}, args.period)
+        except ConfigError as e:
+            print(f"config error: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        except RuleErrors as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
+        except HoldoutError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return EXIT_HOLDOUT
+        except OSError as e:
+            print(f"cannot read {args.file}: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        m = out.metrics
+        print(f"run {out.run_id} ({out.run_kind}, counted trial)  results {out.results_hash}")
+        print(f"{out.period.name} {out.period.start}..{out.period.end}: sharpe "
+              f"{_fmt_num(m.sharpe)}  cagr {_fmt_pct(m.cagr)}  trades {m.trades.n}")  # fmt: skip
+        print(f"components: {', '.join(out.component_run_ids)}")
+        print(f"run dir: {out.run_dir}")
+        return EXIT_OK
+
+    def screen_(args: argparse.Namespace) -> int:
+        return main(["eval", "screen", args.file, "--seeds", str(args.seeds)])
+
+    def eval_(args: argparse.Namespace) -> int:
+        argv = ["eval", "full", args.file, "--seeds", str(args.seeds)]
+        argv += ["--minute"] if args.minute else []
+        argv += ["--skip", args.skip] if args.skip else []
+        return main(argv)
+
     ens = top.add_parser("ensemble", help="pre-registered ensembles (.trdl-ens)")
     sub = ens.add_subparsers(dest="sub", required=True)
     for name, handler, help_ in (
         ("check", check, "validate members, params and weights; print hashes"),
         ("hash", hash_, "ensemble_hash and strategy_hash"),
         ("register", register, "register once in the run log (one trial when run)"),
+        ("run", run_, "run a registered ensemble (one counted trial; sleeves = components)"),
+        ("screen", screen_, "= `trdl eval screen FILE` (D-065 stage 1)"),
+        ("eval", eval_, "= `trdl eval full FILE` (C7/C8 N/A: no params)"),
     ):
         p = _add(sub, name, f"ensemble {name}", handler, help_)
         p.add_argument("file")
+        if name == "run":
+            p.add_argument("--period", default="dev", choices=("dev", "val", "research"))
+        if name in ("screen", "eval"):
+            p.add_argument("--seeds", type=int, default=200)
+        if name == "eval":
+            p.add_argument("--minute", action="store_true")
+            p.add_argument("--skip", default="", help="comma list (baselines, regimes)")
 
 
 def _register_edgar(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]

@@ -21,6 +21,10 @@ Invariants.
   the run log) for the same strategy hash is reused — attached to the report (dev-period
   screen verdict, run ids) instead of being recomputed; the panel / input cache it warmed
   serves the dev years of the R run. No screen ⇒ a note (not a refusal).
+* A registered ensemble file (`.trdl-ens`) runs through `eval.ensemble`: main +
+  variants as ensemble rows (one counted `backtest`; sleeves logged as `component`),
+  ensemble baselines; walk-forward and stability are not run and C7/C8 are reported
+  "N/A (no params)" (§7a.2).
 * A component that cannot run (e.g. R too short for walk-forward folds) leaves its inputs
   None ⇒ the criterion is `insufficient` (a fail), with the reason in `notes`.
 """
@@ -44,6 +48,12 @@ from trdl.engine.portfolio import TradeRecord
 from trdl.eval import metrics as em
 from trdl.eval import stats as st
 from trdl.eval.baselines import BaselineReport, period_key, run_baselines
+from trdl.eval.ensemble import (
+    EnsembleEvaluator,
+    ensemble_baselines,
+    is_ensemble_file,
+    no_params_verdict,
+)
 from trdl.eval.metrics import read_equity_csv
 from trdl.eval.regimes import (
     BenchmarkStore,
@@ -257,7 +267,11 @@ def run_full(
     eval_id = eval_id or new_eval_id()
     timings: dict[str, float] = {}
     notes: list[str] = []
-    ev = Evaluator(rule, settings, cfg, eval_id=eval_id, code_version=code_version)
+    # ensemble runner: a registered `.trdl-ens` (C7/C8 N/A, no WF/stability)
+    ens = is_ensemble_file(rule)
+    ev: Any = (EnsembleEvaluator if ens else Evaluator)(
+        rule, settings, cfg, eval_id=eval_id, code_version=code_version
+    )
     params = dict(config.params)
     spec = ev.resolve(config.research)  # HoldoutError before any read
     r_end = min(spec.end, ev._store(ev.cfg).latest_session())
@@ -274,7 +288,8 @@ def run_full(
             timings[name] = time.perf_counter() - t0
             say(f"{name} done in {timings[name]:.0f}s")
 
-    screen = find_screen(ev.runlog, strategy_hash_of(strategy, ev.cfg))
+    shash = ev.strategy_hash() if ens else strategy_hash_of(strategy, ev.cfg)
+    screen = find_screen(ev.runlog, shash)
     if screen is not None:
         say(f"stage-1 screen {screen['screen_id']}: {screen['one_line']} (reused: dev "
             "results shown in the report; the evaluator cache it warmed is reused)")  # fmt: skip
@@ -316,7 +331,11 @@ def run_full(
     if "baselines" not in config.skip:
         base = timed(
             "baselines",
-            lambda: run_baselines(ev, params, research, main=main, seeds=config.seeds),
+            lambda: (
+                ensemble_baselines(ev, main, seeds=config.seeds)
+                if ens
+                else run_baselines(ev, params, research, main=main, seeds=config.seeds)
+            ),
         )
 
     def wf_run(mode: str) -> WFResult | None:
@@ -329,12 +348,15 @@ def run_full(
             notes.append(f"walk-forward {mode}: {e}")
             return None
 
-    wf = (
-        timed("walkforward_rolling", lambda: wf_run("rolling")) if "wf" not in config.skip else None
-    )
+    skip = config.skip
+    if ens:  # §7a.2: no grid → no IS selection / stability surface; C7/C8 "N/A (no params)"
+        skip = skip | {"wf", "anchored", "stability"}
+        notes.append("ensemble: walk-forward and stability not run (fixed members and weights, "
+                     "no params); C7/C8 reported N/A (no params)")  # fmt: skip
+    wf = timed("walkforward_rolling", lambda: wf_run("rolling")) if "wf" not in skip else None
     wfa = (
         timed("walkforward_anchored", lambda: wf_run("anchored"))
-        if "anchored" not in config.skip
+        if "anchored" not in skip
         else None
     )
     stab = (
@@ -342,7 +364,7 @@ def run_full(
             "stability",
             lambda: stability(ev, params, period=research, centre=main, workers=config.workers),
         )
-        if "stability" not in config.skip
+        if "stability" not in skip
         else None
     )
     reg = None
@@ -413,6 +435,8 @@ def run_full(
         minute=minute,
     )
     verdict = judge(ev_, config.criteria)
+    if ens:
+        verdict = no_params_verdict(verdict)
     return FullEval(
         eval_id=eval_id,
         rule_path=ev.rule_path,

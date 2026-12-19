@@ -1,5 +1,9 @@
 """Stage-1 screen of the D-065 strategy-search funnel (`trdl eval screen FILE`).
 
+A registered ensemble file (`.trdl-ens`) is screened the same way through
+`eval.ensemble.EnsembleEvaluator`: one counted ensemble `backtest`, its `component` sleeves,
+and baselines combined from the members' random seeds.
+
 A cheap first look on the **development period only**: one strategy backtest (`run_kind =
 backtest`, so the rule counts as a trial — D-065: every screened rule does), its 2× cost
 variant, and the random-entry baselines (`random_select` + `random_timing`, K seeds each via
@@ -242,12 +246,15 @@ def run_screen(
 ) -> ScreenResult:
     """Screen one rule/param point on the development period (module doc)."""
     from trdl.eval.baselines import run_baselines
+    from trdl.eval.ensemble import EnsembleEvaluator, ensemble_baselines, is_ensemble_file
     from trdl.eval.runner import VARIANTS, Evaluator
 
     say = progress or (lambda _m: None)
     screen_id = screen_id or new_screen_id()
-    ev = Evaluator(rule, settings, cfg, eval_id=screen_id, runlog=runlog,
-                   code_version=code_version)  # fmt: skip
+    ens = is_ensemble_file(rule)  # ensemble runner: a registered `.trdl-ens` = one trial
+    ev: Any = (EnsembleEvaluator if ens else Evaluator)(
+        rule, settings, cfg, eval_id=screen_id, runlog=runlog, code_version=code_version
+    )
     params = dict(params or {})
     timings: dict[str, float] = {}
 
@@ -264,7 +271,12 @@ def run_screen(
         lambda: ev.run(params, main.period, run_kind="variant", variant=VARIANTS["cost2"]),
     )
     base = timed(
-        "baselines", lambda: run_baselines(ev, params, main.period, main=main, seeds=seeds)
+        "baselines",
+        lambda: (
+            ensemble_baselines(ev, main, seeds=seeds)
+            if ens
+            else run_baselines(ev, params, main.period, main=main, seeds=seeds)
+        ),
     )
     rs = base.distributions.get("random_select")
     rt = base.distributions.get("random_timing")
