@@ -1,0 +1,5 @@
+name: c13
+universe: price > 5
+entry: percentile(return(20)) > 0.9 and rank(volume) <= 50 and xs_zscore(gap) > 1 and return(5) > xs_mean(return(5)) and return(5) > xs_median(return(5)) and universe_count() > 20
+exit: held >= 5d
+size: 10% of equity

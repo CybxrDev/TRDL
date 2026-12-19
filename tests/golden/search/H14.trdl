@@ -1,0 +1,13 @@
+name: h14_seasonality
+params:
+  n = 30 range 20..40 step 10
+universe: price > 5 and avg_dollar_volume(20) > 20M
+entry:
+  when: true
+  rank: return(21)[231] desc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly

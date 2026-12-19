@@ -1,0 +1,6 @@
+name: c34
+universe: price > 5
+entry: balance("total_assets") > balance("total_liabilities") and balance("book_equity", years_ago=1) > 0 and shares_outstanding() < shares_outstanding(years_ago=1)
+  rank by balance("book_equity") / (close * shares_outstanding()) desc
+exit: held >= 60d
+size: 5% of equity

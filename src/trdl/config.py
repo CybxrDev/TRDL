@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -329,3 +329,58 @@ class EngineConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# ---------------------------------------------------------------------------------------------
+# Engine-config hash stability (spec M7 §1.2, P-M7-1). `strategies.base.engine_cfg_for_hash`
+# drops every field listed in `HASH_OMIT_IF_DEFAULT` whose value equals its dataclass default,
+# so adding a field never moves an existing `strategy_hash`.
+# ---------------------------------------------------------------------------------------------
+
+#: The `EngineConfig` fields as of the pre-M7 golden capture. Never listed below.
+PRE_M7_FIELDS: frozenset[str] = frozenset(
+    {
+        "initial_cash", "warmup_sessions", "feature_window_bars", "feature_max_span_sessions",
+        "dividend_min_factor", "costs_enabled", "cost_tiers", "half_tick_usd",
+        "impact_coeff_bps", "commission_per_share", "commission_min", "commission_max_frac",
+        "sell_fee_bps", "max_participation", "stale_exit_sessions", "haircut_cash_buyout",
+        "haircut_stock_merger", "haircut_unknown", "haircut_failure",
+        "haircut_unknown_sensitivity", "borrow_rates", "short_min_price",
+        "short_cover_mult_unknown", "short_cover_mult_unknown_sensitivity",
+        "short_margin_max_ratio",
+    }
+)  # fmt: skip
+#: Every field M7 adds to `EngineConfig` (register here when adding one).
+M7_FIELDS: frozenset[str] = frozenset()
+#: Fields omitted from the strategy hash while they equal their default. Must cover M7_FIELDS.
+HASH_OMIT_IF_DEFAULT: frozenset[str] = frozenset()
+
+
+def check_hash_omit(
+    field_names: frozenset[str] | set[str],
+    m7_fields: frozenset[str],
+    omit: frozenset[str],
+    pre_m7: frozenset[str] = PRE_M7_FIELDS,
+) -> None:
+    """Raise `RuntimeError` unless the hash-omission registry is consistent:
+
+    * every field not in `pre_m7` is registered in `m7_fields` (and vice versa);
+    * every M7 field is listed in `omit` (else its default would move every hash);
+    * no pre-M7 field is listed in `omit` (that would silently change what old hashes mean).
+    """
+    fields_ = frozenset(field_names)
+    new = fields_ - pre_m7
+    if new != m7_fields:
+        raise RuntimeError(
+            f"EngineConfig fields not registered in M7_FIELDS: {sorted(new - m7_fields)}; "
+            f"M7_FIELDS not on EngineConfig: {sorted(m7_fields - new)}"
+        )
+    if missing := sorted(m7_fields - omit):
+        raise RuntimeError(f"M7 EngineConfig fields missing from HASH_OMIT_IF_DEFAULT: {missing}")
+    if bad := sorted(omit & pre_m7):
+        raise RuntimeError(f"pre-M7 EngineConfig fields may not be hash-omitted: {bad}")
+    if unknown := sorted(omit - fields_):
+        raise RuntimeError(f"HASH_OMIT_IF_DEFAULT names unknown fields: {unknown}")
+
+
+check_hash_omit({f.name for f in fields(EngineConfig)}, M7_FIELDS, HASH_OMIT_IF_DEFAULT)

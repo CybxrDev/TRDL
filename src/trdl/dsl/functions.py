@@ -166,6 +166,10 @@ def _w(f: Callable[[int], int]) -> Callable[[Mapping[str, int]], int]:
     return lambda w: f(w["n"])
 
 
+def _w_k(f: Callable[[int], int]) -> Callable[[Mapping[str, int]], int]:
+    return lambda w: f(w["k"])
+
+
 def _ema_w(n: int) -> int:
     return sm.ew_window(2.0 / (n + 1)) - 1
 
@@ -268,6 +272,11 @@ def _spec_list() -> list[FunctionSpec]:
     add(name="days_since", category="series", result=SESSIONS,
         args=(_COND, Arg("max", "window", A.Number(252.0))),
         warmup=lambda w: w["max"], impl=ts.days_since)  # fmt: skip
+    add(name="month_return", category="series", result=NUMBER,
+        args=(Arg("k", "window", max=ts.MONTH_RETURN_MAX),),
+        warmup=_w_k(lambda k: 23 * (k + 1)), impl=ts.month_return,
+        doc="total return of calendar month M(t) − k between data-calendar month ends "
+            "(M7 §9; null unless the sid has a bar on both anchors)")  # fmt: skip
     add(name="beta", category="series", result=NUMBER, args=(_n(sm.BETA_MIN_WINDOW),),
         warmup=_w(lambda n: n), impl=sm.beta,
         doc="benchmark daily return fed by the compiler via of(benchmark, return(1))")  # fmt: skip

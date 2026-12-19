@@ -1,0 +1,5 @@
+name: c08
+universe: price > 5
+entry: count(close > open, 10) >= 7 and any(gap > 3%, 5) and not all(close > sma(50), 20)
+exit: held >= 5d
+size: 10% of equity

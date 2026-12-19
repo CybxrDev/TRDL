@@ -1,0 +1,7 @@
+name: c16
+version: 3
+description: corpus rule with metadata sections
+universe: price > 5
+entry: close > sma(20)
+exit: held >= 5d
+size: 10% of equity

@@ -1,0 +1,5 @@
+name: c09
+universe: price > 5
+entry: crosses_above(sma(10), sma(50)) or crosses_below(close, sma(200))
+exit: held >= 5d
+size: 10% of equity

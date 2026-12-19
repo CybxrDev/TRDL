@@ -1,0 +1,12 @@
+name: c19
+universe: price > 5
+entry:
+  when: close > sma(200)
+  rank: return(126) desc top 15
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: 15
+  rebalance: weekly
+  hold_rank: 30

@@ -1,0 +1,5 @@
+name: c01
+universe: price > 5 and dollar_volume > 1M and volume > 100000
+entry: close > open and high > low and range_pct < 10% and gap > -5%
+exit: held >= 5d
+size: 10% of equity

@@ -1,0 +1,6 @@
+name: c23
+universe: price > 5
+entry: close > sma(20)
+exit:
+  stop: 3 * atr(20)
+size: risk 0.75% of equity

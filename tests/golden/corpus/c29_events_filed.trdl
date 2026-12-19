@@ -1,0 +1,5 @@
+name: c29
+universe: price > 5
+entry: filed("10-K", within=5d) and filed("8-K", within=2d, items=["2.02", "7.01"]) and not filed("NT 10-Q", within=10d, amended=true)
+exit: held >= 20d
+size: 10% of equity

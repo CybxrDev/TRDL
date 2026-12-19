@@ -1,0 +1,5 @@
+name: c32
+universe: price > 5
+entry: days_since_filed("8-K", ["2.02"]) < 5 and days_since_filed("10-Q", max=100) > 30 and days_since_filed("4") < 252
+exit: held >= 20d
+size: 5% of equity

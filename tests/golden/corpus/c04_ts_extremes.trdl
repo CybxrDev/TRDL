@@ -1,0 +1,5 @@
+name: c04
+universe: price > 5
+entry: close > highest(20)[1] and low > lowest(low, 10)[2] and high < highest(high, 252)
+exit: held >= 5d
+size: 10% of equity

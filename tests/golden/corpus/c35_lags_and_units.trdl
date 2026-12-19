@@ -1,0 +1,5 @@
+name: c35
+universe: price > 5 and avg_dollar_volume(20)[1] > 2.5M and volume[1] > 1000
+entry: close[1] < close[2] and return(5)[3] > 50bp and gap[1] < 1.5%
+exit: held >= 2d
+size: 12.5% of equity

@@ -1,0 +1,5 @@
+name: c05
+universe: price > 5
+entry: return(20) > 5% and log_return(5) < 0.1 and return(0) == 0 and volatility(20) < 0.5
+exit: held >= 5d
+size: 10% of equity

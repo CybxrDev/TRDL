@@ -1,0 +1,5 @@
+name: c31
+universe: price > 3
+entry: insider_value("sell", within=30d, role="officer") > 1M and insider_buy(within=5d, role="any")
+exit: held >= 20d
+size: 5% of equity

@@ -1,0 +1,10 @@
+name: c27
+direction: short
+universe: price > 10 and avg_dollar_volume(20) > 25M
+entry: rsi(3) > 90 and close < sma(100)
+  rank by rsi(3) desc
+exit:
+  stop: 10%
+  target: 5%
+  max_hold: 5d
+size: 5% of equity

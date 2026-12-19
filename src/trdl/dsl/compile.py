@@ -503,6 +503,8 @@ class _Builder:
             conv = _Conv()
             v = _combine(e, kids, conv)
             return self._node(e, sset, kids, v, "arith", conv=conv)
+        if e.name == "month_return":
+            return self._month_return(e, spec, bound)
         if cat == "series":
             return self._series(e, spec, bound, sset)
         if cat == "xs":
@@ -555,6 +557,21 @@ class _Builder:
         allk = [*kids.values(), *extra]
         warm = max((k.warm for k in allk), default=0) + spec.warmup(windows)
         return self._node(e, sset, allk, Val(expr, dim, space), "series", warm=warm, conv=conv)
+
+    def _month_return(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr]) -> Val:
+        """`month_return(k)` (M7 §9): a frame op, since its anchors come from the session
+        calendar (`ctx.sessions`) and are looked up by join, not by a fixed bar offset."""
+        node = bound["k"]
+        if not isinstance(node, A.Number):
+            raise CompileError("month_return(k) must be a constant")
+        k = int(node.value)
+        col = f"{self.dag.prefix}{len(self.dag.nodes)}"
+
+        def op(frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+            return frame.with_columns(ts.month_return(frame, k, ctx.sessions).alias(col))
+
+        val = Val(pl.col(col), F.NUMBER)
+        return self._node(e, "", [], val, "series", warm=spec.warmup({"k": k}), frame_op=op)
 
     def _xs(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr], sset: str) -> Val:
         if self.of_mode or sset not in self.sets:

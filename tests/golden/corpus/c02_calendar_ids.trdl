@@ -1,0 +1,5 @@
+name: c02
+universe: price > 5
+entry: day_of_week == 1 and month != 12 and day_of_month <= 10 and session_of_month == 1 and days_to_month_end > 3
+exit: held >= 3d
+size: 10% of equity

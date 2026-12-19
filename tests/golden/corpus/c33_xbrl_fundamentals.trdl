@@ -1,0 +1,5 @@
+name: c33
+universe: price > 5
+entry: fundamental("revenue") > fundamental("revenue", years_ago=1) and fundamental("gross_profit", "q") > 0 and fundamental("net_income", basis="fy") > 0 and fundamental("operating_cash_flow") > fundamental("accruals")
+exit: held >= 60d
+size: 5% of equity

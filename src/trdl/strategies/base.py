@@ -23,12 +23,12 @@ Invariants every implementation must keep (M2's DSL compiles to this same protoc
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 import polars as pl
 
-from trdl.config import EngineConfig
+from trdl.config import HASH_OMIT_IF_DEFAULT, EngineConfig
 from trdl.hashing import sha256_json
 
 SIGNAL_SCHEMA: dict[str, pl.DataType] = {"sid": pl.Utf8(), "score": pl.Float64()}
@@ -186,14 +186,37 @@ def select_entries(
     return chosen, eligible.height - chosen.height
 
 
+def engine_cfg_for_hash(cfg: Any, omit_if_default: Collection[str] | None = None) -> dict[str, Any]:
+    """`asdict(cfg)` minus every field in `omit_if_default` whose value equals its dataclass
+    default (spec M7 §1.2, P-M7-1). New `EngineConfig` fields are listed there, so they enter
+    the strategy hash only when set to a non-default value; pre-M7 fields never are, so every
+    existing `strategy_hash` is unchanged."""
+    if omit_if_default is None:
+        omit_if_default = HASH_OMIT_IF_DEFAULT
+    out = asdict(cfg)
+    for f in fields(cfg):
+        if f.name not in omit_if_default:
+            continue
+        if f.default is not MISSING:
+            default = f.default
+        elif f.default_factory is not MISSING:
+            default = f.default_factory()
+        else:
+            continue  # no default: always hashed
+        if getattr(cfg, f.name) == default:
+            del out[f.name]
+    return out
+
+
 def strategy_hash(strategy: Strategy, engine_cfg: EngineConfig) -> str:
-    """`sha256(canonical_json({name, version, rule_text, params, engine_cfg}))` (§9, D-006)."""
+    """`sha256(canonical_json({name, version, rule_text, params, engine_cfg}))` (§9, D-006);
+    `engine_cfg` is serialised by `engine_cfg_for_hash`."""
     return sha256_json(
         {
             "name": strategy.name,
             "version": strategy.version,
             "rule_text": strategy.rule_text,
             "params": dict(strategy.params),
-            "engine_cfg": asdict(engine_cfg),
+            "engine_cfg": engine_cfg_for_hash(engine_cfg),
         }
     )

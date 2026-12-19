@@ -1,0 +1,5 @@
+name: c21
+universe: price > 5
+entry: close > sma(20)
+exit: gain > 10% or loss > 5% or drawdown > 7% or held >= 15d
+size: 10% of equity

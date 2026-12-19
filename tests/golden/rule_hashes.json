@@ -1,0 +1,261 @@
+{
+  "builtin_strategies": {
+    "sma-dip": "06cad0a6d0009d750691f27a678aff3406cba48968e200e9f4202f2e7b62b376"
+  },
+  "captured_at_sha": "3e8ab7308068361f7197775563d53191e98b8330",
+  "note": "pre-M7 golden hashes (T-HASH-M7); default params, default EngineConfig",
+  "rules": {
+    "rules/examples/event_8k_stub.trdl": {
+      "rule_body_hash": "8eb48b8149f2b178c2a261946b4c3c3b807bcb16542e3fcba237b651d41c2ee8",
+      "strategy_hash": "164157404693e1ce42696f03fb8cdee23e6175b028497657bc8f5eaf93cc68eb"
+    },
+    "rules/examples/gap_down_reversal.trdl": {
+      "rule_body_hash": "8bc90cd8a46f2a0690755b8ff3c63a2014db316173fc0a749dd30bff83f7bc93",
+      "strategy_hash": "b20f26a1d3e205704cedf4a8e46a39a70bcf8f2c33fabd43793b410898f3e1a2"
+    },
+    "rules/examples/insider_cluster.trdl": {
+      "rule_body_hash": "71cebf44fd2926f68bdd88c767a8bea3f8a8efad99d80b81f8c7a02c51d81c74",
+      "strategy_hash": "25c3ccf489d84ee6e7512cd254c3a2188e3593feb4a963ca38c0b437cdce773b"
+    },
+    "rules/examples/momentum_12_1.trdl": {
+      "rule_body_hash": "eddb958b3841b427ff85531d6c295621dff31482b6cfa07f25d9c53e1f2c3c6e",
+      "strategy_hash": "1784e304c1849b87175bc01eff0f6c9d3c805760970926975632dec150164735"
+    },
+    "rules/examples/pead_8k.trdl": {
+      "rule_body_hash": "87e752093e2b8c29ebe2f61d01fc0856b3817e9b4685ac691f1fac500f821dca",
+      "strategy_hash": "f98aeaa2f1947382a9f0a2ed6f21eaf1f08ce0597a3da76ebf9ee3da4dff58f0"
+    },
+    "rules/examples/rsi2_meanrev.trdl": {
+      "rule_body_hash": "f5ec46773af93aa091fe98c39bd67139b824a840d042bf3e661d1f37b5a39962",
+      "strategy_hash": "1e24e8041edc5e81bb61f4bf3eedc41b39971f1f00af5486d1158a23bbdac32c"
+    },
+    "rules/examples/short_overextended.trdl": {
+      "rule_body_hash": "e02acde154a0476f45b0de0a18ce0e4df72da2066de9fe4abea87b9b3d4e3824",
+      "strategy_hash": "dca2453a9640c16db5c918917c3adbcc997cd6e317da9e723ae93a507bb62c7f"
+    },
+    "rules/examples/sma_dip.trdl": {
+      "rule_body_hash": "3c4b7b60707d128f89c19f0694e0a1753fe389086258f2690aeb145ff5071537",
+      "strategy_hash": "c43396e0b641683f7a088a8cb936be21e8d0767dbda6fe181a8cf3ee83787114"
+    },
+    "tests/golden/corpus/c01_fields_bare.trdl": {
+      "rule_body_hash": "69b3b933ff5006893e98c2e350c38c41f9ec2399ceca9127ca1a05e13e6eb3b7",
+      "strategy_hash": "91958717998edff48425c72f288dfe33a57fbfabdae7b7c3a48488fd2cbdad86"
+    },
+    "tests/golden/corpus/c02_calendar_ids.trdl": {
+      "rule_body_hash": "421c517a20b2c4bdafe6360b0d51842f3f0e6360c687ce93c252685a7d79cb3e",
+      "strategy_hash": "9541e475bb8730ee5f87619b7527e740c83a45fd25ac9660d5468e7c9311fe6d"
+    },
+    "tests/golden/corpus/c03_ts_smoothing.trdl": {
+      "rule_body_hash": "b05046c2ef97d6d2603f7e096f91f0c94ff19a37e530bea6334fcca4ee391fa6",
+      "strategy_hash": "bce17d8803d384c1890d5ed4bfaf916631d2da3f7ec6a314dcf8ffb81a33a8e6"
+    },
+    "tests/golden/corpus/c04_ts_extremes.trdl": {
+      "rule_body_hash": "9ffad88da27aa87ad5ccc49540d16e7098885ee3d5d2caebfce0d8263b432147",
+      "strategy_hash": "20fe258d330e1d699293fe5d9f92a8f0b04845796bb3931ed8c7526188cfc451"
+    },
+    "tests/golden/corpus/c05_ts_returns.trdl": {
+      "rule_body_hash": "6a294108e25afef701f73e22bafdf72870e8fb437a5d5bc93c6eb4b9de5b1971",
+      "strategy_hash": "90bde9e91cd9e30fcdba1d0efd8524bb98474b37ffab69e46ef59f04df457638"
+    },
+    "tests/golden/corpus/c06_ts_osc.trdl": {
+      "rule_body_hash": "812846c3e5f9a65c3f1846dec26c0b3e665cd2fd65530f6eb80c6465e6267139",
+      "strategy_hash": "15183ecfd930716dd58822b70b6689756cd13fb05d7c813f2de46b12af88a671"
+    },
+    "tests/golden/corpus/c07_ts_volume.trdl": {
+      "rule_body_hash": "7f8dfc98ad280678978811dda1ce95017f6c1810c493b712881eb968989414b5",
+      "strategy_hash": "358aa897930acfca50c70689adc6a9bf8801889a5698771c9ceb13dac6918302"
+    },
+    "tests/golden/corpus/c08_ts_logic.trdl": {
+      "rule_body_hash": "f7fcd86dc8f7eb7e2d33b78304babed931017f9c9ba5a1818bbb4c453fed897e",
+      "strategy_hash": "110de4f846beb1e5efe2e16651cab3bede55075019c5e8647bf02cbacf8434a5"
+    },
+    "tests/golden/corpus/c09_ts_cross.trdl": {
+      "rule_body_hash": "80b976394c1e39e75b63e2ec6e4f2ccc4fa67db77711b9a058f4fcda40a8f44c",
+      "strategy_hash": "01f6b1da3122620136daefc9da5e0b99e6fdecddb8d4279d4ace0ff39bad364f"
+    },
+    "tests/golden/corpus/c10_ts_days_since_beta.trdl": {
+      "rule_body_hash": "605340c79331461d97ccac518b5bb976d9916659165352be30a8c8d2d3121d70",
+      "strategy_hash": "6f96f5947f551c981a9065244515656d103d47f6e76240d808377ff20b80cfc2"
+    },
+    "tests/golden/corpus/c11_elementwise.trdl": {
+      "rule_body_hash": "f5201e5ddda9f0e218174d930e67536dc53b5e1c71d56c59881c81e70469631f",
+      "strategy_hash": "9eb3c4a8d9e728ad89b1122074ef92d811a849c500c19a01395e71423e106ad8"
+    },
+    "tests/golden/corpus/c12_if_else.trdl": {
+      "rule_body_hash": "b1c3ecc2391861d173c5129748016b6256f125155d8351d052d1b033754436a4",
+      "strategy_hash": "d3d37203ad5efaf575eb371ecc0034d6186c0188d48c5b08f61f92530dae4c6b"
+    },
+    "tests/golden/corpus/c13_xs_all.trdl": {
+      "rule_body_hash": "afda7779edb5933604affd516d03412f2c8ee28696ae405384ca579a35817fda",
+      "strategy_hash": "376c14004cd6b7803ea87b0015d426fefb6627d13d96642f77d6a8e6124c56d5"
+    },
+    "tests/golden/corpus/c14_of_market.trdl": {
+      "rule_body_hash": "dabb51bf75ff9d28d382616f75f9ce871967722b00cdaaa1d89ae2eebe3cf8c5",
+      "strategy_hash": "6d52a921b4054c649bb9d57cdfc1a1b014d9c5a00bffe1beec09a1adcdf1b58a"
+    },
+    "tests/golden/corpus/c15_params_all_forms.trdl": {
+      "rule_body_hash": "78fb704cb186005b4334c364466e7bfbe6680820b89f6c5b5323ebd3e6d5dd6e",
+      "strategy_hash": "620a1278ba66d941fdd5c20de3f8a1b6dde631dbebe5abbb402f3554b89cbf97"
+    },
+    "tests/golden/corpus/c16_version_desc.trdl": {
+      "rule_body_hash": "cc111f00d700903946fefb896f2ed2a1b0105511f48ad755a088b3ab3d79862c",
+      "strategy_hash": "c5b94dd4b63ab846112f0ac081cac3a15bd6184daf521254d5b10454bd5bacc4"
+    },
+    "tests/golden/corpus/c17_universe_keyed.trdl": {
+      "rule_body_hash": "3113977679e3e6995108e923878d09f622ea4e15c31b17227af8b9c4ce872679",
+      "strategy_hash": "61dc9137111c49f4d3de0ceb44afdf1477bd45cf603908fe85d866afc7b206be"
+    },
+    "tests/golden/corpus/c18_universe_tickers.trdl": {
+      "rule_body_hash": "814b78ea11137672e9a2528bd074192f04731d8430ec2d3bb2efdb5f05e55965",
+      "strategy_hash": "4d8b39753433ad44c3e5845267b1b2eae8cbf8fcd6a2695da3878e9fca8a8401"
+    },
+    "tests/golden/corpus/c19_entry_keyed_top.trdl": {
+      "rule_body_hash": "2a76f7437c4b043d09bb39bfea5ca705065afd457575d5e5d4f7369a22b902ae",
+      "strategy_hash": "0d82646cb812db4e63dbe12adfbdd2522814248a0ceffe1075ff661655433121"
+    },
+    "tests/golden/corpus/c20_exit_keyed_all.trdl": {
+      "rule_body_hash": "a44e01854a67ca1826feec2d545a7c9f75298c5a36e6404e12b915ed9c5bfda9",
+      "strategy_hash": "c494d63f487a48337fe4087ad13711c7772908f77535e1636f3dea1da8c6cc69"
+    },
+    "tests/golden/corpus/c21_exit_sugar_all.trdl": {
+      "rule_body_hash": "45d86a637c98feb47be5ad7ccb0a99f71fb28ca94134d3fae78e62f8eca40359",
+      "strategy_hash": "c65d7f323daa7deec727916bbca0fdbc1f5d5f6a61033fd92a8a46e51b220fd5"
+    },
+    "tests/golden/corpus/c22_exit_state.trdl": {
+      "rule_body_hash": "28b4aa502845f6fc38115dcf856273482847591f863f55bc9a392d4f236c6e4b",
+      "strategy_hash": "210e1a651557a32c802f6b6b4119b9b46972875113c018495b5758306fb812bc"
+    },
+    "tests/golden/corpus/c23_size_risk.trdl": {
+      "rule_body_hash": "a0ecab3346df34ce00e2ed6ae09393991ba119374f11f65a3d0a5bee02569f6f",
+      "strategy_hash": "55076b86961f02b23d30d5038c3c26146b676a749af0e1fbcb7ec40e27658580"
+    },
+    "tests/golden/corpus/c24_size_target_vol.trdl": {
+      "rule_body_hash": "2a3b4622b0d81ae22973ebad6e0c40bb5168dda981f8b88b9c135e563c87e315",
+      "strategy_hash": "46328e504f2a7218a2360a142edacbdfacd360b64b84427e84c68528ce1b6404"
+    },
+    "tests/golden/corpus/c25_portfolio_all.trdl": {
+      "rule_body_hash": "56703323495b7dfe51ad3e926171d7f73dfb841ae2f6343e30157ffdc2d7d3f6",
+      "strategy_hash": "7fb29dacd0f9529e63bc409a8078f1e4df9bebb01b5a172e909c8afbd0dae51b"
+    },
+    "tests/golden/corpus/c26_portfolio_daily.trdl": {
+      "rule_body_hash": "11da20d518e30774fd2d1cddea2f147b9f78f992285d5f75eede33f53caef8f1",
+      "strategy_hash": "4e7c7b15ccb2bdcb601aee6cae572110ba6d8fc244eff3c7d14b0e84831a3f74"
+    },
+    "tests/golden/corpus/c27_short_direction.trdl": {
+      "rule_body_hash": "d85320a471d69bbd5e3074df58042033f36f7b2f0b64b2f376f2fcaf934583fd",
+      "strategy_hash": "c7a085e0da8a2a6cbf0e3bfe247b31ba8862aa363b697e0335abef01f2303523"
+    },
+    "tests/golden/corpus/c28_long_direction_explicit.trdl": {
+      "rule_body_hash": "cc111f00d700903946fefb896f2ed2a1b0105511f48ad755a088b3ab3d79862c",
+      "strategy_hash": "c5b94dd4b63ab846112f0ac081cac3a15bd6184daf521254d5b10454bd5bacc4"
+    },
+    "tests/golden/corpus/c29_events_filed.trdl": {
+      "rule_body_hash": "eec2998f3e0670fdd8801d8fd95a35a5441bad77f8c61d76a4797b701465efdf",
+      "strategy_hash": "862c4fa544230487ba7c3467e7a4cffc13dcbe2987eefb6ed6c63e3344cb9454"
+    },
+    "tests/golden/corpus/c30_events_insider.trdl": {
+      "rule_body_hash": "f2839cf222b79a4db73226770ae6d8a316942542e2dbe64942d6b57b010c89da",
+      "strategy_hash": "309e22649bfa9b10de60e0d3fddcb1975feb24b138cb274cd4e10c764e012416"
+    },
+    "tests/golden/corpus/c31_events_insider_value.trdl": {
+      "rule_body_hash": "1c0af63c2db4acbbc108fcd5b12f7efc4a3c446a182a12dabbf428b5e6deb665",
+      "strategy_hash": "c687b5ab5e50e390b7c47de63193b251ced966c24ad970c6bd71e0c2d57b4717"
+    },
+    "tests/golden/corpus/c32_events_days_since.trdl": {
+      "rule_body_hash": "ad6bb316806151759f6d4437a3bc06533da47bf9465425a046151a03e445dc49",
+      "strategy_hash": "da3f885a57d761355a4c02267bf46f7565fac7c23a7c9c49939c071ab2ae438e"
+    },
+    "tests/golden/corpus/c33_xbrl_fundamentals.trdl": {
+      "rule_body_hash": "f6b01e547660224a954f5c5b1f54267a0a14942991e40f324093d0a9973d88db",
+      "strategy_hash": "df127890f1a4983e1557ef46ab712cfca8462964c5a25da5efb8216e337e42ff"
+    },
+    "tests/golden/corpus/c34_xbrl_balance_shares.trdl": {
+      "rule_body_hash": "51ab190d7f5fc0edecf766809f894184ab299b347b4fcad5f2ceacfe1fbbbe2e",
+      "strategy_hash": "bf1f27de8bdeb65ce412f94bc205026f0d33c5518239eda2e6814bebc6750924"
+    },
+    "tests/golden/corpus/c35_lags_and_units.trdl": {
+      "rule_body_hash": "8d502078010df88425bd66e404f2d91cbbda5f9cc0f5de35e5a9e6a38accd855",
+      "strategy_hash": "91f68f171d8418297c73978034c7c5c26dae80f5a37b0cba3ebe35741596e2f4"
+    },
+    "tests/golden/corpus/c36_bool_ops.trdl": {
+      "rule_body_hash": "7bf6cfaeb998ac3564daefc1b7613492b4f5c816bdf12a00f09c8b1765f39daf",
+      "strategy_hash": "2dc8d7a03538cdc2cf574eb5409c0d67f3cb30f98874959bf85a4c89d9ff7335"
+    },
+    "tests/golden/corpus/c37_arith_ops.trdl": {
+      "rule_body_hash": "1eb918bb3588d712c3bce02c8f813e41d95a3cd171adb5a441c392617cb09fa8",
+      "strategy_hash": "61e3b1b8118b4bd4d78c776f9841d251e7931a7873605d268aabb7033056baee"
+    },
+    "tests/golden/search/H01.trdl": {
+      "rule_body_hash": "6374317b9a7a463d6a77bb5c41b85a49728464364aa783a76abd0b647d8d9f9e",
+      "strategy_hash": "be19e005e2261f367c6f02bff4b75d5db1b0a07fdb45ac9fda2428cdbfebcd8f"
+    },
+    "tests/golden/search/H02.trdl": {
+      "rule_body_hash": "99349f313803d679a5ffeddf91a337805d0950f0787cc7aadf39eb8614b750d9",
+      "strategy_hash": "a3633aeccaf4429aec50c6ab9738148c0a1c6397188f64d84cefb85bdb357abf"
+    },
+    "tests/golden/search/H03.trdl": {
+      "rule_body_hash": "60e0cc7963a09acfc47e49ef9d5a62de3d46dca4e6969a55c38231f3128bf1cd",
+      "strategy_hash": "7bf12fd84b6b9b1f3eff849fec7b0f94c2d5f6670277a341854faedbb7186007"
+    },
+    "tests/golden/search/H04.trdl": {
+      "rule_body_hash": "d159ef27418c24c92465caa85117909fa6d0a7b9a03d77d32842d28bca24809f",
+      "strategy_hash": "2536440a649dd472d1b15bd3dc2117deae57bcf1e6a8c14d94c4f68246eb7819"
+    },
+    "tests/golden/search/H05.trdl": {
+      "rule_body_hash": "5fff9faa2a1764c3d45e25f3484735031c7d58265fd53d5f89cda5be08c2d937",
+      "strategy_hash": "9fe3cea8244346f875826ee839f1d6f095d8856f6be5a76ac595683a7200ddfa"
+    },
+    "tests/golden/search/H06.trdl": {
+      "rule_body_hash": "76c07fd4f80959d646ab6f329fc4c45cdd142c92e0ff6ce96736ea828fad0a85",
+      "strategy_hash": "c73eab3fa7ffbaae768afeeb7430746834d96ce7154d115a1527ce52ff1ffeef"
+    },
+    "tests/golden/search/H07.trdl": {
+      "rule_body_hash": "ecbc6cab0c7ddd9779ab0b65c059845d7165698cce6797015abe385a2c2607f7",
+      "strategy_hash": "0c9cd1713566468037ab137975486783bc37fe4d3369ed75b51ae7c54c2d57fd"
+    },
+    "tests/golden/search/H08.trdl": {
+      "rule_body_hash": "0dd2abf9f1bc389734f29b4c865d78102bd3c39a100662601a7a4165d662bdcb",
+      "strategy_hash": "796c3e75c068d3d298ea926d3f0d00e4a3103671ad0f27e6afed406ca912a7db"
+    },
+    "tests/golden/search/H09.trdl": {
+      "rule_body_hash": "ecf958f8e1eef0e89eb2ce92c78e495868ed2c48d4237d98c6bdde3da647c09e",
+      "strategy_hash": "bd4c78fc1df3f5c9e4e0c2e5f14da87a0826e9ea16339c8ed46104784d0e5c56"
+    },
+    "tests/golden/search/H10.trdl": {
+      "rule_body_hash": "96576d455a261f331e2ee9605f78f4e295336850c81defeb15c61b34c5e9627f",
+      "strategy_hash": "f288c6c125b9337e0e2b3c6a9d97db0df95043414db977b5200a0a5f67e1d1c4"
+    },
+    "tests/golden/search/H11.trdl": {
+      "rule_body_hash": "e1987a49b96ab431b000207250aa0c821b25e145f7db7a3df43c4802df7e48bf",
+      "strategy_hash": "58ff0fdc0d6c11c12e3b8393a432a1b78cf7368c78a53af224a6f506b681ab1f"
+    },
+    "tests/golden/search/H12.trdl": {
+      "rule_body_hash": "766b481cdeab629a961c2c3b1a01d69ccda22b496edb166986376d35a6db9903",
+      "strategy_hash": "7ec166a9ed954a2c091f8bd98ebea8ed291fe5c91761b4eae76663b9a1b23b0d"
+    },
+    "tests/golden/search/H13.trdl": {
+      "rule_body_hash": "98bd5e190eaa5f6cdbd2d83aebbb87823d8520450ff2ffb2771436b330be713c",
+      "strategy_hash": "41b1fe92d46e5a9d656f816a6a149b7eb6a1e7fb294dcd3badfe631083fd2713"
+    },
+    "tests/golden/search/H14.trdl": {
+      "rule_body_hash": "5019d3e199606fc45577a89da7ec0d07bcfec4ade8f6599def45b13bead6f96c",
+      "strategy_hash": "4f5921dc4405b3132fe2a84ee04cab27c5a30ccaf9501ab99ff969be9284e787"
+    },
+    "tests/golden/search/H15.trdl": {
+      "rule_body_hash": "30cb8682cebce0228d68a5de7ff74a5168aa6c9bc5ddbf5b52115537ad0cf61f",
+      "strategy_hash": "7e7cdcc596c9bde3dba6eecdb76979b0c251bcfcd50f0c306503d401b30101ec"
+    },
+    "tests/golden/search/H16.trdl": {
+      "rule_body_hash": "c90c02bc9e38ccd84998da0b55c682b89a93b8374367503fcfb22a12636c5046",
+      "strategy_hash": "0e788f40f470ff2e42175e11965aefde07cc34f2430e9f6eec4070717ce892cf"
+    },
+    "tests/golden/search/H18.trdl": {
+      "rule_body_hash": "a629da62b884b545038f387c6f9168d0770f8179c0b9260ac14003bb2688653c",
+      "strategy_hash": "e3e1fc2fe7ab51306bb563a8023cd3dc0f00a003d9837157abf2ab64decfcd66"
+    },
+    "tests/golden/search/H19.trdl": {
+      "rule_body_hash": "817e54bddcc3de15735b82ca0a1bd67988cc92e035a0b8d8f75cb6bda33de4ff",
+      "strategy_hash": "c34682d5d67615d45fc003eae82191c0e2ffd9473cd0fabc905fd7c9acf7ba9e"
+    }
+  }
+}

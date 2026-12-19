@@ -1,0 +1,6 @@
+name: c22
+universe: price > 5
+entry: close > sma(20)
+exit:
+  when: close < entry_price * 0.9 or close < peak_close * 0.85 or close > trough_close * 2 or held > 10d
+size: 10% of equity

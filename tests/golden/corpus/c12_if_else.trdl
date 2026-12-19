@@ -1,0 +1,6 @@
+name: c12
+universe: price > 5
+entry: if_else(close > sma(200), return(5) > 0, return(5) > 5%)
+  rank by if_else(gap > 0, gap, -gap) desc
+exit: held >= 5d
+size: 10% of equity

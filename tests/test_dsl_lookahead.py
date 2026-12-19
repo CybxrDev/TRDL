@@ -373,8 +373,14 @@ RANKABLE = {F.SHARES: "{e} * close", F.SESSIONS: "{e} / 1d"}  # rank scores: num
 STATE_RHS = {F.NUMBER: "0", F.SESSIONS: "2d", F.PRICE: "sma(close, 3)"}
 
 
+# window arguments whose default text (3) would need a warm-up longer than the world allows
+WINDOW_ARGS = {("month_return", "k"): "1"}  # warmup 23·(k+1) bars (M7 §9)
+
+
 def _arg_text(fn: F.FunctionSpec, a: F.Arg, k: int) -> str:
     """Rule text for argument `a` (the k-th expression argument) of `fn`."""
+    if (fn.name, a.name) in WINDOW_ARGS:
+        return WINDOW_ARGS[(fn.name, a.name)]
     if a.kind == "window":
         return str(max(a.min, 3))
     if a.kind == "sessions":

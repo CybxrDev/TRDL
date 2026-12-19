@@ -1,0 +1,13 @@
+name: h02_insider_cluster
+params:
+  win  = 10d range 5d..15d step 5d
+  hold = 60d range 40d..80d step 20d
+universe: price > 3 and avg_dollar_volume(20) > 2M
+entry: insider_buy(within=win, min_value=50k, role="officer_or_director", min_insiders=2, exclude_planned=true)
+  rank by insider_value("buy", within=win, role="officer_or_director") / (close * shares_outstanding()) desc
+exit:
+  stop: 25%
+  max_hold: hold
+size: 5% of equity
+portfolio:
+  max_positions: 20

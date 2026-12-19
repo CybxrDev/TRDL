@@ -1,0 +1,6 @@
+name: c30
+universe: price > 3
+entry: insider_buy(within=20d, min_value=50000) and not insider_sell(within=20d, min_value=1M, role="ceo_cfo", min_insiders=2, exclude_planned=true)
+  rank by insider_count("buy", within=20d, role="director") desc
+exit: held >= 40d
+size: 5% of equity

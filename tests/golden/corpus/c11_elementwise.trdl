@@ -1,0 +1,6 @@
+name: c11
+universe: price > 5
+entry: abs(gap) > 2% and sign(return(5)) < 0 and log(1 + return(20)) > 0 and sqrt(volatility(20)) < 1
+  rank by max(return(5), return(10)) - min(return(5), return(10)) desc
+exit: held >= 5d
+size: 10% of equity

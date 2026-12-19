@@ -1,0 +1,16 @@
+name: c25
+universe: price > 5
+entry:
+  when: true
+  rank: return(252) - return(21) desc top 20
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: 20
+  max_position: 8%
+  rebalance: monthly
+  hold_rank: 40
+  max_new_per_day: 5
+  max_gross: 90%
+  benchmark: QQQ

@@ -1,0 +1,12 @@
+name: c15
+params:
+  a = 20 range 10..30 step 10
+  b = 3% range 1%..5% step 2%
+  c = 0.5 range 0.25..0.75 step 0.25
+  d = 5d range 5d..15d step 5d
+  e = -2 range -3..-1 step 1
+universe: price > 5
+entry: return(a) > b and zscore(close, a) > e
+  rank by return(a) * c desc
+exit: held >= d
+size: 10% of equity

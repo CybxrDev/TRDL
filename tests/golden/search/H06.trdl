@@ -1,0 +1,14 @@
+name: h06_asset_growth
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding() > 1B
+entry:
+  when: balance("total_assets", years_ago=1) > 0
+  rank: balance("total_assets") / balance("total_assets", years_ago=1) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80

@@ -1,0 +1,5 @@
+name: c06
+universe: price > 5
+entry: zscore(close, 20) < -2 and rsi(14) < 30 and atr(14) < close * 5%
+exit: held >= 5d
+size: 10% of equity

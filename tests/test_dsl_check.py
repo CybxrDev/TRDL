@@ -51,6 +51,7 @@ def test_registry_all_lookback_only_and_documented_names() -> None:
         "trough_close",
         "insider_value", "insider_count", "days_since_filed",  # event-function
         "fundamental", "balance", "shares_outstanding",  # XBRL
+        "month_return",  # month_return
     }  # fmt: skip
     assert set(F.FUNCTIONS) == spec_names
     assert "vwap" in F.RESERVED

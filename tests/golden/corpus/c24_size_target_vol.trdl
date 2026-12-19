@@ -1,0 +1,5 @@
+name: c24
+universe: price > 5
+entry: close > sma(20)
+exit: held >= 10d
+size: target_vol 1% using volatility(20)

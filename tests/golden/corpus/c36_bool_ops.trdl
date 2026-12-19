@@ -1,0 +1,5 @@
+name: c36
+universe: price > 5 and not (gap > 20% or gap < -20%)
+entry: (close > open and volume > avg_volume(20)) or (close < open and true) and not false
+exit: held >= 2d
+size: 10% of equity

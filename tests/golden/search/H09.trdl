@@ -1,0 +1,15 @@
+name: h09_low_vol
+params:
+  n   = 50  range 30..70 step 20
+  win = 252 range 126..252 step 126
+universe: price > 5 and avg_dollar_volume(20) > 20M
+entry:
+  when: true
+  rank: volatility(win) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 100

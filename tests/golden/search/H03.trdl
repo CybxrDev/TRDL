@@ -1,0 +1,13 @@
+name: h03_nonews_reversal
+params:
+  n = 20 range 10..30 step 10
+universe: price > 10 and avg_dollar_volume(20) > 50M
+entry:
+  when: return(5) < 0 and not filed("8-K", within=5d) and not filed("10-Q", within=5d) and not filed("10-K", within=5d)
+  rank: return(5) asc top n
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: weekly

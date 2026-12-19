@@ -1,0 +1,10 @@
+name: c26
+universe: price > 5
+entry: rsi(2) < 10
+  rank by rsi(2) asc
+exit: held >= 3d
+size: 5% of equity
+portfolio:
+  max_positions: 10
+  rebalance: daily
+  max_new_per_day: 3

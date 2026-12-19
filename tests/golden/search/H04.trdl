@@ -1,0 +1,15 @@
+name: h04_momentum_regime
+params:
+  n  = 30 range 20..40 step 10
+  hr = 60 range 45..75 step 15
+universe: price > 5 and avg_dollar_volume(20) > 20M
+entry:
+  when: of("SPY", close > sma(200))
+  rank: (1 + return(252)) / (1 + return(21)) desc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: hr

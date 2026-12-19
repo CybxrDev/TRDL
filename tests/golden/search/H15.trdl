@@ -1,0 +1,13 @@
+name: h15_nt10k_short
+direction: short
+params:
+  hold = 40d range 20d..60d step 20d
+universe: price > 5 and avg_dollar_volume(20) > 5M
+entry: filed("NT 10-K", within=1d) or filed("NT 10-Q", within=1d)
+  rank by avg_dollar_volume(20) desc
+exit:
+  stop: 30%
+  max_hold: hold
+size: 5% of equity
+portfolio:
+  max_positions: 20

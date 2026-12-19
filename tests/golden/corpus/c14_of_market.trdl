@@ -1,0 +1,5 @@
+name: c14
+universe: price > 5
+entry: of("SPY", close > sma(200)) and market_return(20) > 0 and rel_return(5) > 2%
+exit: held >= 5d
+size: 10% of equity

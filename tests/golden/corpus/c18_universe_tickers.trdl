@@ -1,0 +1,8 @@
+name: c18
+universe:
+  tickers: SPY, QQQ, "BRK.B", DIA
+entry: session_of_month == 1
+exit: held >= 5d
+size: 25% of equity
+portfolio:
+  max_positions: 4

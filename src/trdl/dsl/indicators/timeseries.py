@@ -269,6 +269,58 @@ def days_since(cond: pl.Expr, max_bars: int = 252) -> pl.Expr:
     return pl.when(recent).then(sidx - last).otherwise(None)
 
 
+# --------------------------------------------------------------------------- calendar months
+
+MONTH_RETURN_MAX = 24
+
+
+def _month_index(d: pl.Expr) -> pl.Expr:
+    return d.dt.year().cast(pl.Int64) * 12 + d.dt.month().cast(pl.Int64) - 1
+
+
+def month_return(frame: pl.DataFrame, k: int, sessions: pl.Series | Sequence[dt.date]) -> pl.Series:
+    """`month_return(k)` (spec M7 §9, P-M7-9): total return of calendar month `m = M(t) − k`,
+    `close_tr(e(m)) / close_tr(e(m−1)) − 1`, one Float64 value per `frame` row (frame order).
+
+    `e(m)` is the last data-calendar session of month m. Because k ≥ 1, month m ended before
+    M(t) began: every session of month m is < t, so `e(m)` is decided by sessions ≤ t only
+    (truncation-invariant; no future calendar). Null when the sid has no bar exactly on `e(m)`
+    or `e(m−1)` (strict anchors, no fill-in), when the calendar has no session in month m or
+    m−1 (incl. `e(m−1)` before the frame's history), or when the ratio is not finite. Both
+    anchors are adjusted closes dated < t, so later corporate actions scale them alike
+    (D-026). Implemented with joins on (sid, anchor session); `frame` needs `sid`, `session`,
+    `close_tr`.
+    """
+    _check_window(k)
+    if k > MONTH_RETURN_MAX:
+        raise ValueError(f"month_return window must be ≤ {MONTH_RETURN_MAX}, got {k!r}")
+    cal = pl.DataFrame({"session": pl.Series(list(sessions), dtype=pl.Date)}).unique()
+    ends = cal.group_by(_month_index(pl.col("session")).alias("_mi")).agg(
+        pl.col("session").max().alias("_end")
+    )
+    rows = frame.select(
+        pl.col(SID).cast(pl.Utf8),
+        (_month_index(pl.col("session").cast(pl.Date)) - k).alias("_m1"),
+    ).with_columns((pl.col("_m1") - 1).alias("_m0"))
+    px = frame.select(
+        pl.col(SID).cast(pl.Utf8), pl.col("session").cast(pl.Date), pl.col("close_tr")
+    )
+    for leg in ("1", "0"):
+        rows = rows.join(
+            ends.rename({"_mi": f"_m{leg}", "_end": f"_e{leg}"}),
+            on=f"_m{leg}",
+            how="left",
+            maintain_order="left",
+        ).join(
+            px.rename({"session": f"_e{leg}", "close_tr": f"_c{leg}"}),
+            on=[SID, f"_e{leg}"],
+            how="left",
+            maintain_order="left",
+        )
+    out = rows.select(_finite(pl.col("_c1") / pl.col("_c0") - 1.0).alias("month_return"))
+    return out.to_series().cast(pl.Float64)
+
+
 __all__ = [
     "adj_close",
     "adj_high",
@@ -293,6 +345,7 @@ __all__ = [
     "lowest",
     "max_span",
     "median_dollar_volume",
+    "month_return",
     "range_pct",
     "sma",
     "stdev",

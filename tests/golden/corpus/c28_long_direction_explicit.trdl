@@ -1,0 +1,6 @@
+name: c28
+direction: long
+universe: price > 5
+entry: close > sma(20)
+exit: held >= 5d
+size: 10% of equity

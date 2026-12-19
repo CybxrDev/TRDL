@@ -1,0 +1,10 @@
+name: c20
+universe: price > 5
+entry: close > sma(20)
+exit:
+  stop: 2 * atr(14)
+  target: 10%
+  trailing: 8%
+  max_hold: 20d
+  when: close < sma(10) or gain > 15%
+size: 10% of equity

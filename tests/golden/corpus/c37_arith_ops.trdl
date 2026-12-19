@@ -1,0 +1,5 @@
+name: c37
+universe: price > 5
+entry: (close - open) / open > 1% and close * 2 > high + low and -return(5) > 0.02
+exit: held >= 2d
+size: 10% of equity

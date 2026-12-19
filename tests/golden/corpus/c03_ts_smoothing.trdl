@@ -1,0 +1,5 @@
+name: c03
+universe: price > 5
+entry: sma(20) > sma(close, 50) and ema(10) > ema(close, 30) and stdev(close, 20) > 0
+exit: held >= 5d
+size: 10% of equity
