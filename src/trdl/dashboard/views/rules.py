@@ -34,6 +34,7 @@ from trdl.dsl import errors as E
 from trdl.dsl.canonical import canonical_full, rule_body_hash
 from trdl.dsl.check import check_source
 from trdl.dsl.parser import parse
+from trdl.edgar.provider import edgar_events_available
 
 router = APIRouter()
 
@@ -186,11 +187,13 @@ def parse_params(raw: Any) -> tuple[dict[str, str], list[E.Diagnostic]]:
     return out, bad
 
 
-def check_text(text: str, params: Any = None) -> dict[str, Any]:
-    """§4.3 payload for ``text`` (plus ``canonical`` and the CLI ``rendered`` text)."""
+def check_text(text: str, params: Any = None, *, events_available: bool = False) -> dict[str, Any]:
+    """§4.3 payload for ``text`` (plus ``canonical`` and the CLI ``rendered`` text).
+    ``events_available``: the EDGAR event tables exist (suppresses W104), as `trdl rule check`
+    passes it (`edgar_events_available(settings)`)."""
     text = normalise(text)
     overrides, bad = parse_params(params)
-    report = check_source(text, overrides=overrides)
+    report = check_source(text, overrides=overrides, events_available=events_available)
     diags = E.sort_diagnostics([*report.diagnostics, *bad]) if bad else report.diagnostics
     ok = report.ok and not bad
     canonical = canonical_hash = None
@@ -221,8 +224,8 @@ def check_text(text: str, params: Any = None) -> dict[str, Any]:
     }
 
 
-def _summary(rule: RuleFile) -> dict[str, Any]:
-    c = check_text(rule.text)
+def _summary(rule: RuleFile, events: bool) -> dict[str, Any]:
+    c = check_text(rule.text, events_available=events)
     errors = sum(d["severity"] == "error" for d in c["diagnostics"])
     return {
         "name": rule.name,
@@ -242,9 +245,15 @@ def _settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def _events(request: Request) -> bool:
+    """Whether the EDGAR event tables exist (same check as `trdl rule check`)."""
+    return edgar_events_available(_settings(request))
+
+
 @router.get("/rules", response_class=HTMLResponse)
 async def rules_page(request: Request) -> HTMLResponse:
-    rows = [_summary(r) for r in list_rules(_settings(request))]
+    events = _events(request)
+    rows = [_summary(r, events) for r in list_rules(_settings(request))]
     return render(request, "rules.html", {"rules": rows})
 
 
@@ -272,7 +281,7 @@ async def editor_page(request: Request, name: str) -> HTMLResponse:
         "editor.html",
         {
             "rule": rule,
-            "c": check_text(rule.text),
+            "c": check_text(rule.text, events_available=_events(request)),
             "saved": request.query_params.get("saved") == "1",
         },
     )
@@ -309,7 +318,7 @@ async def api_check(request: Request) -> Response:
         raise HTTPException(413, "rule text too large")
     if params is not None and not isinstance(params, str | Mapping):
         raise HTTPException(422, "'params' must be an object or 'k=v, ...' text")
-    result = check_text(text, params)
+    result = check_text(text, params, events_available=_events(request))
     if request.headers.get("hx-request") == "true":
         return render(request, "_diagnostics.html", {"c": result})
     return JSONResponse(result)

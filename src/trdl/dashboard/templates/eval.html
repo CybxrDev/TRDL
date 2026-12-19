@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}{{ verdict.verdict or "Eval" }} · {{ rep.display_name or eval_id }}{% endblock %}
+{% macro tag(status) %}<span class="tag {{ status_tag.get(status, '') }}">{{ (status or "?")|upper }}</span>{% endmacro %}
+{% block content %}
+<p class="crumbs"><a href="/trials">Trials</a> / Evaluation <code>{{ eval_id }}</code></p>
+
+{# Verdict first (spec §4.5): banner + failing criteria before any number or chart. #}
+<section aria-label="Verdict">
+  <div class="banner {{ verdict_class }} verdict-banner" role="status">
+    <strong class="verdict-word">{{ verdict.verdict or "NO VERDICT" }}</strong>
+    <span>{{ verdict.one_line }}</span>
+  </div>
+  {% if verdict.too_good %}
+  <div class="banner banner-warn" role="alert" id="too-good">
+    <strong>Too good: check for a leak.</strong> Sharpe(R) is above {{ verdict.criteria.too_good_sharpe|r_num(1) }}. Real edges this large are rare; lookahead or survivorship is the usual cause. Run the leak tests before trusting this:
+    <ul>{% for t in verdict.t_la_tests %}<li><code>{{ t }}</code></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% if not sha_ok %}
+  <div class="banner banner-bad" role="alert"><strong>report.json does not match the run log.</strong> Its sha256 differs from the hash recorded for this evaluation; treat every number below as untrusted and run <code>trdl runs verify --deep</code>.</div>
+  {% endif %}
+  {% if reaches_holdout %}
+  <div class="banner banner-warn" role="status"><strong>This report's R period reaches the current holdout lock ({{ lock }}).</strong> Equity lines and per-year rows are cut before the lock; whole-period aggregates below were computed by the library on R as it was defined when the report was written.</div>
+  {% endif %}
+  {% if failing %}
+  <h2>Failing criteria</h2>
+  <ul class="failing-list">
+    {% for r in failing %}<li><strong>{{ r.id }}</strong> {{ r.name }}{% if r.value %}: {{ r.value }}{% endif %}{% if r.threshold %} <span class="muted">(needs {{ r.threshold }})</span>{% endif %}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if pending %}
+  <h2>Pending</h2>
+  <ul>{% for r in pending %}<li><strong>{{ r.id }}</strong> {{ r.name }}{% if r.detail %}: {{ r.detail }}{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+</section>
+
+<div class="page-head">
+  <div>
+    <h1>{{ rep.display_name or "Evaluation" }}</h1>
+    <p class="muted">{{ kind }} evaluation · R {{ rep.research.start if rep.research else "?" }} .. {{ rep.research.end if rep.research else "?" }} · strategy <code title="{{ rep.strategy_hash }}">{{ (rep.strategy_hash or "")[:12] }}</code> · params {% if rep.params %}<code>{{ rep.params|tojson }}</code>{% else %}defaults{% endif %} · created {{ rec.created_at_utc.strftime("%Y-%m-%d %H:%M") }} UTC · code <code>{{ rec.code_git_sha[:10] }}</code>{% if rec.code_dirty %} <span class="tag tag-warn">dirty</span>{% endif %}</p>
+  </div>
+</div>
+
+<section class="tiles" aria-label="Headline metrics">
+  <div class="tile tile-key {{ m.sharpe|r_sign }}"><div class="tile-label">Sharpe (R, ann.)</div><div class="tile-value">{{ m.sharpe|r_num }}</div><div class="tile-note">net of default costs</div></div>
+  <div class="tile"><div class="tile-label">CAGR (R)</div><div class="tile-value {{ m.cagr|r_sign }}">{{ m.cagr|r_pct }}</div><div class="tile-note">total {{ m.total_return|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">Max drawdown</div><div class="tile-value">{{ m.max_dd|r_pct }}</div><div class="tile-note">{{ m.max_dd_sessions|r_num(0) }} sessions</div></div>
+  <div class="tile"><div class="tile-label">Round trips</div><div class="tile-value">{{ (m.trades or {}).n|r_num(0) }}</div><div class="tile-note">win rate {{ (m.trades or {}).win_rate|r_pct }}</div></div>
+  <div class="tile"><div class="tile-label">DSR</div><div class="tile-value">{{ (rep.trials or {}).dsr|r_num(3) }}</div><div class="tile-note">N<sub>raw</sub> {{ (rep.trials or {}).n_raw }}; needs ≥ 0.95</div></div>
+  <div class="tile"><div class="tile-label">SR<sub>0</sub> hurdle</div><div class="tile-value">{{ (rep.trials or {}).sr0_ann|r_num }}</div><div class="tile-note">expected max Sharpe under the null (ann.)</div></div>
+</section>
+
+<section aria-labelledby="criteria-h">
+  <h2 id="criteria-h">Criteria</h2>
+  <table class="data criteria">
+    <thead><tr><th>id</th><th>Criterion</th><th>Result</th><th>Value</th><th>Threshold</th></tr></thead>
+    <tbody>
+    {% for r in results %}
+    <tr class="crit-{{ r.status }}">
+      <td><strong>{{ r.id }}</strong></td><td>{{ r.name }}</td><td>{{ tag(r.status) }}</td>
+      <td>{{ r.value }}{% if r.detail %}<br><span class="muted small">{{ r.detail }}</span>{% endif %}</td>
+      <td class="muted">{{ r.threshold }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="charts-h">
+  <h2 id="charts-h">Equity</h2>
+  {% if charts.equity %}
+  <figure class="chart">{{ charts.equity|safe }}
+    <figcaption class="muted small">Strategy (solid) vs SPY buy-and-hold (dashed){% if has_band %}; shaded: p5–p95 of the random-entry (<code>random_select</code>) seeds, dotted: their median{% else %}. No random-entry band: <code>baseline_band.csv</code> is not in this evaluation{% endif %}{% if not has_spy %}. SPY line unavailable (no benchmark run for this eval){% endif %}.</figcaption>
+  </figure>
+  <figure class="chart">{{ charts.drawdown|safe }}</figure>
+  <figure class="chart">{{ charts.years|safe }}<figcaption class="muted small">Strategy bars from <code>per_year</code> in report.json; SPY bars from its equity line.</figcaption></figure>
+  {% else %}<p class="muted">The main run's equity.csv is missing; no chart.</p>{% endif %}
+</section>
+
+<section aria-labelledby="periods-h">
+  <h2 id="periods-h">Metrics by period</h2>
+  <p class="muted small">Slices of the one R run (dev and val are not separate backtests).</p>
+  <table class="data">
+    <thead><tr><th></th>{% for n in periods.names %}<th class="num">{{ n }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for label, cells in periods.rows %}<tr><th scope="row">{{ label }}</th>{% for c in cells %}<td class="num">{{ c }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table>
+  <dl class="kv-list">
+    <dt>Volatility / Sortino / Calmar</dt><dd>{{ m.vol_ann|r_pct }} / {{ m.sortino|r_num }} / {{ m.calmar|r_num }}</dd>
+    <dt>Exposure / turnover</dt><dd>{{ m.exposure_gross|r_pct }} gross / {{ m.turnover_ann|r_num }}×/yr</dd>
+    <dt>Payoff / profit factor / expectancy</dt><dd>{{ (m.trades or {}).payoff|r_num }} / {{ (m.trades or {}).profit_factor|r_num }} / ${{ (m.trades or {}).expectancy|r_num }}</dd>
+    <dt>Median hold / max losing streak</dt><dd>{{ (m.trades or {}).median_hold_sessions|r_num(1) }} sessions / {{ (m.trades or {}).max_consecutive_losses|r_num(0) }}</dd>
+    <dt>Top-10 trade share (D-052)</dt><dd>{{ (m.trades or {}).top10_share|r_pct }}</dd>
+    {% if rep.bootstrap %}<dt>Bootstrap 95 % CI (block {{ rep.bootstrap.block }}, B {{ rep.bootstrap.n_boot }})</dt><dd>Sharpe [{{ rep.bootstrap.sharpe[0]|r_num }}, {{ rep.bootstrap.sharpe[1]|r_num }}], CAGR [{{ rep.bootstrap.cagr[0]|r_pct }}, {{ rep.bootstrap.cagr[1]|r_pct }}]</dd>{% endif %}
+    {% if rep.alpha %}<dt>vs SPY (Newey–West, {{ rep.alpha.lags }} lags)</dt><dd>α {{ rep.alpha.alpha_ann|r_pct }}/yr, β {{ rep.alpha.beta|r_num }}, t(α) {{ rep.alpha.t_alpha|r_num }}</dd>{% endif %}
+  </dl>
+</section>
+
+<section aria-labelledby="years-h">
+  <h2 id="years-h">Per year</h2>
+  <table class="data">
+    <thead><tr><th>Year</th><th class="num">Sessions</th><th class="num">Return</th><th class="num">SPY</th><th class="num">Sharpe</th><th class="num">Max DD</th><th class="num">Trades</th><th class="num">Net P&amp;L ($)</th><th class="num">Share of P&amp;L</th></tr></thead>
+    <tbody>
+    {% for y in per_year %}
+    <tr><td>{{ y.year }}</td><td class="num">{{ y.sessions }}</td><td class="num {{ y.ret|r_sign }}">{{ y.ret|r_pct }}</td><td class="num">{{ spy_years.get(y.year)|r_pct }}</td><td class="num">{{ y.sharpe|r_num }}</td><td class="num">{{ y.max_dd|r_pct }}</td><td class="num">{{ y.n_trades }}</td><td class="num {{ y.net_pnl|r_sign }}">{{ y.net_pnl|r_num(0) }}</td><td class="num">{{ y.pnl_share|r_pct }}</td></tr>
+    {% else %}<tr><td colspan="9" class="muted">No per-year rows.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="regimes-h">
+  <h2 id="regimes-h">Regimes (informational, C12)</h2>
+  {% if regime_warnings %}<div class="banner banner-warn">{% for w in regime_warnings %}<div>{{ w }}</div>{% endfor %}</div>{% endif %}
+  {% if regimes %}
+  <table class="data">
+    <thead><tr><th>Dimension</th><th>Label</th><th class="num">Sessions</th><th class="num">Return</th><th class="num">Sharpe</th><th class="num">Exposure</th><th class="num">P&amp;L ($)</th><th class="num">Share</th></tr></thead>
+    <tbody>{% for r in regimes %}<tr><td>{{ r.dimension }}</td><td>{{ r.label }}</td><td class="num">{{ r.sessions }}</td><td class="num {{ r.ret|r_sign }}">{{ r.ret|r_pct }}</td><td class="num">{{ r.sharpe|r_num }}</td><td class="num">{{ r.exposure|r_pct }}</td><td class="num">{{ r.pnl|r_num(0) }}</td><td class="num">{{ r.pnl_share|r_pct }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">Regimes were not computed.</p>{% endif %}
+</section>
+
+<section aria-labelledby="sens-h">
+  <h2 id="sens-h">Costs and delisting sensitivity</h2>
+  <ul>
+    <li>Costs ×2: Sharpe {{ (m.cost_2x or {}).sharpe|r_num }}, CAGR {{ (m.cost_2x or {}).cagr|r_pct }} (C9){% if variants.cost2 %} · <a href="/runs/{{ variants.cost2 }}">run</a>{% endif %}</li>
+    <li>Cost drag (gross minus net CAGR): {{ m.cost_drag_ann|r_pct }}/yr{% if variants.cost0 %} · <a href="/runs/{{ variants.cost0 }}">gross run</a>{% endif %}</li>
+    <li>Delisting sensitivity (unknown delistings at {{ (rep.engine_config or {}).haircut_unknown_sensitivity|r_pct(0) }}, shorts ×{{ (rep.engine_config or {}).short_cover_mult_unknown_sensitivity|r_num(1) }}): Sharpe {{ (m.delist_sens or {}).sharpe|r_num }}, CAGR {{ (m.delist_sens or {}).cagr|r_pct }}; {{ (m.delist_sens or {}).n_affected }} affected trade(s), P&amp;L {{ (m.delist_sens or {}).pnl_affected|r_num(0) }} (full loss {{ (m.delist_sens or {}).pnl_affected_full_loss|r_num(0) }}) (C10){% if variants.delist %} · <a href="/runs/{{ variants.delist }}">run</a>{% endif %}</li>
+    {% set sca = rep.suspect_corporate_action or {} %}
+    <li>Suspect corporate-action trades (D-044): {{ sca.n_suspect }} (P&amp;L {{ sca.pnl_suspect|r_num(0) }}); without them Sharpe {{ sca.sharpe_ex|r_num }}, CAGR {{ sca.cagr_ex|r_pct }}</li>
+  </ul>
+  {% if charts.sensitivity %}<figure class="chart">{{ charts.sensitivity|safe }}</figure>{% endif %}
+</section>
+
+<section aria-labelledby="base-h">
+  <h2 id="base-h">Baselines</h2>
+  {% set b = rep.baselines %}
+  {% if b %}
+  <table class="data">
+    <thead><tr><th>Baseline</th><th class="num">K</th><th class="num">Strategy percentile</th><th class="num">Seed Sharpe q05 / q50 / q95</th></tr></thead>
+    <tbody>
+    {% for name, d in (b.random or {}).items() %}
+    <tr><td>{{ name }}{% if not d.sufficient %} <span class="tag tag-bad">insufficient</span>{% endif %}</td><td class="num">{{ d.k }}</td><td class="num">{{ d.sharpe_pct|r_pct }}</td><td class="num">{{ (d.sharpe_q or {}).q05|r_num }} / {{ (d.sharpe_q or {}).q50|r_num }} / {{ (d.sharpe_q or {}).q95|r_num }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <table class="data">
+    <thead><tr><th>Benchmark</th><th class="num">Sharpe</th><th class="num">Total return</th><th class="num">CAGR</th><th>Note</th></tr></thead>
+    <tbody>{% for key in ("spy", "ew_gross", "ew_net") %}{% set x = b[key] %}{% if x %}<tr><td>{{ x.name }}</td><td class="num">{{ x.sharpe|r_num }}</td><td class="num">{{ x.total_return|r_pct }}</td><td class="num">{{ x.cagr|r_pct }}</td><td class="muted small">{{ x.note }}</td></tr>{% endif %}{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">Baselines were skipped.</p>{% endif %}
+</section>
+
+<section aria-labelledby="wf-h">
+  <h2 id="wf-h">Walk-forward and stability</h2>
+  {% for key, label in (("walkforward", "Rolling (C7)"), ("walkforward_anchored", "Anchored (informational)")) %}{% set w = rep[key] %}
+  {% if w %}
+  <h3>{{ label }}</h3>
+  <p>wf_sharpe {{ w.wf_sharpe|r_num }}, efficiency {{ w.wf_efficiency|r_num }}, mean IS Sharpe {{ w.mean_is_sharpe|r_num }}, positive folds {{ w.positive_folds }}/{{ (w.folds or [])|length }}</p>
+  <table class="data">
+    <thead><tr><th>OOS year</th><th>Chosen params</th><th class="num">IS Sharpe</th><th class="num">OOS Sharpe</th><th class="num">OOS return</th><th class="num">OOS trades</th></tr></thead>
+    <tbody>{% for f in w.folds or [] %}<tr><td>{{ f.oos_year }}</td><td><code>{{ f.chosen }}</code></td><td class="num">{{ f.is_sharpe|r_num }}</td><td class="num">{{ f.oos_sharpe|r_num }}</td><td class="num {{ f.oos_return|r_sign }}">{{ f.oos_return|r_pct }}</td><td class="num">{{ f.oos_trades }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}{% endfor %}
+  {% set st = rep.stability %}
+  {% if st %}<p>Stability (C8): score {{ st.stability_score|r_num }}, {{ st.n_neighbours }} neighbours, {% if st.fragile %}<span class="tag tag-bad">fragile</span>{% else %}<span class="tag tag-good">not fragile</span>{% endif %}{% if st.reasons %}: {{ st.reasons|join("; ") }}{% endif %}</p>{% endif %}
+  {% set t = rep.trials or {} %}
+  <p>Trials: N<sub>raw</sub> {{ t.n_raw }} (global, D-023), N<sub>eff</sub> {{ (t.n_eff or {}).value|r_num }}; DSR {{ t.dsr|r_num(3) }} (N<sub>eff</sub>: {{ t.dsr_n_eff|r_num(3) }}, informational); SR<sub>0</sub> {{ t.sr0_ann|r_num }} ann. (robust V[SR], D-063; raw-variance SR<sub>0</sub> {{ t.sr0_raw_ann|r_num }}).</p>
+</section>
+
+<section aria-labelledby="assume-h">
+  <h2 id="assume-h">Assumptions</h2>
+  <div class="run-layout">
+    <div>
+      <h3>Cost tiers (by 20-day median dollar volume)</h3>
+      <table class="data">
+        <thead><tr><th>Tier</th><th class="num">mdv20 ≥</th><th class="num">Half-spread (bps)</th><th class="num">Slippage (bps)</th></tr></thead>
+        <tbody>{% for t in assumptions.tiers %}<tr><td>{{ t.name }}</td><td class="num">{{ t.min_mdv20 }}</td><td class="num">{{ t.half_spread }}</td><td class="num">{{ t.slippage }}</td></tr>{% endfor %}</tbody>
+      </table>
+      {% if assumptions.borrow %}<p>Borrow rates: {% for tier, r in assumptions.borrow %}{{ tier }} {{ r }}/yr{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+    </div>
+    <dl class="kv-list">{% for k, v in assumptions.kv %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
+  </div>
+  {% if rep.notes %}<h3>Notes</h3><ul>{% for n in rep.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
+</section>
+
+<section aria-labelledby="links-h">
+  <h2 id="links-h">Runs and files</h2>
+  <ul class="plain">
+    {% if main_run_id %}<li>Main run <a href="/runs/{{ main_run_id }}"><code>{{ main_run_id }}</code></a>{% if "trades" in views %} · <a href="/runs/{{ main_run_id }}/trades">trades</a>{% endif %}</li>{% endif %}
+    {% for k, v in variants.items() %}<li>Variant {{ k }}: <a href="/runs/{{ v }}"><code>{{ v }}</code></a></li>{% endfor %}
+    {% if bench_run_id %}<li>Benchmarks (SPY / EW lines): <code>{{ bench_run_id }}</code></li>{% endif %}
+    {% for f in files %}<li><a href="/evals/{{ eval_id }}/files/{{ f }}">{{ f }}</a></li>{% endfor %}
+  </ul>
+  <p class="muted small">report.json sha256 {% if rec.report_sha256 %}<code>{{ rec.report_sha256[:16] }}</code> {% if sha_ok %}matches the run log{% else %}<strong>does not match</strong>{% endif %}{% else %}not recorded{% endif %}. Re-check: <code>trdl runs verify --deep</code>.</p>
+</section>
+{% endblock %}

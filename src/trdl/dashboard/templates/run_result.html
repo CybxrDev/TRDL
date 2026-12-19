@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run_id }}{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="/trials">Trials</a> / Run <code>{{ run_id }}</code></p>
+
+{# Verdict first: a single run has none; say so before any number. #}
+<section aria-label="Verdict">
+  {% if eval %}
+  <div class="banner {{ 'banner-good' if eval.verdict == 'PROMISING' else 'banner-bad' if eval.verdict == 'REJECT' else 'banner-warn' }}" role="status">
+    <strong class="verdict-word">{{ eval.verdict }}</strong> Part of evaluation <a href="/evals/{{ eval.eval_id }}">{{ eval.eval_id }}</a>; the verdict and its criteria are on that page.
+  </div>
+  {% else %}
+  <div class="banner banner-warn" role="status">
+    <strong class="verdict-word">NO VERDICT</strong> A single {{ run.run_kind }} has no verdict. Only a full research evaluation (C1–C13: costs ×2, random entries, walk-forward, deflated Sharpe, …) can call a rule promising.
+  </div>
+  {% endif %}
+  {% if run.status != "ok" %}<div class="banner banner-bad" role="alert"><strong>Run status: {{ run.status }}.</strong> {{ run.error or "" }}</div>{% endif %}
+</section>
+
+<div class="page-head">
+  <div>
+    <h1>{{ run.research_family }} · {{ run.run_kind }}</h1>
+    <p class="muted">{{ run.strategy_name }} · {{ run.period_name }}{% if run.start_date %} {{ run.start_date }} .. {{ run.end_date }}{% endif %} · strategy <code title="{{ run.strategy_hash }}">{{ run.strategy_hash[:12] }}</code> · params <code>{{ params }}</code> · {% if run.counts_as_trial %}trial #{{ run.trial_number }}{% else %}not a trial{% endif %} · code <code>{{ run.code_git_sha[:10] }}</code>{% if run.code_dirty %} <span class="tag tag-warn">dirty</span>{% endif %}</p>
+  </div>
+</div>
+
+<section class="tiles" aria-label="Headline metrics">
+  {% for label, text, v in tiles %}<div class="tile"><div class="tile-label">{{ label }}</div><div class="tile-value {{ v|r_sign if label in ('CAGR', 'Sharpe (ann.)', 'Net P&L ($)', 'Total return (mark-to-market)') }}">{{ text }}</div></div>{% endfor %}
+</section>
+
+<section aria-labelledby="charts-h">
+  <h2 id="charts-h">Equity</h2>
+  {% if charts.equity %}
+  <figure class="chart">{{ charts.equity|safe }}</figure>
+  <figure class="chart">{{ charts.drawdown|safe }}</figure>
+  <figure class="chart">{{ charts.years|safe }}</figure>
+  {% else %}<p class="muted">This run has no equity.csv.</p>{% endif %}
+</section>
+
+<section aria-labelledby="years-h">
+  <h2 id="years-h">Per year</h2>
+  <p class="muted small">Calendar-year returns of the run's equity line (display only; the first year is measured from its first session).</p>
+  <table class="data">
+    <thead><tr><th>Year</th><th class="num">Return</th></tr></thead>
+    <tbody>{% for y, r in years %}<tr><td>{{ y }}</td><td class="num {{ r|r_sign }}">{{ r|r_pct }}</td></tr>{% else %}<tr><td colspan="2" class="muted">No equity rows.</td></tr>{% endfor %}</tbody>
+  </table>
+  {% if exits %}
+  <h3>Exits by reason</h3>
+  <table class="data"><tbody>{% for k, n in exits %}<tr><td>{{ k }}</td><td class="num">{{ n }}</td></tr>{% endfor %}</tbody></table>
+  {% endif %}
+</section>
+
+<section aria-labelledby="links-h">
+  <h2 id="links-h">Links</h2>
+  <ul class="plain">
+    {% if has_trades and "trades" in views %}<li><a href="/runs/{{ run_id }}/trades">Trades and check cards</a></li>{% endif %}
+    {% if eval %}<li><a href="/evals/{{ eval.eval_id }}">Evaluation {{ eval.eval_id }}</a></li>{% endif %}
+    <li>Verify: <code>trdl runs show {{ run_id }}</code> · <code>trdl runs verify --deep</code></li>
+  </ul>
+</section>
+{% endblock %}
