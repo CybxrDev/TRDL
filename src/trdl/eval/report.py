@@ -106,6 +106,7 @@ def report_dict(fe: FullEval) -> dict[str, Any]:
             "notes": list(fe.notes),
             "timings_s": dict(fe.timings),
             "screen": dict(fe.screen) if fe.screen else None,
+            **({"ensemble": dict(fe.ensemble)} if fe.ensemble else {}),  # ensemble verdict, D-070
         }
     )
 

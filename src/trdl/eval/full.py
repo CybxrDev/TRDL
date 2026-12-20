@@ -21,10 +21,14 @@ Invariants.
   the run log) for the same strategy hash is reused — attached to the report (dev-period
   screen verdict, run ids) instead of being recomputed; the panel / input cache it warmed
   serves the dev years of the R run. No screen ⇒ a note (not a refusal).
-* A registered ensemble file (`.trdl-ens`) runs through `eval.ensemble`: main +
-  variants as ensemble rows (one counted `backtest`; sleeves logged as `component`),
-  ensemble baselines; walk-forward and stability are not run and C7/C8 are reported
-  "N/A (no params)" (§7a.2).
+* ensemble runner / ensemble verdict: a registered ensemble file (`.trdl-ens`) runs through
+  `eval.ensemble`:
+  main + variants as ensemble rows (one counted `backtest`; sleeves logged as `component`),
+  union random baselines (D-070). The rule walk-forward and the ensemble's own stability are
+  not run (no grid); instead (D-070) C7 = OOS consistency over `FullConfig.ensemble_folds`
+  (default yearly 2020–2024, ≥ 3 positive net) sliced from the R run, and C8 = no member
+  fragile in its own stability sweep (reused, else swept as counted trials — before `N_raw`
+  is read).
 * A component that cannot run (e.g. R too short for walk-forward folds) leaves its inputs
   None ⇒ the criterion is `insufficient` (a fail), with the reason in `notes`.
 """
@@ -50,9 +54,15 @@ from trdl.eval import stats as st
 from trdl.eval.baselines import BaselineReport, period_key, run_baselines
 from trdl.eval.ensemble import (
     EnsembleEvaluator,
+    Fold,
+    c7_oos_consistency,
+    c8_members,
     ensemble_baselines,
+    ensemble_verdict,
     is_ensemble_file,
-    no_params_verdict,
+    member_stability,
+    oos_folds,
+    yearly_folds,
 )
 from trdl.eval.metrics import read_equity_csv
 from trdl.eval.regimes import (
@@ -87,6 +97,7 @@ class FullConfig:
     skip: frozenset[str] = frozenset()
     criteria: VerdictCriteria = VerdictCriteria()
     regimes: RegimeConfig = RegimeConfig()
+    ensemble_folds: tuple[Fold, ...] = yearly_folds()  # D-070 C7 (ensembles only)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,6 +159,7 @@ class FullEval:
     notes: tuple[str, ...]
     timings: Mapping[str, float]
     screen: Mapping[str, Any] | None = None  # D-065 stage-1 screen record, if one exists
+    ensemble: Mapping[str, Any] | None = None  # D-070 C7 folds / C8 member stability
 
 
 def new_eval_id(now: dt.datetime | None = None) -> str:
@@ -349,10 +361,27 @@ def run_full(
             return None
 
     skip = config.skip
-    if ens:  # §7a.2: no grid → no IS selection / stability surface; C7/C8 "N/A (no params)"
+    ens_info: dict[str, Any] | None = None
+    ens_c: list[Any] = []
+    if ens:  # no grid → no IS selection / own stability surface; D-070 C7/C8 instead
         skip = skip | {"wf", "anchored", "stability"}
-        notes.append("ensemble: walk-forward and stability not run (fixed members and weights, "
-                     "no params); C7/C8 reported N/A (no params)")  # fmt: skip
+        folds = oos_folds(main.daily, init, config.ensemble_folds)
+        ens_c.append(c7_oos_consistency(folds, config.criteria.c7_min_positive_folds))
+        ms = timed("member_stability", lambda: member_stability(
+            ev, (spec.start, r_end), workers=config.workers, say=say))  # fmt: skip
+        ens_c.append(c8_members(ms))
+        swept = [m for m in ms if m.source == "swept"]
+        names = ", ".join(f.name for f in folds)
+        notes.append(f"ensemble (D-070): C7 = OOS consistency over folds {names}; "
+                     "C8 = members' own stability")  # fmt: skip
+        if swept:
+            notes.append("ensemble C8: member stability SWEPT in this evaluation (counted sweep "
+                         "trials): " + ", ".join(f"{m.id} ({len(m.run_ids)} runs)"
+                                                 for m in swept))  # fmt: skip
+        ens_info = {
+            "folds": [dataclasses.asdict(f) for f in folds],
+            "members_stability": [dataclasses.asdict(m) for m in ms],
+        }
     wf = timed("walkforward_rolling", lambda: wf_run("rolling")) if "wf" not in skip else None
     wfa = (
         timed("walkforward_anchored", lambda: wf_run("anchored"))
@@ -436,7 +465,7 @@ def run_full(
     )
     verdict = judge(ev_, config.criteria)
     if ens:
-        verdict = no_params_verdict(verdict)
+        verdict = ensemble_verdict(verdict, *ens_c)
     return FullEval(
         eval_id=eval_id,
         rule_path=ev.rule_path,
@@ -468,6 +497,7 @@ def run_full(
         notes=tuple(notes),
         timings=timings,
         screen=screen,
+        ensemble=ens_info,
     )
 
 

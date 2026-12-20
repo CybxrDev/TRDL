@@ -1,6 +1,7 @@
 """Ensemble runner: combination arithmetic, inverse-vol (past only), registration gate,
-trial accounting (one counted trial; sleeves = `component` rows), screen / full integration,
-holdout unlock binding. Synthetic data only."""
+trial accounting (one counted trial; sleeves = `component` rows), screen integration,
+holdout unlock binding. D-070 verdict, union baselines and the holdout flow:
+test_eval_ensemble_verdict.py. Synthetic data only."""
 
 from __future__ import annotations
 
@@ -31,7 +32,6 @@ from trdl.eval.ensemble import (
     replay,
 )
 from trdl.eval.trials import counted_trials
-from trdl.eval.verdict import INFO
 from trdl.safeguards.holdout import HoldoutError, HoldoutLock
 from trdl.safeguards.runlog import RunLog
 
@@ -222,25 +222,6 @@ def test_screen_counts_one_trial(settings: Settings, world) -> None:
     assert find_screen(log, res.strategy_hash)["screen_id"] == res.screen_id
     with pytest.raises(RuleErrors, match="E601"):
         run_screen(ens, settings, {"dip": "0.9"}, seeds=5, code_version=clean, runlog=log)
-
-
-def test_full_eval_c7_c8_na(settings: Settings, world) -> None:
-    from trdl.eval.full import FullConfig, run_full
-    from trdl.eval.report import render_markdown
-
-    _m, _rules, ens, log = world
-    _register(log, ens, settings)
-    fe = run_full(ens, settings, FullConfig(seeds=10, skip=frozenset({"regimes"})),
-                  code_version=clean)  # fmt: skip
-    st = {r.id: r for r in fe.verdict.results}
-    assert st["C7"].status == INFO and st["C7"].value == "N/A (no params)"
-    assert st["C8"].status == INFO and st["C8"].value == "N/A (no params)"
-    assert fe.wf is None and fe.stability is None and fe.baselines is not None
-    rows = log.list_runs()
-    assert len(counted_trials(rows)) == 1 and fe.trials.n_raw == 1
-    assert not any(r.run_kind in ("sweep", "wf_summary", "wf_oos") for r in rows)
-    assert {r.run_kind for r in rows} >= {"backtest", "variant", "component", "baseline"}
-    assert "N/A (no params)" in render_markdown(fe)
 
 
 def test_holdout_unlock_bound_to_ensemble_hash(

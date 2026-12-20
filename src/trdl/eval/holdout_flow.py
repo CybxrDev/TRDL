@@ -41,6 +41,15 @@ Invariants.
 * **Consumed but incomplete** (D-069 M-5): an `ok` holdout strategy run under the unlock with
   no holdout `evals` row (baselines failed, process died) is reported as `INCOMPLETE`
   ("holdout run done, baselines failed"), never as "not run".
+* **Ensembles** (D-070): a registered `.trdl-ens` freezes, unlocks and runs by its
+  ensemble `strategy_hash` with every guarantee above (C3 re-check at the current N_raw, one
+  ok holdout run per unlock, clean tree at the unlock sha). The frozen record (`kind =
+  "ensemble"`) stores the ensemble text and every member's source; loading it re-checks that
+  the ensemble is still registered with the same canonical text, that it recompiles to the
+  same ensemble hash and strategy hash, and that each live member file equals its frozen
+  source (members are read by path, so any edit refuses the holdout). The holdout run is the
+  ensemble run (`run_kind = holdout`); its sleeves are `component` rows under the same unlock;
+  baselines are the union `random_select` seeds through the unlock-gated union market.
 * **Final report** (`final_report`): per candidate the research verdict and R evidence, the
   holdout results and verdict, trial count at freeze time, the unlock row and git shas; across
   candidates Holm and Bonferroni adjusted one-sided p-values of Sharpe(R) > 0 (§6, on R).
@@ -57,6 +66,7 @@ import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from trdl.config import CostTier, EngineConfig, Settings
@@ -93,7 +103,8 @@ NO_FEEDBACK = (
 )
 
 
-_OPTIONAL_FIELDS = ("dsr_at_eval", "dsr_at_freeze")
+_OPTIONAL_FIELDS = ("dsr_at_eval", "dsr_at_freeze", "kind", "member_sources")
+ENSEMBLE_KIND = "ensemble"
 
 
 class FreezeError(Exception):
@@ -174,6 +185,9 @@ class FrozenRule:
     # None fields are omitted from the body so their content hash is unchanged)
     dsr_at_eval: float | None = None
     dsr_at_freeze: float | None = None
+    # ensemble verdict: "ensemble" for a frozen `.trdl-ens` (None = a rule); member id → source text
+    kind: str | None = None
+    member_sources: Mapping[str, str] | None = None
 
     def body(self) -> dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -188,6 +202,10 @@ class FrozenRule:
 
     def to_bytes(self) -> bytes:
         return canonical_json({**self.body(), "content_sha256": self.content_sha256}).encode()
+
+    @property
+    def is_ensemble(self) -> bool:
+        return self.kind == ENSEMBLE_KIND
 
     @property
     def forced(self) -> bool:
@@ -241,7 +259,9 @@ def load_frozen(settings: Settings, strategy_hash: str, *, recompile: bool = Tru
         raise FrozenError(f"frozen file {path} is for strategy hash {fr.strategy_hash}")
     if fr.version != FROZEN_VERSION:
         raise FrozenError(f"frozen file version {fr.version} unsupported")
-    if recompile:
+    if recompile and fr.is_ensemble:
+        _recompile_ensemble(settings, fr, strategy_hash)
+    elif recompile:
         from trdl.dsl.strategy import load_rule
         from trdl.strategies import strategy_hash as shash_of
 
@@ -250,6 +270,36 @@ def load_frozen(settings: Settings, strategy_hash: str, *, recompile: bool = Tru
         if got != strategy_hash or cs.rule_body_hash != fr.rule_body_hash:
             raise FrozenError(f"frozen rule recompiles to strategy hash {got}, not {strategy_hash}")
     return fr
+
+
+def _load_ensemble_checked(settings: Settings, text: str, log: RunLog | None) -> Any:
+    """`load_ensemble` (members re-hashed: E602 on an edited member) + registration check."""
+    from trdl.dsl.ensemble import load_ensemble
+    from trdl.dsl.errors import RuleErrors
+
+    try:
+        le = load_ensemble(text, root=settings.project_root)
+    except RuleErrors as e:
+        raise FrozenError(f"ensemble does not load: {e}") from None
+    if log is not None:
+        reg = log.get_ensemble(le.ensemble_hash)
+        if reg is None or reg.canonical_text != le.canonical_text:
+            raise FrozenError(f"ensemble {le.ensemble_hash} is not registered (M7 §7a.2)")
+    return le
+
+
+def _recompile_ensemble(settings: Settings, fr: FrozenRule, strategy_hash: str) -> None:
+    from trdl.dsl.ensemble import ensemble_strategy_hash
+
+    le = _load_ensemble_checked(settings, fr.source, None)
+    got = ensemble_strategy_hash(le, fr.cfg())
+    if le.ensemble_hash != fr.rule_body_hash or got != strategy_hash:
+        raise FrozenError(f"frozen ensemble recompiles to strategy hash {got}, not {strategy_hash}")
+    live = {lm.member.id: lm.source for lm in le.members}
+    if live != dict(fr.member_sources or {}):
+        changed = sorted(k for k in set(live) | set(fr.member_sources or {})
+                         if live.get(k) != (fr.member_sources or {}).get(k))  # fmt: skip
+        raise FrozenError(f"ensemble member file(s) {changed} differ from the frozen sources")
 
 
 # --------------------------------------------------------------------------- freeze
@@ -285,6 +335,7 @@ def freeze(
     """Freeze `rule_path` + `overrides` as evaluated by research eval `eval_id` (module doc)."""
     from trdl.dsl.lexer import decode_source
     from trdl.dsl.strategy import load_rule
+    from trdl.eval.ensemble import is_ensemble_file
     from trdl.eval.trials import counted_trials
     from trdl.strategies import strategy_hash as shash_of
 
@@ -314,8 +365,30 @@ def freeze(
     cfg = engine_config_from_dict(rep["engine_config"])
     text = decode_source(Path(rule_path).read_bytes())
     ov = {str(k): str(v) for k, v in (overrides or {}).items()}
-    cs = load_rule(text, overrides=ov, allow_off_grid=allow_off_grid)
-    shash = shash_of(cs, cfg)  # type: ignore[arg-type]
+    ens_fields: dict[str, Any] = {}
+    if is_ensemble_file(Path(rule_path)):
+        from trdl.dsl.ensemble import ensemble_strategy_hash
+
+        if ov or allow_off_grid:
+            raise FreezeError("an ensemble's member params are fixed in its file (no overrides)")
+        try:
+            le = _load_ensemble_checked(settings, text, log)
+        except FrozenError as e:
+            raise FreezeError(str(e)) from None
+        shash = ensemble_strategy_hash(le, cfg)
+        cs: Any = SimpleNamespace(
+            rule_body_hash=le.ensemble_hash,
+            canonical_full=le.canonical_text,
+            display_name=f"ensemble {le.ensemble.name}",
+            params={},
+        )
+        ens_fields = {
+            "kind": ENSEMBLE_KIND,
+            "member_sources": {lm.member.id: lm.source for lm in le.members},
+        }
+    else:
+        cs = load_rule(text, overrides=ov, allow_off_grid=allow_off_grid)
+        shash = shash_of(cs, cfg)  # type: ignore[arg-type]
     if shash != row.strategy_hash:
         raise FreezeError(
             f"rule + params hash to {shash}, but eval {eval_id} evaluated {row.strategy_hash}"
@@ -345,6 +418,7 @@ def freeze(
         n_trials_raw_at_freeze=len(counted_trials(runs)),
         dsr_at_eval=_finite((rep.get("trials") or {}).get("dsr")),
         dsr_at_freeze=c3.dsr,
+        **ens_fields,
     )
     return fr, write_frozen(settings, fr)
 
@@ -401,6 +475,8 @@ def unlock(
     cv = _cv_of(settings, code_version)
     _require_clean(cv, "unlock", HoldoutError)
     log = runlog or RunLog.from_settings(settings)
+    if fr.is_ensemble:
+        _load_ensemble_checked(settings, fr.source, log)  # still registered
     return HoldoutLock(log, clock=clock, git_sha=lambda: cv.sha).unlock(
         strategy_hash, reason, fr.display_name
     )
@@ -587,7 +663,6 @@ def run_holdout(
 ) -> HoldoutResult:
     """The single holdout evaluation of a frozen, unlocked strategy (module doc). Writes the
     run dirs and run-log rows only; `write_holdout` writes the report + `evals` row."""
-    from trdl.eval import stats as st
     from trdl.eval.baselines import run_baselines
     from trdl.eval.runner import Evaluator
 
@@ -614,6 +689,9 @@ def run_holdout(
         raise FrozenError(f"research eval {fr.eval_id} of the frozen rule is missing")
     research = research_report(log, row)
     eval_id = eval_id or new_holdout_eval_id()
+    if fr.is_ensemble:
+        return _run_holdout_ensemble(settings, fr, ul, log, cv, research, seeds, criteria,
+                                     eval_id, say)  # fmt: skip
     ev = Evaluator(
         fr.source,
         settings,
@@ -646,22 +724,7 @@ def run_holdout(
         unlock=ul,
     )
     timings["holdout_baselines"] = time.perf_counter() - t1
-    m = main.metrics
-    sigma = None
-    if m.sharpe_daily is not None and m.skew is not None and m.kurt is not None and m.T >= 2:
-        try:
-            sigma = st.sharpe_se(m.sharpe_daily, m.T, m.skew, m.kurt) * math.sqrt(252)
-        except ValueError:
-            sigma = None
-    rs = base.distributions.get("random_select")
-    evidence = HoldoutEvidence(
-        cagr_h=m.cagr,
-        sharpe_h=m.sharpe,
-        sharpe_r=(research.get("metrics") or {}).get("sharpe"),
-        sigma_sr_h_ann=sigma,
-        random_select_pct=rs.sharpe_pct if rs else None,
-        random_select_k=rs.k if rs else None,
-    )
+    evidence = _evidence(main, base, research)
     return HoldoutResult(
         eval_id=eval_id,
         frozen=fr,
@@ -675,6 +738,67 @@ def run_holdout(
         code_git_sha=cv.sha,
         timings=timings,
     )
+
+
+def _evidence(main: Any, base: Any, research: Mapping[str, Any]) -> HoldoutEvidence:
+    from trdl.eval import stats as st
+
+    m = main.metrics
+    sigma = None
+    if m.sharpe_daily is not None and m.skew is not None and m.kurt is not None and m.T >= 2:
+        try:
+            sigma = st.sharpe_se(m.sharpe_daily, m.T, m.skew, m.kurt) * math.sqrt(252)
+        except ValueError:
+            sigma = None
+    rs = base.distributions.get("random_select")
+    return HoldoutEvidence(
+        cagr_h=m.cagr,
+        sharpe_h=m.sharpe,
+        sharpe_r=(research.get("metrics") or {}).get("sharpe"),
+        sigma_sr_h_ann=sigma,
+        random_select_pct=rs.sharpe_pct if rs else None,
+        random_select_k=rs.k if rs else None,
+    )
+
+
+def _run_holdout_ensemble(
+    settings: Settings,
+    fr: FrozenRule,
+    ul: HoldoutUnlock,
+    log: RunLog,
+    cv: CodeVersion,
+    research: Mapping[str, Any],
+    seeds: int,
+    criteria: HoldoutCriteria,
+    eval_id: str,
+    say: Callable[[str], None],
+) -> HoldoutResult:
+    """`run_holdout` for a frozen ensemble (module doc): the frozen ensemble text (never the
+    live `.trdl-ens` file; members verified equal to their frozen sources by `load_frozen`)."""
+    from trdl.eval.ensemble import EnsembleEvaluator, ensemble_baselines
+
+    ev = EnsembleEvaluator(
+        Path(f"frozen-{fr.strategy_hash[:12]}.trdl-ens"), settings, fr.cfg(), eval_id=eval_id,
+        runlog=log, cache=False, allow_holdout=True, code_version=lambda: cv, source=fr.source,
+    )  # fmt: skip
+    if ev.strategy_hash() != fr.strategy_hash:  # load_frozen checked it; belt and braces
+        raise HoldoutError("ensemble strategy hash differs from the frozen hash")
+    timings: dict[str, float] = {}
+    t0 = time.perf_counter()
+    say("holdout ensemble run …")
+    main = ev.run({}, "holdout", run_kind="holdout", unlock=ul)
+    timings["holdout_run"] = time.perf_counter() - t0
+    say(f"holdout baselines ({seeds} union random_select seeds) …")
+    t1 = time.perf_counter()
+    base = ensemble_baselines(ev, main, seeds=seeds, run_kind="holdout_baseline", unlock=ul,
+                              kinds=("random_select",))  # fmt: skip
+    timings["holdout_baselines"] = time.perf_counter() - t1
+    evidence = _evidence(main, base, research)
+    return HoldoutResult(
+        eval_id=eval_id, frozen=fr, unlock=ul, research_eval_id=fr.eval_id, research=research,
+        main=main, baselines=base, evidence=evidence, verdict=judge_holdout(evidence, criteria),
+        code_git_sha=cv.sha, timings=timings,
+    )  # fmt: skip
 
 
 def write_holdout(

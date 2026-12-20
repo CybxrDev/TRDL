@@ -59,11 +59,13 @@ from trdl.data.store import Store
 from trdl.engine import costs, fills
 from trdl.engine.delist_window import DelistClasses
 from trdl.engine.engine import (
+    CaHistory,
     M1PanelAdapter,
     Plan,
     SimInputs,
     engine_strategy,
     is_rebalance_session,
+    panel_context,
     rename_basis_ok,
     shortable,
     successor_map,
@@ -152,10 +154,7 @@ def _universe_panel(strategy: Any, inputs: SimInputs, plan: Plan) -> pl.DataFram
     frame = inputs.strategy_frame()
     if isinstance(strategy, M1PanelAdapter):
         strategy.bind(inputs.attrs)
-    ctx = PanelContext(
-        sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
-        first_signal_session=inputs.sessions[0],
-    )
+    ctx = panel_context(inputs, frame)  # same context as the engine (M7 §8 split history)
     with_state = getattr(strategy, "prepare_with_state", None) if plan.has_state_exit else None
     panel = with_state(frame, ctx) if with_state is not None else strategy.prepare(frame, ctx)
     return panel.select("sid", "session", "u").filter(pl.col("session") >= inputs.sessions[0])
@@ -255,14 +254,17 @@ def load_market(
     *,
     unlock: Any = None,
     benchmark: str = "SPY",
+    gate_hash: str | None = None,
 ) -> Market:
     """Stream the store's year chunks of [start, end] once (same chunks, warm-up and inputs as
     the engine) and keep only what the baselines read. Peak memory ≈ one chunk + the kept
-    numeric columns of universe sids."""
+    numeric columns of universe sids. `gate_hash`: the strategy hash the store's holdout read
+    check binds to (default: `strategy`'s own; an ensemble's union market passes the ensemble
+    strategy hash its unlock was issued for)."""
     strat = engine_strategy(strategy)
     plan = Plan.of(strat)
     warm = max(strat.warmup_sessions, cfg.warmup_sessions)
-    shash = strategy_hash(strat, cfg)  # type: ignore[arg-type]
+    shash = gate_hash or strategy_hash(strat, cfg)  # type: ignore[arg-type]
     cal = list(store.sessions())
     prev_of = {b: a for a, b in zip(cal, cal[1:], strict=False)}
     parts: list[pl.DataFrame] = []
@@ -274,10 +276,11 @@ def load_market(
     ever: set[str] = set()
     succ_of = successor_map(store.successors())
     prev_members = pl.DataFrame(schema={"sid": pl.Utf8, "session": pl.Date})
+    history = CaHistory(store, start, end, unlock, shash)
     for chunk in store.iter_chunks(
         start, end, warm, unlock, shash, min_factor=cfg.dividend_min_factor
     ):
-        inputs = SimInputs.from_chunk(chunk, cfg)
+        inputs = history.attach(SimInputs.from_chunk(chunk, cfg))
         own = list(inputs.sessions)
         sessions += own
         acts.append(chunk.actions.select("session", "sid", "kind", "value", "date"))

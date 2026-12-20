@@ -35,10 +35,19 @@ Invariants.
   `trades.csv` (all sleeve trades, `sleeve` column first, P&L in sleeve units),
   `sleeves.csv`, `weights.csv`, `rebalance_costs.csv`, `ensemble.trdl-ens` (canonical text).
   `results_hash = results_hash_of(trades.csv, equity.csv)`; deterministic.
-* **Random baselines** (`ensemble_baselines`): per member, the ordinary random-entry seeds
-  (same seed derivation as for the member alone, templates from its sleeve), combined seed by
-  seed with the ensemble's weights path and transfer-cost path. SPY / EW lines come from the
-  first member's market. Logged as `baseline` summary rows (never trials).
+* **Random baselines** (`ensemble_baselines`, D-070): one random portfolio per seed over the
+  UNION of all members' trades (each sleeve trade's signal session and hold, its size rescaled
+  by the sleeve's capital share), drawn from the union of the members' point-in-time universes
+  (`UnionUniverse`), seeds derived from the ensemble strategy hash. SPY / EW come from the same
+  union market. Logged as `baseline` (holdout: `holdout_baseline`) summary rows, never trials;
+  on the holdout the market read is gated by the ensemble's unlock and strategy hash.
+* **Verdict** (D-070, replaces §7a.2 "N/A (no params)"): C7 = OOS consistency, ≥ 3 of the
+  yearly folds 2020–2024 with net return > 0 (`oos_folds` on the R run's equity; every fold is
+  out of sample since nothing is selected); C8 = no member fragile in its own §8.3 stability
+  sweep (`member_stability`: reused from a verified research report of the member alone on
+  the same R, else swept here as ordinary counted `sweep` trials and labelled so).
+* **Holdout flow**: `eval.holdout_flow` freezes / unlocks / runs an ensemble by its
+  strategy hash; `EnsembleEvaluator(source=…)` runs the frozen ensemble text.
 """
 
 from __future__ import annotations
@@ -302,11 +311,14 @@ class EnsembleEvaluator:
         override_reason: str | None = None,
         code_version: Callable[[], CodeVersion] | None = None,
         root: Path | None = None,
+        source: str | None = None,
     ) -> None:
         from trdl.dsl.lexer import decode_source
 
         self.rule_path = Path(path)
-        self.source = decode_source(self.rule_path.read_bytes())
+        # `source` (ensemble verdict holdout flow): the frozen ensemble text; `path` is then only a
+        # label
+        self.source = source if source is not None else decode_source(self.rule_path.read_bytes())
         self.settings = settings
         self.cfg = cfg or EngineConfig()
         self.eval_id = eval_id
@@ -334,6 +346,10 @@ class EnsembleEvaluator:
                 override_reason=override_reason, code_version=code_version,
             )
             for lm in self.loaded.members
+        }  # fmt: skip
+        self._member_kw: dict[str, Any] = {
+            "cache": cache, "cache_dir": cache_dir, "override_reason": override_reason,
+            "code_version": code_version,
         }  # fmt: skip
         self.member_params = {lm.member.id: dict(lm.member.params) for lm in self.loaded.members}
 
@@ -671,31 +687,196 @@ def run_ensemble(
     )  # fmt: skip
 
 
-# --------------------------------------------------------------------------- verdict
+# --------------------------------------------------------------------------- verdict (D-070)
 
-NO_PARAMS_IDS = ("C7", "C8")
-NO_PARAMS = "N/A (no params)"
+DEFAULT_FOLD_YEARS = (2020, 2021, 2022, 2023, 2024)
+Fold = tuple[str, dt.date, dt.date]  # (name, start, end), both inclusive
 
 
-def no_params_verdict(v: Any) -> Any:
-    """§7a.2: an ensemble has no grid, so C7 (walk-forward selection) and C8 (stability) are
-    reported "N/A (no params)" (status `info`, never failing); the verdict is re-derived with
-    `verdict.judge`'s rule (any failing → REJECT, else any pending → PENDING, else PROMISING)."""
-    from trdl.eval.verdict import (
-        INFO,
-        PENDING,
-        PENDING_VERDICT,
-        PROMISING,
-        REJECT,
-        order_results,
+def yearly_folds(years: Sequence[int] = DEFAULT_FOLD_YEARS) -> tuple[Fold, ...]:
+    """D-070 C7 folds: one per calendar year (default 2020–2024)."""
+    return tuple((str(y), dt.date(y, 1, 1), dt.date(y, 12, 31)) for y in years)
+
+
+@dataclasses.dataclass(frozen=True)
+class FoldResult:
+    name: str
+    start: dt.date
+    end: dt.date
+    sessions: int
+    net_return: float | None  # None: no session of the fold in the run
+
+    @property
+    def positive(self) -> bool | None:
+        return None if self.net_return is None else self.net_return > 0.0
+
+
+def oos_folds(daily: Any, initial_cash: float, folds: Sequence[Fold]) -> tuple[FoldResult, ...]:
+    """Net return of each fold sliced from one run's equity (`daily`: session, equity): the
+    fold's last equity over the equity at the session before its first (or the initial cash).
+    An ensemble has fixed members and weights (no IS selection), so every fold is out of
+    sample; slicing the R run keeps the positions it carries across fold boundaries."""
+    sess = daily.get_column("session").to_list()
+    eq = daily.get_column("equity").to_list()
+    out = []
+    for name, lo, hi in folds:
+        idx = [i for i, d in enumerate(sess) if lo <= d <= hi]
+        if not idx:
+            out.append(FoldResult(name, lo, hi, 0, None))
+            continue
+        base = eq[idx[0] - 1] if idx[0] > 0 else float(initial_cash)
+        net = eq[idx[-1]] / base - 1.0 if base > 0 else None
+        out.append(FoldResult(name, sess[idx[0]], sess[idx[-1]], len(idx), _fin(net)))
+    return tuple(out)
+
+
+def c7_oos_consistency(folds: Sequence[FoldResult], min_positive: int = 3) -> Any:
+    """D-070 C7 for an ensemble: ≥ `min_positive` folds with net return > 0. Pass once that
+    many are positive; fail when even the missing folds could not reach it; else
+    insufficient (a fail too)."""
+    from trdl.eval.verdict import FAIL, INSUFFICIENT, PASS, CriterionResult
+
+    pos = sum(1 for f in folds if f.positive is True)
+    missing = [f.name for f in folds if f.positive is None]
+    if pos >= min_positive:
+        status = PASS
+    elif pos + len(missing) < min_positive:
+        status = FAIL
+    else:
+        status = INSUFFICIENT
+    cells = ", ".join(
+        f"{f.name} {'n/a' if f.net_return is None else f'{100 * f.net_return:+.2f}%'}"
+        for f in folds
     )
+    detail = "fixed members and weights: every fold is out of sample (D-070)"
+    if missing:
+        detail += f"; no sessions in fold(s) {', '.join(missing)}"
+    return CriterionResult(
+        "C7", "OOS consistency (ensemble folds)", status,
+        f"positive folds {pos}/{len(folds)} ({cells})",
+        f"≥ {min_positive} of {len(folds)} folds with net return > 0", detail,
+    )  # fmt: skip
 
-    res = tuple(
-        dataclasses.replace(r, status=INFO, value=NO_PARAMS, detail="pre-registered ensemble")
-        if r.id in NO_PARAMS_IDS
-        else r
-        for r in v.results
-    )
+
+@dataclasses.dataclass(frozen=True)
+class MemberStability:
+    """One member's own §8.3 stability assessment on R: `reused` from a verified research
+    report of the same member strategy hash and R, or `swept` here (its sweep points are
+    logged as counted `sweep` trials, `run_ids`)."""
+
+    id: str
+    strategy_hash: str
+    source: str  # reused | swept
+    eval_id: str | None
+    run_ids: tuple[str, ...]
+    applicable: bool
+    fragile: bool | None
+    reasons: tuple[str, ...]
+
+    def label(self) -> str:
+        what = ("no declared param range" if not self.applicable
+                else "n/a" if self.fragile is None
+                else "FRAGILE" if self.fragile else "not fragile")  # fmt: skip
+        how = (f"reused from eval {self.eval_id}" if self.source == "reused"
+               else f"swept here: {len(self.run_ids)} sweep run(s) logged as trials")  # fmt: skip
+        return f"{self.id}: {what} ({how})"
+
+
+def find_member_stability(
+    log: RunLog, strategy_hash: str, start: dt.date, end: dt.date
+) -> tuple[str, Mapping[str, Any]] | None:
+    """The latest research eval of `strategy_hash` on exactly `[start, end]` whose verified
+    `report.json` has a stability summary → (eval_id, summary)."""
+    from trdl.eval.holdout_flow import FrozenError, research_report
+
+    for row in reversed(log.list_evals()):
+        if row.eval_kind != "research" or row.strategy_hash != strategy_hash:
+            continue
+        try:
+            rep = research_report(log, row)
+        except FrozenError:
+            continue
+        r = rep.get("research") or {}
+        if (r.get("start"), r.get("end")) != (start.isoformat(), end.isoformat()):
+            continue
+        st = rep.get("stability")
+        if isinstance(st, dict) and isinstance(st.get("applicable"), bool):
+            return row.eval_id, st
+    return None
+
+
+def member_stability(
+    ev: EnsembleEvaluator,
+    research: tuple[dt.date, dt.date],
+    *,
+    workers: int = 1,
+    say: Callable[[str], None] | None = None,
+) -> tuple[MemberStability, ...]:
+    """D-070 C8 inputs: each member's own stability on R at its registered params (module
+    doc of `eval.stability`). Reused when a research report of the member alone (same
+    strategy hash = same rule, params and engine config) on the same R has one; otherwise the
+    member's neighbourhood is swept here as ordinary counted `sweep` trials (family: the
+    member's own display name)."""
+    from trdl.eval.stability import stability
+    from trdl.strategies import strategy_hash as strategy_hash_of
+
+    log = ev.runlog
+    out = []
+    for lm in ev.loaded.members:
+        mid = lm.member.id
+        params = ev.member_params[mid]
+        strat = ev.members[mid].load(params)
+        h = strategy_hash_of(strat, ev.cfg)
+        found = find_member_stability(log, h, research[0], research[1])
+        if found is not None:
+            eid, st = found
+            app = bool(st["applicable"])
+            frag = st.get("fragile") if app else None
+            out.append(MemberStability(mid, h, "reused", eid, (), app,
+                                       frag if isinstance(frag, bool) else None,
+                                       tuple(str(x) for x in st.get("reasons") or ())))  # fmt: skip
+            continue
+        if say:
+            say(f"member {mid}: no stability result for {h[:12]} on R, sweeping (logged trials)")
+        sev = Evaluator(lm.source, ev.settings, ev.cfg, ev.eval_id, log, **ev._member_kw)
+        before = {r.run_id for r in log.list_runs()}
+        res = stability(sev, params, period=research, workers=workers)
+        ids = tuple(r.run_id for r in log.list_runs()
+                    if r.run_id not in before and r.run_kind == "sweep")  # fmt: skip
+        out.append(MemberStability(mid, h, "swept", None, ids, res.applicable,
+                                   res.fragile if res.applicable else None,
+                                   tuple(res.assessment.reasons)))  # fmt: skip
+    return tuple(out)
+
+
+def c8_members(ms: Sequence[MemberStability]) -> Any:
+    """D-070 C8 for an ensemble: no member fragile in its own stability sweep. A member
+    without a declared param range cannot be assessed and fails, exactly as C8 for a rule."""
+    from trdl.eval.verdict import FAIL, INSUFFICIENT, PASS, CriterionResult
+
+    if not ms:
+        status = INSUFFICIENT
+    elif any(not m.applicable or m.fragile is True for m in ms):
+        status = FAIL
+    elif any(m.fragile is None for m in ms):
+        status = INSUFFICIENT
+    else:
+        status = PASS
+    reasons = "; ".join(f"{m.id}: {r}" for m in ms for r in m.reasons)
+    return CriterionResult(
+        "C8", "stability (members)", status, "; ".join(m.label() for m in ms),
+        "no member fragile in its own stability sweep (§8.3, D-070)", reasons,
+    )  # fmt: skip
+
+
+def ensemble_verdict(v: Any, *replacements: Any) -> Any:
+    """`v` with the criteria of the same id replaced (D-070: C7, C8), the verdict re-derived
+    with `verdict.judge`'s rule (any failing → REJECT, else any pending → PENDING, else
+    PROMISING)."""
+    from trdl.eval.verdict import PENDING, PENDING_VERDICT, PROMISING, REJECT, order_results
+
+    by_id = {r.id: r for r in replacements}
+    res = tuple(by_id.get(r.id, r) for r in v.results)
     if any(r.failing for r in res):
         out = REJECT
     elif any(r.status == PENDING for r in res):
@@ -708,11 +889,123 @@ def no_params_verdict(v: Any) -> Any:
 # --------------------------------------------------------------------------- baselines
 
 
-@dataclasses.dataclass(frozen=True)
-class _Seed:
-    equity: list[float]
-    trades: list[Any]
-    counters: Mapping[str, int]
+class UnionUniverse:
+    """Panel strategy whose `u` is the OR of every member's own point-in-time `u` (the
+    members' `prepare`, same frame and context): the ensemble's random-baseline market
+    (`load_market` reads only `sid, session, u`). Exit / sizing / portfolio specs are the first
+    member's (only `Plan.of` reads them there); never run through the engine."""
+
+    version = "1"
+
+    def __init__(self, name: str, members: Sequence[Any]) -> None:
+        from trdl.engine.engine import engine_strategy
+
+        self.name = f"union_universe_{name}"
+        self.members = [engine_strategy(m) for m in members]
+        self.rule_text = "\n".join(getattr(m, "rule_text", "") for m in self.members)
+        self.warmup_sessions = max(m.warmup_sessions for m in self.members)
+
+    @property
+    def params(self) -> Mapping[str, Any]:
+        return {}
+
+    def validate(self, cfg: EngineConfig) -> None:
+        for m in self.members:
+            m.validate(cfg)
+
+    def prepare(self, chunk: Any, ctx: Any) -> Any:
+        import polars as pl
+
+        from trdl.engine.engine import Plan
+
+        parts = []
+        for m in self.members:
+            fn = getattr(m, "prepare_with_state", None) if Plan.of(m).has_state_exit else None
+            p = (fn or m.prepare)(chunk, ctx)
+            parts.append(p.select("sid", "session", pl.col("u").fill_null(False)))
+        return (
+            pl.concat(parts)
+            .group_by(["sid", "session"])
+            .agg(pl.col("u").any())
+            .sort(["session", "sid"])
+        )
+
+    def state_exit(self, held: Any) -> Any:
+        return None
+
+    def exit_spec(self) -> Any:
+        return self.members[0].exit_spec()
+
+    def sizing_spec(self) -> Any:
+        return self.members[0].sizing_spec()
+
+    def portfolio_spec(self) -> Any:
+        return self.members[0].portfolio_spec()
+
+
+def union_market(ev: EnsembleEvaluator, main: EnsembleOutcome, unlock: Any = None) -> Any:
+    """The random-baseline `Market` over the union of the members' universes on the run's
+    period; the store's holdout check is bound to the ENSEMBLE strategy hash (its unlock)."""
+    from trdl.eval.baseline_sim import load_market
+    from trdl.eval.cache import PANEL_DATA_PREFIXES, FeatureKnobs, cached_panel_strategy
+    from trdl.eval.cache import data_fingerprint as _fp
+
+    store = ev._store(ev.cfg)
+    wrapped = []
+    for s in main.sleeves:
+        w = s.strategy
+        if s.evaluator._cache is not None:
+            w = cached_panel_strategy(
+                s.strategy, s.evaluator._cache, snapshot=_fp(store, PANEL_DATA_PREFIXES),
+                knobs=FeatureKnobs.of(s.cfg), stats=Counter(),
+            )  # fmt: skip
+        wrapped.append(w)
+    bench = main.sleeves[0].strategy.portfolio_spec().benchmark
+    return load_market(store, UnionUniverse(ev.name, wrapped), ev.cfg, main.period.start,
+                       main.period.end, unlock=unlock, benchmark=bench,
+                       gate_hash=main.strategy_hash)  # fmt: skip
+
+
+def union_templates(main: EnsembleOutcome) -> list[Any]:
+    """Trade templates of the union of all members' trades: each sleeve trade's signal
+    session and realised hold, its size fraction rescaled from the sleeve's equity to the
+    ensemble's (× the sleeve's capital share at the signal session, before any reset).
+    Ordered by (signal session, sleeve id order, sleeve template order)."""
+    from trdl.eval.baselines import TradeTemplate, trade_templates
+
+    comb = main.combination
+    assert comb is not None
+    sidx = {d: i for i, d in enumerate(comb.sessions)}
+    k_n = len(main.sleeves)
+    keyed = []
+    for k, s in enumerate(main.sleeves):
+        for j, t in enumerate(trade_templates(s.trades, _sleeve_daily(s))):
+            i = sidx[t.signal_session]
+            tot = math.fsum(comb.capital[q][i] for q in range(k_n))
+            share = comb.capital[k][i] / tot if tot > 0 else 0.0
+            keyed.append(((t.signal_session, k, j),
+                          TradeTemplate(t.signal_session, t.hold, t.frac * share)))  # fmt: skip
+    keyed.sort(key=lambda x: x[0])
+    return [t for _, t in keyed]
+
+
+def union_rules(main: EnsembleOutcome) -> Any:
+    """Matched (signal-mode) random-portfolio rules for the union: one direction (members must
+    agree), the largest member `max_position`, gross capped at the largest member cap (none if
+    any member has none)."""
+    from trdl.eval.baseline_sim import SimRules
+
+    pfs = [s.strategy.portfolio_spec() for s in main.sleeves]
+    dirs = {pf.direction for pf in pfs}
+    if len(dirs) != 1 or not dirs <= {"long", "short"}:
+        raise ValueError(f"ensemble random baselines need members of one direction, got {dirs}")
+    base = SimRules.of(pfs[0], rebalance=False, matched=True)
+    gross = [pf.max_gross for pf in pfs]
+    return dataclasses.replace(
+        base,
+        max_position=max(float(pf.max_position or 1.0) for pf in pfs),
+        max_gross=None if any(g is None for g in gross) else max(gross),  # type: ignore[type-var]
+    )
 
 
 def ensemble_baselines(
@@ -723,98 +1016,58 @@ def ensemble_baselines(
     run_kind: str = "baseline",
     log: bool = True,
     unlock: Any = None,
+    kinds: Sequence[str] | None = None,
 ) -> Any:
-    """Random-entry baselines of an ensemble run (module doc) → `BaselineReport`."""
-    from trdl.eval.baseline_sim import SimRules, load_market
+    """Random-entry baselines of an ensemble run (D-070) → `BaselineReport`: ONE random
+    portfolio per seed over the union of all members' trades (`union_templates`, matched
+    signal mode for every kind) drawn from the union of the members' universes
+    (`union_market`), simulated at the ensemble's capital with the ensemble's seeds
+    (`seed_of(ensemble strategy hash, …)`). SPY / EW lines come from the same union market.
+    The random portfolio pays no sleeve transfer costs (conservative for the ensemble)."""
     from trdl.eval.baselines import (
         BAND_KIND,
         RANDOM_KINDS,
         BaselineReport,
         SeedBand,
         _log,
-        _rebalance_fraction,
         distribution,
         ew_index,
         period_key,
         run_random,
         spy_buy_and_hold,
-        trade_templates,
     )
-    from trdl.eval.cache import PANEL_DATA_PREFIXES, FeatureKnobs, cached_panel_strategy
-    from trdl.eval.cache import data_fingerprint as _fp
-    from trdl.strategies import strategy_hash as strategy_hash_of
 
     assert main.combination is not None
     t0 = time.perf_counter()
     spec = main.period
-    comb = main.combination
-    ens = ev.loaded.ensemble
     e0 = float(ev.cfg.initial_cash)
-    per_kind: dict[str, list[list[list[float]]]] = {k: [] for k in RANDOM_KINDS}
-    n_seed_trades: dict[str, list[int]] = {k: [0] * seeds for k in RANDOM_KINDS}
-    counters: dict[str, Counter[str]] = {k: Counter() for k in RANDOM_KINDS}
-    modes: dict[str, str] = {}
-    first_market = None
-    t_market = 0.0
-    for s in main.sleeves:
-        mev = s.evaluator
-        store = mev._store(s.cfg)
-        wrapped = s.strategy
-        if mev._cache is not None:
-            wrapped = cached_panel_strategy(
-                s.strategy, mev._cache, snapshot=_fp(store, PANEL_DATA_PREFIXES),
-                knobs=FeatureKnobs.of(s.cfg), stats=Counter(),
-            )  # fmt: skip
-        pf = s.strategy.portfolio_spec()
-        tm = time.perf_counter()
-        mk = load_market(store, wrapped, s.cfg, spec.start, spec.end, unlock=unlock,
-                         benchmark=pf.benchmark)  # fmt: skip
-        t_market += time.perf_counter() - tm
-        if list(mk.sessions) != list(comb.sessions):
-            raise ValueError(f"baseline market sessions of sleeve {s.id} differ from its run")
-        if first_market is None:
-            first_market = mk
-        sh = strategy_hash_of(s.strategy, s.cfg)
-        daily = _sleeve_daily(s)
-        templates = trade_templates(s.trades, daily)
-        frac = _rebalance_fraction(s.strategy) if pf.rebalance != "daily" else None
-        for kind in RANDOM_KINDS:
-            rebalance = kind == "random_select" and pf.rebalance != "daily"
-            modes.setdefault(kind, "rebalance" if rebalance else "signal")
-            rules = SimRules.of(pf, rebalance=rebalance, matched=not rebalance)
-            res = run_random(mk, kind, templates, rules, s.cfg, strategy_hash=sh, seeds=seeds,
-                             rebalance_frac=frac)  # fmt: skip
-            per_kind[kind].append([sleeve_returns(r.equity, s.cfg.initial_cash) for _, r in res])
-            for i, (_, r) in enumerate(res):
-                counters[kind].update(r.counters)
-                n_seed_trades[kind][i] += len(r.trades)
-        del mk
-    assert first_market is not None
+    mk = union_market(ev, main, unlock)
+    t_market = time.perf_counter() - t0
+    if list(mk.sessions) != list(main.combination.sessions):
+        raise ValueError("union baseline market sessions differ from the ensemble run")
+    templates = union_templates(main)
+    rules = union_rules(main)
+    strat_tr = em.total_return(main.daily["equity"].to_list(), e0)
     dists = {}
     band = None
-    strat_tr = em.total_return(main.daily["equity"].to_list(), e0)
-    for kind in RANDOM_KINDS:
+    for kind in kinds or RANDOM_KINDS:
         t1 = time.perf_counter()
-        curves = [
-            _Seed(list(replay(comb, [per_kind[kind][k][i] for k in range(len(main.sleeves))],
-                              e0, ens.rebalance).equity), [None] * n_seed_trades[kind][i], {})
-            for i in range(seeds)
-        ]  # fmt: skip
+        res = run_random(mk, kind, templates, rules, ev.cfg, strategy_hash=main.strategy_hash,
+                         seeds=seeds)  # fmt: skip
         if kind == BAND_KIND:
-            band = SeedBand.of(first_market.sessions, [c.equity for c in curves])
-        d = distribution(kind, curves, e0, main.metrics.sharpe, strat_tr, len(main.trades),
-                         time.perf_counter() - t1, mode=modes.get(kind, "signal"))  # fmt: skip
-        dists[kind] = dataclasses.replace(d, counters=dict(counters[kind]))
-    cfg0 = main.sleeves[0].cfg
-    spy = spy_buy_and_hold(first_market, dataclasses.replace(cfg0, initial_cash=e0))
-    ew_g, ew_n = ew_index(first_market, dataclasses.replace(cfg0, initial_cash=e0))
+            band = SeedBand.of(mk.sessions, [r.equity for _, r in res])
+        dists[kind] = distribution(kind, [r for _, r in res], e0, main.metrics.sharpe, strat_tr,
+                                   len(main.trades), time.perf_counter() - t1,
+                                   mode="signal")  # fmt: skip
+    spy = spy_buy_and_hold(mk, ev.cfg)
+    ew_g, ew_n = ew_index(mk, ev.cfg)
     report = BaselineReport(
         period=period_key(spec.start, spec.end), strategy_hash=main.strategy_hash,
         distributions=dists, spy=spy, ew_gross=ew_g, ew_net=ew_n,
         market_seconds=t_market, seconds=time.perf_counter() - t0, band=band,
     )  # fmt: skip
     if log:
-        ids = _log(ev, spec, report, ev.load({}), run_kind, list(first_market.sessions))
+        ids = _log(ev, spec, report, ev.load({}), run_kind, list(mk.sessions))
         report = dataclasses.replace(report, run_ids=tuple(ids))
     return report
 
@@ -834,23 +1087,36 @@ def _sleeve_daily(s: SleeveRun) -> Any:
 
 
 __all__ = [
+    "DEFAULT_FOLD_YEARS",
     "DEFAULT_TRANSFER_BPS",
     "ENSEMBLE_SUFFIX",
     "Combination",
     "EnsembleEvaluator",
     "EnsembleInfo",
     "EnsembleOutcome",
+    "FoldResult",
+    "MemberStability",
+    "UnionUniverse",
+    "c7_oos_consistency",
+    "c8_members",
     "combine",
     "ensemble_baselines",
+    "ensemble_verdict",
     "equal_weights",
+    "find_member_stability",
     "initial_weights",
-    "no_params_verdict",
     "inverse_vol_weights",
     "is_ensemble_file",
+    "member_stability",
+    "oos_folds",
     "realised_cost_bps",
     "rebalance_due",
     "replay",
     "run_ensemble",
     "sleeve_returns",
     "target_weights_fn",
+    "union_market",
+    "union_rules",
+    "union_templates",
+    "yearly_folds",
 ]
