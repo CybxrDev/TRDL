@@ -1,0 +1,7 @@
+name: ens_x_etf_lowcost
+members:
+  p09 = "rules/search2/P09.trdl" hash "30fe24db4394d0f324c078f16ca6f97e0144a4ceed2ad5f75b3ee61d2606dd9a" params (k = 3, lb = 126)
+  p10 = "rules/search2/P10.trdl" hash "a0b025b13e3c1c38dca5ccc1d47380ca4759e44475f1dcfdba8c3dea3cce78c8" params (k = 3)
+  p11 = "rules/search2/P11.trdl" hash "f0309e6e59403f692c1293f6c35e4b2afe34878bb5a830bb52ed51df6dc992d2" params (k = 2)
+weights: inverse_vol using 63
+rebalance: monthly

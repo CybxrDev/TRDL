@@ -1,0 +1,23 @@
+name: p13_overnight_ls
+direction: long_short
+params:
+  n = 40 range 30..50 step 10
+universe: price > 10 and median_dollar_volume(20) > 25M and close * shares_outstanding(adjusted=true) > 2B
+entry:
+  when: true
+  rank: xs_zscore(sma(gap, 252), by=sic2) desc top n
+entry_short:
+  when: true
+  rank: xs_zscore(sma(gap, 252), by=sic2) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  max_short_positions: n
+  rebalance: monthly
+  hold_rank: 80
+  hold_rank_short: 80
+  max_per_sector: 6
+  hedge: SPY
+  execution: next_close

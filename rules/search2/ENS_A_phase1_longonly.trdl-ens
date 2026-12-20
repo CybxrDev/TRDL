@@ -1,0 +1,20 @@
+name: ens_a_phase1_longonly_equal
+members:
+  h01 = "rules/search/H01.trdl" hash "6374317b9a7a463d6a77bb5c41b85a49728464364aa783a76abd0b647d8d9f9e" params (thr = 4%, hold = 40d)
+  h02 = "rules/search/H02.trdl" hash "98d7f585f4062be63907609701c0406b504d055f295f5aaab5b7ac711043c451" params (win = 10d, hold = 60d)
+  h03 = "rules/search/H03.trdl" hash "60e0cc7963a09acfc47e49ef9d5a62de3d46dca4e6969a55c38231f3128bf1cd" params (n = 20)
+  h04 = "rules/search/H04.trdl" hash "d159ef27418c24c92465caa85117909fa6d0a7b9a03d77d32842d28bca24809f" params (n = 30, hr = 60)
+  h05 = "rules/search/H05.trdl" hash "4199869145bb274996f1a0d29c916f8ca4fee188b3884ece1fed555c287286a5" params (n = 40)
+  h06 = "rules/search/H06.trdl" hash "ca095bd45f5740c55d9257ae0dbcfaefddb64f02cdcd6a0af38acb82dc4afe3a" params (n = 40)
+  h07 = "rules/search/H07.trdl" hash "7af4311decbaf1c6af8e3f0ad2441c800e998ca41860f165b63fbd5e24048f0c" params (n = 40)
+  h08 = "rules/search/H08.trdl" hash "58e666b7cacf58757997be24e7a4f4e4e2b70f1fe9f4217b191605615313e8da" params (n = 40)
+  h09 = "rules/search/H09.trdl" hash "ecf958f8e1eef0e89eb2ce92c78e495868ed2c48d4237d98c6bdde3da647c09e" params (n = 50, win = 252)
+  h11 = "rules/search/H11.trdl" hash "e1987a49b96ab431b000207250aa0c821b25e145f7db7a3df43c4802df7e48bf" params (lo = 56)
+  h12 = "rules/search/H12.trdl" hash "766b481cdeab629a961c2c3b1a01d69ccda22b496edb166986376d35a6db9903" params (n = 30)
+  h13 = "rules/search/H13.trdl" hash "98bd5e190eaa5f6cdbd2d83aebbb87823d8520450ff2ffb2771436b330be713c" params (n = 30)
+  h14 = "rules/search/H14.trdl" hash "5019d3e199606fc45577a89da7ec0d07bcfec4ade8f6599def45b13bead6f96c" params (n = 30)
+  h16 = "rules/search/H16.trdl" hash "c90c02bc9e38ccd84998da0b55c682b89a93b8374367503fcfb22a12636c5046" params (m = 3, hold = 20d)
+  h18 = "rules/search/H18.trdl" hash "a123d41b24f4876fa4011cebe595503615250e71a66db3657b8fccc8279fe1f4" params (n = 40)
+  h19 = "rules/search/H19.trdl" hash "7b7bef91bb8a1b01abd5f5565eb6f759460473f68ea84df681965b79af59c425" params (thr = 1%, hold = 50d)
+weights: equal
+rebalance: monthly

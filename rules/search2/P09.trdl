@@ -1,0 +1,22 @@
+name: p09_sector_etf_mom_ls
+direction: long_short
+params:
+  k  = 3   range 2..4 step 1
+  lb = 126 range 126..252 step 126
+universe:
+  types: ETF
+  tickers: XLB, XLE, XLF, XLI, XLK, XLP, XLRE, XLU, XLV, XLY
+  where: true
+entry:
+  when: true
+  rank: return(lb) desc top k
+entry_short:
+  when: true
+  rank: return(lb) asc top k
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: k
+  rebalance: monthly
+  hedge: SPY

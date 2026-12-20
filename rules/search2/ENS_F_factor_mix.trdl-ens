@@ -1,0 +1,9 @@
+name: ens_f_factor_ls_mix
+members:
+  p01 = "rules/search2/P01.trdl" hash "4b7f885302dfb0e719ad8097c1ac164c579ee6e56c6197cd12c77d76527e261a" params (n = 40)
+  p02 = "rules/search2/P02.trdl" hash "ad1023325d4b12ac9e23d456d367c813ad380a6170afe97715534a4381c30f65" params (n = 40)
+  p03 = "rules/search2/P03.trdl" hash "e2581199a5e95e6f9ce0b9154a65f5775619018b1fc1042a86afcd3258bc50a2" params (n = 40)
+  p04 = "rules/search2/P04.trdl" hash "3f0e10bbec5d3ff06eb32a54f8c3ea2eba3e75d6f4d7d450de38c81b5dcfba43" params (n = 40)
+  p05 = "rules/search2/P05.trdl" hash "cb2d9f9a3528d0d5ec5efde5c1f6b1f0d9ac7b38d557ae10753cf330a5421b8e" params (n = 40)
+weights: inverse_vol using 63
+rebalance: monthly

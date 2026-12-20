@@ -1,0 +1,15 @@
+name: p11_turn_of_month_close
+params:
+  k = 2 range 1..3 step 1
+universe:
+  types: ETF
+  tickers: SPY, QQQ, IWM, DIA
+  where: true
+entry: days_to_month_end == 2
+exit:
+  when: session_of_month >= k and session_of_month < 15
+  max_hold: 8d
+size: 25% of equity
+portfolio:
+  max_positions: 4
+  execution: next_close

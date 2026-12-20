@@ -1,0 +1,22 @@
+name: p10_cross_asset_mom_ls
+direction: long_short
+params:
+  k = 3 range 2..4 step 1
+universe:
+  types: ETF, ETV
+  tickers: SPY, IWM, EFA, EEM, VNQ, TLT, IEF, LQD, HYG, GLD
+  where: true
+entry:
+  when: true
+  rank: (1 + return(252)) / (1 + return(21)) desc top k
+entry_short:
+  when: true
+  rank: (1 + return(252)) / (1 + return(21)) asc top k
+exit:
+  stop: 25%
+size: weight by 1 / volatility(63)
+portfolio:
+  max_positions: k
+  rebalance: monthly
+  reweight: yes
+  vol_target: 5% using 63

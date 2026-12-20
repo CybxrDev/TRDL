@@ -1,0 +1,10 @@
+name: ens_all_phase2_one_sleeve_per_idea
+members:
+  p06 = "rules/search2/P06.trdl" hash "489dd076912cfc6e4c9430a1966610ee74f673386d6c51bf510553e6b83950bd" params (n = 40)
+  p09 = "rules/search2/P09.trdl" hash "30fe24db4394d0f324c078f16ca6f97e0144a4ceed2ad5f75b3ee61d2606dd9a" params (k = 3, lb = 126)
+  p10 = "rules/search2/P10.trdl" hash "a0b025b13e3c1c38dca5ccc1d47380ca4759e44475f1dcfdba8c3dea3cce78c8" params (k = 3)
+  p11 = "rules/search2/P11.trdl" hash "f0309e6e59403f692c1293f6c35e4b2afe34878bb5a830bb52ed51df6dc992d2" params (k = 2)
+  p12 = "rules/search2/P12.trdl" hash "93124d0c15757b4f0d14e945d123220309d6b4b5ee2a28e848076cead9841929" params (lo = 58)
+  p13 = "rules/search2/P13.trdl" hash "b0323586cacdb5d6636384853b6a642000045efd78842f23a3e1f4916196c13a" params (n = 40)
+weights: inverse_vol using 63
+rebalance: monthly

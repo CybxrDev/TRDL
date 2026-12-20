@@ -1,0 +1,14 @@
+name: p12_ea_premium_close_hedged
+params:
+  lo = 58 range 56..60 step 2
+universe: price > 10 and median_dollar_volume(20) > 50M
+entry: days_since_filed("8-K", items=["2.02"], max=120) >= lo and days_since_filed("8-K", items=["2.02"], max=120) <= lo + 3
+  rank by median_dollar_volume(20) desc
+exit:
+  when: filed("8-K", within=1d, items=["2.02"])
+  max_hold: 12d
+size: 5% of equity
+portfolio:
+  max_positions: 20
+  execution: next_close
+  hedge: SPY
