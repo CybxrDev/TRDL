@@ -1,0 +1,18 @@
+# gp_full_value.trdl — G11 (M7 §10): gross profitability (GrossProfit, else revenue − cost of
+# revenue from the same filing) plus diluted-EPS earnings yield, both winsorized and z-scored
+# within 2-digit SIC industries
+name: gp_full_value
+params:
+  n = 30 range 20..40 step 10
+universe:
+  where: price > 5 and median_dollar_volume(20) > 20M
+entry:
+  when: balance("total_assets") > 0 and eps() > 0
+  rank: xs_zscore(winsorize(fundamental("gross_profit_full") / balance("total_assets"), 0.05, by=sic2), by=sic2) + xs_zscore(winsorize(eps() / close, 0.05, by=sic2), by=sic2) desc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60

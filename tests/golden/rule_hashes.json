@@ -54,6 +54,53 @@
     "sma-dip": "06cad0a6d0009d750691f27a678aff3406cba48968e200e9f4202f2e7b62b376"
   },
   "captured_at_sha": "3e8ab7308068361f7197775563d53191e98b8330",
+  "m7_examples": {
+    "rules/examples/m7/gp_full_value.trdl": {
+      "rule_body_hash": "857dc988660154ad8365a6f3e05ad814fe0b3d985f27d7add1cf35eaa2d5bf55",
+      "strategy_hash": "ce44ec09eacace7b0b3ec239cdf413265a5ff6af85314b00d99cef4ce67ade21"
+    },
+    "rules/examples/m7/industry_reversal.trdl": {
+      "rule_body_hash": "a579b6eaf17a93256f1b1f799fcdd9dc4d990a89f50f281a0f72d070ad9b4b4b",
+      "strategy_hash": "e2c59af501bb529a46af7e7e78b9378a51650472d077ac3fa08b7940e2d451d5"
+    },
+    "rules/examples/m7/lowvol_hedged.trdl": {
+      "rule_body_hash": "ee461c15438c5c50c97efb856735068f6c050c1dfb8db64e1ea4bcc9ca20099f",
+      "strategy_hash": "70137529603e07966fa1a17c122201a4407778634331e37d732addad2fb7ebf9"
+    },
+    "rules/examples/m7/momentum_ls.trdl": {
+      "rule_body_hash": "5e3f3eeb28d664429e56c0eb564a45944a35bbf97c67e8e86af22c95a3adcfc7",
+      "strategy_hash": "e44e0bc8c49ed4c195ea6ec0118a4262092b02198272a98460fb37eae974121f"
+    },
+    "rules/examples/m7/momentum_voltarget.trdl": {
+      "rule_body_hash": "59ccbd2ccc00e8eab67b987b72b9289f3d68a167da084b40e29695eb6e1c3f3f",
+      "strategy_hash": "c0c9a156797f933251b201939a97cf27e55bb49fe3353c9d5b670b134705a887"
+    },
+    "rules/examples/m7/net_issuance_adj.trdl": {
+      "rule_body_hash": "ef164aef22ddf0a68668374772d10d7593000926e4007035db0a1c6c090bdd1e",
+      "strategy_hash": "2dd9c85847f651b98207fd1861375ffb0e84b58849e7d51ef57102c1f2c15125"
+    },
+    "rules/examples/m7/overnight_hold.trdl": {
+      "rule_body_hash": "111cd4cb82669e02b2d71760f2ceb5bc0efeee1e9b736f7ec0c448f95f790ea1",
+      "strategy_hash": "94ec940c5e40f6be9007e68c67c7ec29c4667230c47fb1d8c1489e74505b3b7c"
+    },
+    "rules/examples/m7/passers_demo.trdl-ens": {
+      "ensemble_hash": "206a3803035f82259ed3bae4a6cc5ab5d36cdd37dc415fcc92e62368f423a7e4",
+      "strategy_hash": "91e5e16a087a1b1fb2e978d5afa50685ecd3d5cdf8cf475000be53fea3b3fdb8"
+    },
+    "rules/examples/m7/seasonality_month.trdl": {
+      "rule_body_hash": "d7093dd8fcca7ca712936e0543f743286db74d4f489483785f23fb1307f7db69",
+      "strategy_hash": "e775c152385d22fffbfe16319da181b3b7712c10fa7474bfc5b806e2fc84dbdc"
+    },
+    "rules/examples/m7/tom_next_close.trdl": {
+      "rule_body_hash": "a5c86e0c2d67544a2921269fc99e8763a493ffa50701c08da7b6224230437f39",
+      "strategy_hash": "4893b16958f549d8e689707b53dd04411d5cae3ab0cba562b08cdd50b787714f"
+    },
+    "rules/examples/m7/value_capweight.trdl": {
+      "rule_body_hash": "d5c7e8d18ee13e10c8d96f3c270a5460d5eb7e6a524578cd8355c4990c1104cd",
+      "strategy_hash": "3e9e795b949bcf79cda459fb4303e09cc0298194c9d42f91a118ff9594403fbe"
+    }
+  },
+  "m7_examples_captured_at_sha": "32a34e33b90acbc501260d80413deded4ca1b674",
   "note": "pre-M7 golden hashes (T-HASH-M7); default params, default EngineConfig",
   "rules": {
     "rules/examples/event_8k_stub.trdl": {

@@ -1,0 +1,17 @@
+# net_issuance_adj.trdl — G8 (M7 §8): net share issuance over a year from split-adjusted share
+# counts (both ends restated to t's units); buy the strongest net repurchasers
+name: net_issuance_adj
+params:
+  n = 30 range 20..40 step 10
+universe:
+  where: price > 5 and median_dollar_volume(20) > 20M
+entry:
+  when: shares_outstanding(adjusted=true) > 0 and shares_outstanding(years_ago=1, adjusted=true) > 0
+  rank: shares_outstanding(adjusted=true) / shares_outstanding(years_ago=1, adjusted=true) - 1 asc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60

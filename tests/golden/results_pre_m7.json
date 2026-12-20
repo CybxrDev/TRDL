@@ -1,0 +1,22 @@
+{
+  "captured_at_sha": "3e8ab7308068361f7197775563d53191e98b8330",
+  "note": "T-EQ-M7: results_hash of every pre-M7 example on tests/test_m7_e2e.py::eq_market, daily and minute fill models, computed by equivalence_hashes() on the pre-M7 tree (git archive 3e8ab730 src tests rules + this test module); the current tree reproduces every value",
+  "results": {
+    "event_8k_stub/daily": "5edadb3aab56957723a70fb7f90aabc3fa2adb9d94906069364595dab738072c",
+    "event_8k_stub/minute": "746a2f0901970ab86eb27e3ff683d9d18cf9477a1b62af55c4545feb81086118",
+    "gap_down_reversal/daily": "1c1498b3a74566c5e98c7ad2bfefc66e1660dd163ba585c1b29658881ef063b2",
+    "gap_down_reversal/minute": "a52bd2ee9c3d88aa607f6e377bb773b5efede5b61a340f00914d1d3e37b869c2",
+    "insider_cluster/daily": "bc6497eb05ef343f35dcb92d63321c9a2d6410aefa2d5917aab6fc850b1ce69a",
+    "insider_cluster/minute": "27dada20e1c07f2987d89603febb1bec7a99b1b96606be3725fe0566fd873e9d",
+    "momentum_12_1/daily": "a4e32ce5899cd2646171f772c794e4a9e3db2aa3c954c965c1fef8b61259b7d3",
+    "momentum_12_1/minute": "f9f6c7677ad2abbf53904408c6c6fd6da1887bc9c4c001d2f01dbed05334eda3",
+    "pead_8k/daily": "4ba271187c20286f2420cfaa2217b7eccf0783cf5e91f7760397ba943a861b3f",
+    "pead_8k/minute": "02410e021e8ff8a5f77912abb3759e4aaf6d52044d8484756793ba9a81df74b1",
+    "rsi2_meanrev/daily": "838060d3f5a56aff691eb6ce59208e0aa049079e51a8fea7e703ed20ea76b597",
+    "rsi2_meanrev/minute": "e34ad54def3dce9c1cb22a0ea8263ee5ae43271904fd6105e3e98d9d008c5b2e",
+    "short_overextended/daily": "a324858eb2427a63b39418e4c7bc1d7f032db44b69bd1811410daa740119ca2e",
+    "short_overextended/minute": "830c3f13c89bb79ef08dd308950f9f6438fb6580acc12f91c94a4997220dcd8c",
+    "sma_dip/daily": "728f076eb08b755a313d5ab356587c30867128ee7d17c0ae4b6230a88df3327f",
+    "sma_dip/minute": "52db46c25f32a008e0feeb5fdeaf8f3da3920e99cdf5fa6557253755ece3b985"
+  }
+}

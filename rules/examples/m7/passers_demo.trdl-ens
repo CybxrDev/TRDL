@@ -1,0 +1,9 @@
+# passers_demo.trdl-ens — G7 (M7 §7a): a pre-registered two-member ensemble (one trial when
+# registered); fixed members, params on their grids, equal sleeve weights, monthly reset.
+# Editing a member file changes its rule_body_hash and the run aborts (E602).
+name: passers_demo
+members:
+  ind_rev = "rules/examples/m7/industry_reversal.trdl" hash "a579b6eaf17a93256f1b1f799fcdd9dc4d990a89f50f281a0f72d070ad9b4b4b" params (n = 20)
+  mom_vt = "rules/examples/m7/momentum_voltarget.trdl" hash "59ccbd2ccc00e8eab67b987b72b9289f3d68a167da084b40e29695eb6e1c3f3f" params (n = 20)
+weights: equal
+rebalance: monthly

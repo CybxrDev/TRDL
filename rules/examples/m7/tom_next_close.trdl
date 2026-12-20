@@ -1,0 +1,15 @@
+# tom_next_close.trdl — G6 (M7 §7): turn-of-the-month in index ETFs; the decision at the close
+# of t fills at the official close of t+1 (entries and exits)
+name: tom_next_close
+universe:
+  types: ETF
+  tickers: SPY, QQQ, IWM, DIA
+  where: true
+entry: days_to_month_end == 2
+exit:
+  when: session_of_month >= 3
+  max_hold: 8d
+size: 25% of equity
+portfolio:
+  max_positions: 4
+  execution: next_close

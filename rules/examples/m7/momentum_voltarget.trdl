@@ -1,0 +1,19 @@
+# momentum_voltarget.trdl — G5 (M7 §6): 12-1 momentum, inverse-volatility weights, portfolio
+# volatility scaled to 12 % a year from past book returns only
+name: momentum_voltarget
+params:
+  n = 20 range 10..30 step 10
+universe:
+  where: price > 5 and avg_dollar_volume(20) > 20M
+entry:
+  when: true
+  rank: return(252) - return(21) desc top n
+exit:
+  stop: 20%
+size: weight by 1 / volatility(63)
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 40
+  reweight: yes
+  vol_target: 12% using 63

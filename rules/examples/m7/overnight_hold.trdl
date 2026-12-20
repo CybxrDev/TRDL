@@ -1,0 +1,15 @@
+# overnight_hold.trdl — G6 (M7 §7.2): pure overnight hold in index ETFs above their 200-day
+# average: enter at the close of t+1, exit signal at that close (max_hold 0d), out at the open
+name: overnight_hold
+universe:
+  types: ETF
+  tickers: SPY, QQQ, IWM, DIA
+  where: true
+entry: close > sma(close, 200)
+exit:
+  max_hold: 0d
+size: 25% of equity
+portfolio:
+  max_positions: 4
+  execution: next_close
+  exit_execution: next_open

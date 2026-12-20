@@ -1,0 +1,26 @@
+# momentum_ls.trdl — G2 (M7 §3): 12-1 momentum factor book, long winners / short losers in one
+# rule; the score is winsorized and z-scored within 2-digit SIC industries (L4 + G1).
+# The legs' `when` filters are disjoint on purpose: a sid that is a candidate on both legs is
+# dropped from both (side_conflict, M7 §3.2).
+name: momentum_ls
+direction: long_short
+params:
+  n = 20 range 10..30 step 10
+universe:
+  where: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: return(252) - return(21) > 0
+  rank: xs_zscore(winsorize(return(252) - return(21), 0.05, by=sic2), by=sic2) desc top n
+entry_short:
+  when: return(252) - return(21) < 0
+  rank: xs_zscore(winsorize(return(252) - return(21), 0.05, by=sic2), by=sic2) asc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  max_short_positions: n
+  rebalance: monthly
+  hold_rank: 40
+  hold_rank_short: 40
+  max_per_sector: 4

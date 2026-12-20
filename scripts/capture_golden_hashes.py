@@ -20,6 +20,10 @@ hash change; a changed hash is a bug (or a recorded decision).
   §7 amendment table (old hash = the golden §2 hash, new hash = the amended text's) and ADDS
   the amended files to ``rule_hashes.json`` with an ``amendments`` history entry. It never
   changes an existing entry (it refuses instead): the §2 texts and hashes stay as history.
+* ``--capture-m7-examples`` ADDS ``m7_examples`` to ``rule_hashes.json``: every
+  ``rules/examples/m7/*.trdl`` (``rule_body_hash``, ``strategy_hash``) and ``*.trdl-ens``
+  (``ensemble_hash``, ``strategy_hash``) at default params / ``EngineConfig()``, with the git
+  sha. It refuses to change an existing entry (an edited example is a new file name).
 """
 
 from __future__ import annotations
@@ -476,6 +480,37 @@ def capture_amendments() -> None:
     print(f"wrote {OUT.relative_to(ROOT)}: {len(history)} amendments")
 
 
+def capture_m7_examples() -> None:
+    """Add the M7 example hashes to `rule_hashes.json` (append-only; see the module doc)."""
+    from trdl.config import EngineConfig
+    from trdl.dsl.ensemble import (
+        ensemble_hash,
+        ensemble_strategy_hash,
+        load_ensemble,
+        parse_ensemble,
+    )
+
+    doc = json.loads(OUT.read_text(encoding="utf-8"))
+    entries = doc.setdefault("m7_examples", {})
+    for path in sorted((ROOT / "rules" / "examples" / "m7").iterdir()):
+        rel = path.relative_to(ROOT).as_posix()
+        if path.suffix == ".trdl":
+            got = hashes_of(path)
+        elif path.suffix == ".trdl-ens":
+            text = path.read_text(encoding="utf-8")
+            got = {"ensemble_hash": ensemble_hash(parse_ensemble(text)),
+                   "strategy_hash": ensemble_strategy_hash(load_ensemble(text, root=ROOT),
+                                                           EngineConfig())}  # fmt: skip
+        else:
+            continue
+        if rel in entries and entries[rel] != got:
+            sys.exit(f"{rel}: refusing to change an existing golden entry")
+        entries[rel] = got
+    doc["m7_examples_captured_at_sha"] = _git_sha()
+    OUT.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(entries)} M7 examples")
+
+
 def write_corpus() -> list[Path]:
     out = []
     for i, (stem, body) in enumerate(CORPUS, start=1):
@@ -554,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--capture", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--capture-amendments", action="store_true")
+    ap.add_argument("--capture-m7-examples", action="store_true")
     a = ap.parse_args(argv)
     if a.extract_search:
         print(f"extracted {len(extract_search())} search rules")
@@ -563,6 +599,8 @@ def main(argv: list[str] | None = None) -> int:
         capture(a.force)
     if a.capture_amendments:
         capture_amendments()
+    if a.capture_m7_examples:
+        capture_m7_examples()
     return 0
 
 

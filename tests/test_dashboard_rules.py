@@ -57,7 +57,7 @@ def _user(project: Path) -> Path:
 
 
 def _snapshot(d: Path) -> dict[str, bytes]:
-    return {p.name: p.read_bytes() for p in sorted(d.iterdir())}
+    return {p.name: p.read_bytes() for p in sorted(d.iterdir()) if p.is_file()}  # m7/: example-rule
 
 
 # --- /api/check ------------------------------------------------------------------------------

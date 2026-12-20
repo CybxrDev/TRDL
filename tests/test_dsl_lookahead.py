@@ -229,6 +229,9 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
     suspects = frame.filter(pl.col("suspect_ca").fill_null(False)).select(
         pl.col("sid").cast(pl.Utf8), "session"
     )
+    if lo > 0:  # example-rule: the engine's ctx carries every D-044 suspect from the data start
+        # (`Store.ca_history` ∪ own, restatement follow-up), not only the chunk's own frame rows
+        suspects = _case(w, 0, first, hi).ctx.suspects
     ctx = PanelContext(sessions, cal[first], prov, splits=splits, suspects=suspects)
     return Case(frame, ctx)
 
@@ -265,7 +268,16 @@ def _fundamental_facts(cal: tuple[dt.date, ...], n_sids: int) -> pl.DataFrame:
             for k in range(6):
                 e = q_end - dt.timedelta(days=91 * k)
                 st = e - dt.timedelta(days=90)
-                for key in ("revenue", "gross_profit", "net_income", "operating_cash_flow"):
+                for key in (
+                    "revenue",
+                    "gross_profit",
+                    "net_income",
+                    "operating_cash_flow",
+                    "cost_of_revenue",
+                    "gross_profit_full",
+                    "buybacks",
+                    "rnd",
+                ):  # M7
                     rows.append(
                         (sid, key, st, e, float(rng.randint(-50, 400)), f"{sid}-{j}", avail)
                     )
@@ -294,6 +306,11 @@ class _WithFundamentals:
     def __init__(self, inner: InMemoryEventProvider, facts: pl.DataFrame) -> None:
         self.inner, self.facts = inner, facts
 
+    @cached_property
+    def pit(self) -> pl.DataFrame:
+        """`pit_values` of the known facts, folded once per provider (speed)."""
+        return pit_values(self.facts)
+
     def flags(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.Series:
         return self.inner.flags(kind, args, keys)
 
@@ -302,14 +319,14 @@ class _WithFundamentals:
             return self.inner.values(kind, args, keys)
         key, basis = fundamental_spec(kind, args)
         cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
-        vals = pit_values(self.facts)
+        vals = self.pit
         return lookup_values(vals, keys, cik_of, key, basis, int(args.get("years_ago", 0)))
 
     def values_dated(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.DataFrame:
         """Value + fact date (`edgar.provider.xbrl_dated`), ref_sid = sid."""
         key, basis = fundamental_spec(kind, args)
         cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
-        out = xbrl_dated(pit_values(self.facts), keys, cik_of, key, basis,
+        out = xbrl_dated(self.pit, keys, cik_of, key, basis,
                          int(args.get("years_ago", 0)))  # fmt: skip
         return out.with_columns(pl.when(pl.col("value").is_not_null()).then(keys["sid"])
                                 .alias("ref_sid"))  # fmt: skip

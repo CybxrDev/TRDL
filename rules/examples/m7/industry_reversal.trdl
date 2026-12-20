@@ -1,0 +1,20 @@
+# industry_reversal.trdl — G1 (M7 §2): 1-month reversal ranked WITHIN each 2-digit SIC
+# industry, at most 3 names per industry, strict point-in-time SIC (no hindsight fallback)
+name: industry_reversal
+params:
+  n = 20 range 10..30 step 10
+universe:
+  where: price > 5 and median_dollar_volume(20) > 20M and coalesce(sic2 >= 1, false)
+  sic_hindsight: no
+entry:
+  when: true
+  rank: percentile(return(21), by=sic2) asc top n
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 40
+  max_per_sector: 3
+  sector_key: sic2

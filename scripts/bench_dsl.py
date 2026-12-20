@@ -8,7 +8,7 @@ reports wall time and the child's peak RSS (frame + prepare; the engine holds th
 
 Targets (§14): `prepare` < 20 s and peak RSS < 3 GB for a rule with ≤ 30 DAG nodes.
 
-    uv run python scripts/bench_dsl.py                       # example rules + a 30-node rule
+    uv run python scripts/bench_dsl.py                       # examples + 30-node + M7 rule
     uv run python scripts/bench_dsl.py --sids 500 --sessions 120 rules/examples/sma_dip.trdl
 
 No real data is read; nothing is written outside a temporary directory.
@@ -46,6 +46,35 @@ exit:
   when: close > sma(5) or gain > 5%
 size: 5% of equity
 """
+
+
+# Long_short legs + grouped cross-section (`by=`, `winsorize`) + SPY beta hedge (no event
+# provider needed: the group key is a volatility bucket, not SIC)
+HEAVY_M7 = """name: bench_m7_ls_hedge
+direction: long_short
+universe: price > 5 and avg_dollar_volume(20) > 5M
+entry:
+  when: return(126) > 0
+  rank: xs_zscore(winsorize(return(126) - return(21), 0.05, by=volatility(63) * 4), by=volatility(63) * 4) desc top 20
+entry_short:
+  when: return(126) < 0
+  rank: xs_zscore(winsorize(return(126) - return(21), 0.05, by=volatility(63) * 4), by=volatility(63) * 4) asc top 20
+exit:
+  stop: 20%
+size: weight by 1 / volatility(63)
+portfolio:
+  max_positions: 20
+  rebalance: monthly
+  reweight: yes
+  hedge: SPY
+"""
+
+
+def _uses_events(text: str) -> bool:
+    """The rule reads EDGAR data (filings, insiders, SIC, XBRL): no provider in the bench."""
+    from trdl.dsl.check import check_source
+
+    return bool(check_source(text).uses_events)
 
 
 def _peak_rss_bytes() -> int:
@@ -184,8 +213,8 @@ def main(argv: list[str] | None = None) -> int:
         path = str(Path(tmp) / "frame.parquet")
         frame.write_parquet(path)
         del frame
-        for r in rules if args.rules else [*rules, HEAVY]:
-            if r.endswith(".trdl") and "filed(" in Path(r).read_text():
+        for r in rules if args.rules else [*rules, HEAVY, HEAVY_M7]:
+            if r.endswith(".trdl") and _uses_events(Path(r).read_text()):
                 print(f"skip {Path(r).name}: needs an event provider")
                 continue
             proc = subprocess.run(

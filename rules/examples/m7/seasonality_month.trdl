@@ -1,0 +1,16 @@
+# seasonality_month.trdl — G10 (M7 §9): same-calendar-month seasonality; at the first session
+# of month M rank by the return of month M-12 (calendar-month anchors, no fill-in)
+name: seasonality_month
+params:
+  n = 20 range 10..30 step 10
+universe:
+  where: price > 5 and median_dollar_volume(20) > 20M
+entry:
+  when: of("SPY", month_return(1)) > -0.10
+  rank: month_return(12) desc top n
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly

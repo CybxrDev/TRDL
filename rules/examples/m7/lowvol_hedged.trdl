@@ -1,0 +1,19 @@
+# lowvol_hedged.trdl — G3 (M7 §4): low-volatility long book with a SPY beta hedge
+name: lowvol_hedged
+params:
+  n = 30 range 20..40 step 10
+universe:
+  where: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: true
+  rank: volatility(126) asc top n
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60
+  hedge: SPY
+  hedge_ratio: beta(126)
+  hedge_band: 2%
