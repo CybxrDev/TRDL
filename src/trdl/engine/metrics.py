@@ -12,6 +12,10 @@ Invariants:
   and the trade-level metrics WITH and WITHOUT them (`total_return` without them is
   `Σ net_pnl / initial_cash` of the remaining trades, a non-compounded approximation: the
   equity curve cannot be replayed without those trades).
+- long_short books (M7 §3.2): a `long_short` block with `long_leg` / `short_leg` attribution
+  (per-trade P&L summed by leg — the two legs sum to the book's `net_pnl` — and the per-session
+  leg value as a fraction of equity), average gross/net exposure, total borrow paid and
+  `min_cash` (negative cash is allowed there, P-M7-3). Absent for single-sided runs.
 """
 
 from __future__ import annotations
@@ -60,6 +64,42 @@ def _trade_stats(trades: Sequence[TradeRecord], init: float) -> dict[str, Any]:
         "median_net_return_pct": statistics.median(rets) if n else None,
         "net_pnl": pnl,
         "total_return_simple": pnl / init if init > 0 else None,
+    }
+
+
+def _leg(trades: Sequence[TradeRecord], values: Sequence[float], eq: Sequence[float]) -> dict:
+    """Attribution of one leg of a long_short book."""
+    n = len(trades)
+    return {
+        "n_trades": n,
+        "win_rate": sum(1 for t in trades if t.net_pnl > 0) / n if n else None,
+        "net_pnl": math.fsum(t.net_pnl for t in trades),
+        "gross_pnl": math.fsum(t.gross_pnl for t in trades),
+        "dividends_cash": math.fsum(t.dividends_cash for t in trades),
+        "borrow_fees_usd": math.fsum(t.borrow_fee_cash for t in trades),
+        "avg_exposure": _f(em.exposure(list(values), list(eq))) if eq else None,
+    }
+
+
+def long_short_metrics(state: SimState) -> dict[str, Any]:
+    """M7 §3.2 report block of a long_short book (see module docstring)."""
+    rows = state.equity
+    eq = [r.equity for r in rows]
+    trades = state.trades
+    longs = [t for t in trades if t.side != "short"]
+    shorts = [t for t in trades if t.side == "short"]
+    lv = [r.long_value or 0.0 for r in rows]
+    sv = [r.short_value or 0.0 for r in rows]
+    gross = [r.gross_value if r.gross_value is not None else r.positions_value for r in rows]
+    net = [r.net_value if r.net_value is not None else r.positions_value for r in rows]
+    return {
+        "long_leg": _leg(longs, lv, eq),
+        "short_leg": _leg(shorts, sv, eq),
+        "avg_gross_exposure": _f(em.exposure(gross, eq)) if eq else None,
+        "avg_net_exposure": _f(em.exposure(net, eq)) if eq else None,
+        "borrow_fees_usd": math.fsum(t.borrow_fee_cash for t in shorts),
+        "min_cash": state.portfolio.min_cash,
+        "side_conflict": state.counters.get("side_conflict", 0),
     }
 
 
@@ -200,4 +240,7 @@ def compute_metrics(
         "universe_exclusions": dict(sorted(state.exclusions.items())),
         "data": dict(sorted((data_stats or {}).items())),
         **short_block,
+        **(
+            {"long_short": long_short_metrics(state)} if state.portfolio.allow_negative_cash else {}
+        ),
     }

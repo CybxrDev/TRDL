@@ -8,7 +8,13 @@ Invariants:
   fill + commission`. Dividends are paid (`shares·c` < 0 credited), borrow fees accrue at each
   close on `|shares|·close·rate/252` (`accrue_borrow`). These debits are mandatory, so cash MAY
   go negative in a short run (event `negative_cash`); the engine's margin rule then forces a
-  cover. A run is either all long or all short (P-4), so long debits never meet negative cash.
+  cover. A single-sided run is either all long or all short (P-4), so long debits never meet
+  negative cash there.
+- long_short books (M7 §3.2, P-M7-3, `allow_negative_cash`): long and short positions share
+  one cash account; short-sale proceeds fund long entries (the engine limits the book by
+  `max_gross` at the signal), so every debit — long buys included — may take cash below zero.
+  That is not an error and not flagged (`negative_cash` is not emitted); the lowest cash seen
+  after any booking is reported as `min_cash`. The leg of a position is its `side`.
   Unknown short delistings cover at `last_close × short_cover_mult_unknown` (pessimistic).
 - All prices held here are RAW (unadjusted) prices in the *current* raw basis of the security.
   On a split ex-date `apply_split` multiplies shares by `ratio` and divides `entry_ref`, stop,
@@ -293,6 +299,8 @@ class EquityRow:
     n_positions: int
     gross_value: float | None = None
     net_value: float | None = None
+    long_value: float | None = None  # long_short books only (leg attribution, not in the CSV)
+    short_value: float | None = None  # Σ |value| of the short leg (long_short books only)
 
 
 @dataclass
@@ -306,12 +314,15 @@ class Portfolio:
     trades: list[TradeRecord] = field(default_factory=list, init=False)
     events: list[PortfolioEvent] = field(default_factory=list, init=False)
     resizes: list[ResizeRecord] = field(default_factory=list, init=False)
+    allow_negative_cash: bool = field(default=False, init=False)  # long_short (P-M7-3)
+    min_cash: float = field(init=False)  # lowest cash after any booking (long_short report)
     _next_trade_id: int = field(default=1, init=False)
 
     def __post_init__(self) -> None:
         if not self.cfg.initial_cash >= 0:
             raise ValueError(f"initial_cash must be >= 0, got {self.cfg.initial_cash!r}")
         self.cash = float(self.cfg.initial_cash)
+        self.min_cash = self.cash
         self.delist_classes = DelistClasses.of(self.delist_classes)
 
     # --- helpers -----------------------------------------------------------------------------
@@ -321,10 +332,16 @@ class Portfolio:
         (event `negative_cash`, once per crossing)."""
         was = self.cash
         self.cash -= amount
-        if self.cash < 0 <= was:
+        if self.allow_negative_cash:
+            self.min_cash = min(self.min_cash, self.cash)
+        elif self.cash < 0 <= was:
             self._event(session, pos, "negative_cash", f"{what}: cash={self.cash!r}")
 
     def _debit(self, amount: float, what: str) -> None:
+        if self.allow_negative_cash:  # long_short: long buys may use short proceeds / go < 0
+            self.cash -= amount
+            self.min_cash = min(self.min_cash, self.cash)
+            return
         if amount > self.cash:
             raise CashError(f"{what}: debit {amount!r} exceeds cash {self.cash!r}")
         self.cash -= amount
@@ -559,9 +576,17 @@ class Portfolio:
 
     def mark_equity(self, session: dt.date) -> EquityRow:
         pv = self.positions_value()
-        return EquityRow(
+        row = EquityRow(
             session, self.cash, pv, self.cash + pv, len(self.positions), self.gross_value(), pv
         )
+        if not self.allow_negative_cash:
+            return row
+        self.min_cash = min(self.min_cash, self.cash)
+        lv = math.fsum(
+            p.shares * p.last_close for _, p in sorted(self.positions.items()) if not p.is_short
+        )
+        return EquityRow(row.session, row.cash, pv, row.equity, row.n_positions, row.gross_value,
+                         pv, lv, self.short_value())  # fmt: skip
 
     def rename(self, old_sid: str, new_sid: str, session: dt.date, detail: str) -> Position:
         """D-032: continue the position of `old_sid` under its successor `new_sid` (a rename,
@@ -697,10 +722,12 @@ class Portfolio:
         else:
             exit_ref_raw = 0.0
             exit_cost_bps = exit_fill = proceeds = fees = 0.0
-        if self.cash + proceeds - fees < 0:
+        if self.cash + proceeds - fees < 0 and not self.allow_negative_cash:
             raise CashError(f"close {sid}: fees exceed cash ({self.cash!r})")
         del self.positions[sid]
         self.cash += proceeds - fees
+        if self.allow_negative_cash:
+            self.min_cash = min(self.min_cash, self.cash)
 
         gross = shares * exit_ref_raw - pos.shares_entry * pos.entry_open_raw + pos.dividends_cash
         net = proceeds - fees - pos.cost_basis + pos.dividends_cash

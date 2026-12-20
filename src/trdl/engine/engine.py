@@ -390,6 +390,7 @@ class PendingEntry:
     max_hold: int | None = None  # per-row override at signal, else ExitSpec.max_hold
     borrow_rate: float = 0.0  # shorts: annual rate of the cost tier at the signal close
     grp: int | None = None  # M7 §2.2: group key at the signal (frozen on the position)
+    short: bool = False  # M7 §3: leg of a long_short entry (single-sided: the plan decides)
 
 
 @dataclass(frozen=True)
@@ -558,6 +559,42 @@ class Plan:
     reweight: bool = False  # M7 §5.3: resize continuing positions at each rebalance
     reweight_band: float = 0.20
     max_per_group: int | None = None  # M7 §2.2 group cap (panel `grp`)
+    long_short: bool = False  # M7 §3: two legs in one book (`short` then names the leg view)
+    net_target: float = 0.0  # M7 §3.2 leg budgets ((G+N)/2, (G−N)/2)
+    max_short_positions: int | None = None
+    top_n_short: int | None = None
+    hold_rank_short: int | None = None
+    fraction_short: float | None = None  # equal/fixed fraction of the short leg (capped)
+    raw_fraction_short: float | None = None
+
+    @property
+    def has_shorts(self) -> bool:
+        """The book can hold shorts (borrow accrual, margin rule, short assumptions)."""
+        return self.short or self.long_short
+
+    def leg(self, short: bool) -> Plan:
+        """The single-leg view of a long_short plan (M7 §3.2): slots, `top_n`, `hold_rank` and
+        the equal fraction of that leg; `short` selects the leg. Identity for single-sided
+        plans."""
+        if not self.long_short:
+            return self
+        if not short:
+            return dataclasses.replace(self, short=False)
+        assert self.max_short_positions is not None
+        return dataclasses.replace(
+            self, short=True, max_positions=self.max_short_positions, top_n=self.top_n_short,
+            hold_rank=self.hold_rank_short, fraction=self.fraction_short,
+            raw_fraction=self.raw_fraction_short,
+        )  # fmt: skip
+
+    def leg_budget(self) -> float:
+        """Leg budget (fraction of equity) of this (leg view of a) plan: `targets.leg_budgets`."""
+        if self.long_short:
+            return targets.leg_budgets("long_short", self.max_gross, self.net_target)[
+                1 if self.short else 0
+            ]
+        side = "short" if self.short else "long"
+        return targets.leg_budgets(side, self.max_gross)[1 if self.short else 0]
 
     @property
     def tracks_resizes(self) -> bool:
@@ -615,14 +652,18 @@ class Plan:
     def of(cls, strategy: PanelStrategy) -> Plan:
         ex, sz, pf = strategy.exit_spec(), strategy.sizing_spec(), strategy.portfolio_spec()
         short = pf.direction == "short"
-        if short and ex.target_pct is not None and not ex.target_pct < 1:
+        long_short = pf.direction == "long_short"
+        if (short or long_short) and ex.target_pct is not None and not ex.target_pct < 1:
             raise EngineError(f"short target pct must be < 1, got {ex.target_pct!r}")
         assert pf.max_position is not None
         frac: float | None = None
+        frac_s: float | None = None
+        n_short = pf.max_short_positions or pf.max_positions
         if sz.kind == "fixed":
-            frac = sz.fraction
+            frac = frac_s = sz.fraction
         elif sz.kind == "equal":
             frac = sz.fraction if sz.fraction is not None else 1.0 / pf.max_positions
+            frac_s = sz.fraction if sz.fraction is not None else 1.0 / n_short
         elif sz.kind == "risk" and ex.stop_pct is None and not ex.uses_stop_dist:
             raise EngineError("sizing 'risk' needs an exit stop (pct or price distance)")
         if ex.trail_pct is not None and not ex.trail_pct < 1:
@@ -659,6 +700,15 @@ class Plan:
             reweight=pf.reweight,
             reweight_band=pf.reweight_band,
             max_per_group=pf.max_per_group,
+            long_short=long_short,
+            net_target=pf.net_target,
+            max_short_positions=n_short if long_short else None,
+            top_n_short=pf.top_n_short,
+            hold_rank_short=pf.hold_rank_short,
+            fraction_short=None
+            if frac_s is None or not long_short
+            else min(frac_s, pf.max_position),
+            raw_fraction_short=frac_s if long_short else None,
         )
 
 
@@ -687,6 +737,9 @@ SIGNAL_COLUMNS: tuple[str, ...] = (
 SIGNAL_EXTENSIONS: tuple[str, ...] = ("weight", "grp")
 """Protocol-v3 extension columns kept with `SIGNAL_COLUMNS` when the specs ask for them
 (M7 §5 weights, §2.2 groups)."""
+
+LEG_COLUMNS: tuple[str, ...] = ("c_s", "e_s", "score_s")
+"""Short-leg columns of a long_short panel (M7 §3), kept with `SIGNAL_COLUMNS`."""
 
 STATE_COLUMNS: tuple[str, ...] = (
     "gain",
@@ -736,9 +789,13 @@ def prepare_panel(
     else:
         vc = own.get_column("u_excl").drop_nulls().value_counts()
         excluded = Counter({str(k): int(v) for k, v in vc.iter_rows()})
+    legs = [c for c in want if c in LEG_COLUMNS]
     if not stateful:
-        own = own.filter(pl.col("c") | pl.col("e") | pl.col("x"))
-    ext = [c for c in want if c in SIGNAL_EXTENSIONS]
+        keep = pl.col("c") | pl.col("e") | pl.col("x")
+        if legs:
+            keep = keep | pl.col("c_s") | pl.col("e_s")
+        own = own.filter(keep)
+    ext = [c for c in want if c in SIGNAL_EXTENSIONS] + legs
     rows = own.select(*SIGNAL_COLUMNS, *ext, *st_cols)
     parts = {
         k[0]: v for k, v in rows.partition_by("session", as_dict=True, maintain_order=True).items()
@@ -938,6 +995,7 @@ def simulate(
     pf = state.portfolio
     pstrat = engine_strategy(strategy)
     plan = Plan.of(pstrat)
+    pf.allow_negative_cash = plan.long_short  # P-M7-3
     sig_parts, excluded = prepare_panel(pstrat, inputs, plan)
     state.exclusions.update(excluded)
     prev = state.last_session or (inputs.warmup[-1] if inputs.warmup else None)
@@ -1143,10 +1201,10 @@ def simulate(
                 )
                 if sid not in entered_at_close:  # the high of d preceded a close entry
                     pf.raise_trail(sid, float(r["high"]), float(r["low"]))
-        if plan.short:
+        if plan.has_shorts:
             pf.accrue_borrow(d, getattr(cfg, "cost_multiplier", 1.0))
         state.equity.append(pf.mark_equity(d))
-        margin = plan.short and _margin_call(state, d, cfg)
+        margin = plan.has_shorts and _margin_call(state, d, cfg)
         for sid in pf.held_sids():
             pos = pf.positions[sid]
             if (
@@ -1161,7 +1219,9 @@ def simulate(
             del state.exit_reasons[sid]  # closed otherwise (stop, delisting, …)
         if day.height and not margin and is_rebalance_session(prev, d, plan.rebalance):
             sig_d = sig_parts.get(d)
-            if plan.rebalance == "daily":
+            if plan.long_short:
+                _long_short(state, inputs, sig_d, day, d, plan)
+            elif plan.rebalance == "daily":
                 _signal_mode(state, inputs, sig_d, day, d, plan)
             else:
                 state.counters["rebalance_sessions"] += 1
@@ -1335,7 +1395,8 @@ def _fill_resizes(
 
         k, evs = fills.resize_fill_shares(
             k, increase=increase, adv_sh_raw=adv, participation=part, fill_price=fill0,
-            cash=pf.cash if increase and buy else None, commission_fn=comm,
+            cash=pf.cash if increase and buy and not pf.allow_negative_cash else None,
+            commission_fn=comm,
         )  # fmt: skip
         if increase and mcap is not None and k > mcap:
             k, evs = mcap, (*evs, "open_participation_capped")
@@ -1349,7 +1410,12 @@ def _fill_resizes(
         cb = costs.cost_bps(ref, mdv, k, adv, cfg, venue)
         fill = costs.fill_price(ref, side, cb.total)
         commission = comm(k, k * fill)
-        if buy and not pos.is_short and k * fill + commission > pf.cash:  # pragma: no cover
+        if (
+            buy
+            and not pos.is_short
+            and not pf.allow_negative_cash
+            and k * fill + commission > pf.cash
+        ):  # pragma: no cover
             fill = fill0
             commission = comm(k, k * fill)
         pf.resize(pr.sid, k if buy else -k, price_raw=ref, fill=fill, commission=commission,
@@ -1376,6 +1442,7 @@ def _fill_entry(
     `venue="close"` (M7 §7): reference = the day-bar close of d, same costs, volume cap
     `close_participation·ADV` (event `close_participation_capped`), never minutes."""
     pf = state.portfolio
+    plan = plan.leg(pe.short)
     if pe.sid in pf.positions:  # became held meanwhile (rename continuation)
         _engine_event(pf, d, pe.sid, pe.ticker, "skipped_already_held", "")
         return
@@ -1420,8 +1487,9 @@ def _fill_entry(
     def comm(n: int, notional: float) -> float:
         return costs.commission(n, notional, "buy", cfg).total
 
+    cash = math.inf if pf.allow_negative_cash else pf.cash  # long_short: gross-limited only
     shares, evs = fills.size_entry(
-        pe.target_notional, fill0, adv, pf.cash, comm, cfg, shares_wanted=want
+        pe.target_notional, fill0, adv, cash, comm, cfg, shares_wanted=want
     )
     detail = (
         f"target_notional={pe.target_notional!r} {venue}={ref!r} adv_sh_raw={adv!r} "
@@ -1442,7 +1510,7 @@ def _fill_entry(
     cb = costs.cost_bps(ref, pe.mdv20_usd, shares, adv, cfg, venue)
     fill = costs.fill_price(ref, "buy", cb.total)
     commission = comm(shares, shares * fill)
-    if shares * fill + commission > pf.cash:  # pragma: no cover - guarded by monotonicity
+    if shares * fill + commission > cash:  # pragma: no cover - guarded by monotonicity
         cb, fill = cb0, fill0
         commission = comm(shares, shares * fill)
     levels = None
@@ -1734,6 +1802,133 @@ def _rebalance(
 _EMPTY_SIG = pl.DataFrame(schema={"sid": pl.Utf8, "score": pl.Float64})
 
 
+def _long_short(
+    state: SimState,
+    inputs: SimInputs,
+    sig_d: pl.DataFrame | None,
+    day: pl.DataFrame,
+    d: dt.date,
+    plan: Plan,
+) -> None:
+    """M7 §3.2 on the close of d for a long_short book: side conflicts (a sid that is a
+    candidate on both legs is dropped from both, event `side_conflict`), then each leg selects
+    on its own (`(c, e, score)` / `(c_s, e_s, score_s)`), with its own slots (signal mode) or
+    `hold_rank` buffer (rebalance mode). A sid held — or pending — on either leg is never
+    entered (the book is keyed by sid), so a long whose rank drops can enter the short leg
+    only at a later decision after its exit filled. `max_new_per_day` caps the new entries of
+    both legs together, taken alternately by rank (long 1, short 1, long 2, …). Entries are
+    queued short leg first, so at the fill point the short-sale proceeds are credited before
+    the long buys; sizing per leg (`Plan.leg`, leg budgets for `weight`)."""
+    rebalance = plan.rebalance != "daily"
+    if rebalance:
+        state.counters["rebalance_sessions"] += 1
+    views = _leg_views(state, sig_d, day, d)
+    legs = (plan.leg(False), plan.leg(True))
+    picks = [_leg_select(state, v, day, d, leg, rebalance) for leg, v in zip(legs, views,
+                                                                         strict=True)]  # fmt: skip
+    if plan.max_new_per_day is not None:
+        lo, so = _interleave_cap(picks[0][0], picks[1][0], plan.max_new_per_day)
+        dropped = picks[0][0].height + picks[1][0].height - lo.height - so.height
+        state.counters["signals_dropped_for_new_per_day"] += dropped
+        picks = [(lo, picks[0][1]), (so, picks[1][1])]
+    order = zip(legs[::-1], views[::-1], picks[::-1], strict=True)  # short sales fill first
+    for leg, view, (chosen, continuing) in order:
+        if rebalance and (plan.size_kind == "weight" or plan.reweight):
+            _rebalance_targets(state, inputs, chosen, continuing, view, day, d, leg)
+        else:
+            _queue_entries(state, inputs, chosen, view, day, d, leg)
+
+
+def _leg_views(
+    state: SimState, sig_d: pl.DataFrame | None, day: pl.DataFrame, d: dt.date
+) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
+    """(long view, short view) of the signal rows of d with the side conflicts removed. The
+    short view carries `c_s, e_s, score_s` under the names `c, e, score`."""
+    if sig_d is None:
+        return None, None
+    conf = pl.col("c") & pl.col("c_s")
+    conflicts = sorted(sig_d.filter(conf)["sid"].to_list())
+    if conflicts:
+        pf = state.portfolio
+        tick = _rows(day, conflicts)
+        for s in conflicts:
+            ticker = tick[s]["ticker"] if s in tick else ""
+            _engine_event(pf, d, s, ticker, "side_conflict", "candidate on both legs")
+        state.counters["side_conflict"] += len(conflicts)
+    long_v = sig_d.with_columns((pl.col("c") & ~conf).alias("c"), (pl.col("e") & ~conf).alias("e"))
+    short_v = sig_d.with_columns(
+        (pl.col("c_s") & ~conf).alias("c"),
+        (pl.col("e_s") & ~conf).alias("e"),
+        pl.col("score_s").alias("score"),
+    )
+    return long_v, short_v
+
+
+def _leg_select(
+    state: SimState,
+    view: pl.DataFrame | None,
+    day: pl.DataFrame,
+    d: dt.date,
+    leg: Plan,
+    rebalance: bool,
+) -> tuple[pl.DataFrame, list[str]]:
+    """One leg's selection at the close of d → (chosen rows in rank order, continuing held
+    sids of the leg). Rebalance mode: `rebalance_out` for the leg's held names ranked beyond
+    its `hold_rank` (or without a candidate row), new entries up to `min(top_n,
+    max_positions)`; signal mode: rows with `e` into the leg's free slots. `max_per_group`
+    applies per leg."""
+    pf = state.portfolio
+    mine = [s for s in pf.held_sids() if pf.positions[s].is_short == leg.short]
+    busy_all = sorted(set(pf.held_sids()) | {p.sid for p in state.pending})
+    if rebalance:
+        assert leg.top_n is not None and leg.hold_rank is not None
+        cand = sort_signals(view.filter(pl.col("c")) if view is not None else _EMPTY_SIG)
+        state.counters["signals"] += cand.height
+        rank_of = {s: k + 1 for k, s in enumerate(cand["sid"].to_list())}
+        exiting = {s for s in mine if pf.positions[s].exit_signal_session is not None}
+        for s in mine:
+            if s in exiting:
+                continue
+            rank = rank_of.get(s)
+            if rank is None or rank > leg.hold_rank:
+                pf.set_exit_pending(s, d)
+                state.exit_reasons[s] = "rebalance_out"
+                exiting.add(s)
+                _engine_event(pf, d, s, pf.positions[s].ticker_last, "rebalance_out",
+                              f"rank={rank} hold_rank={leg.hold_rank}")  # fmt: skip
+        continuing = [s for s in mine if s not in exiting]
+        slots = max(0, min(leg.top_n, leg.max_positions) - len(continuing))
+        busy = continuing
+    else:
+        cand = sort_signals(view.filter(pl.col("e")) if view is not None else _EMPTY_SIG)
+        state.counters["signals"] += cand.height
+        pend = [p.sid for p in state.pending if p.short == leg.short]
+        continuing = []
+        slots = max(0, leg.max_positions - len(mine) - len(pend))
+        busy = [*mine, *pend]
+    eligible = cand.filter(~pl.col("sid").is_in(busy_all))
+    if leg.max_per_group is None:
+        chosen, skipped = eligible.head(slots), 0
+    else:
+        chosen, skipped = _group_select(state, eligible, busy, slots, view, day, d, leg)
+    state.counters["signals_dropped_for_slots"] += eligible.height - chosen.height - skipped
+    return chosen, continuing
+
+
+def _interleave_cap(
+    a: pl.DataFrame, b: pl.DataFrame, cap: int
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Keep at most `cap` rows of `a` and `b` together, taken alternately by rank (a1, b1,
+    a2, b2, …); each frame keeps its own order."""
+    na = nb = 0
+    while na + nb < cap and (na < a.height or nb < b.height):
+        if na < a.height and (na <= nb or nb >= b.height):
+            na += 1
+        else:
+            nb += 1
+    return a.head(na), b.head(nb)
+
+
 def _int_or_none(v: Any) -> int | None:
     return None if v is None else int(v)
 
@@ -1846,9 +2041,7 @@ def _rebalance_targets(
     chosen = chosen.filter(pl.col("sid").is_in(ok))
     entry_targets: dict[str, float] | None = None
     if weighted:
-        side = "short" if plan.short else "long"
-        budget = targets.leg_budgets(side, plan.max_gross)[1 if plan.short else 0]
-        budget = max(0.0, budget - kept / eq)
+        budget = max(0.0, plan.leg_budget() - kept / eq)
         fr, unallocated = targets.target_fractions(w, w, budget, plan.max_position)
         if w and unallocated > 1e-12:
             _engine_event(pf, d, "", "", "budget_unallocated",
@@ -1872,6 +2065,10 @@ def _rebalance_targets(
             projected[s] = values[s] + n * pos.last_close
             _engine_event(pf, d, s, pos.ticker_last, "resize_order",
                           f"target={cont[s] * eq!r} value={values[s]!r} shares={n:+d}")  # fmt: skip
+    for pr in state.pending_resizes if plan.long_short else ():  # the other leg's orders
+        if pr.sid not in projected:
+            p = pf.positions[pr.sid]
+            projected[pr.sid] = abs(p.shares * p.last_close) + pr.shares * p.last_close
     gross0 = math.fsum(
         projected.get(s, abs(p.shares * p.last_close))
         for s, p in sorted(pf.positions.items())
@@ -1943,6 +2140,8 @@ def _queue_entries(
             for p in pf.positions.values()
             if p.exit_signal_session is None
         )
+    if plan.long_short and state.pending:  # the other leg's entries queued at this close
+        gross += math.fsum(p.target_notional for p in state.pending)
     limit = None if plan.max_gross is None else plan.max_gross * eq * (1.0 + 1e-9)
     extra = [c for c in (*SIGNAL_COLUMNS[6:], *SIGNAL_EXTENSIONS)
              if sig_d is not None and c in sig_d.columns]  # fmt: skip
@@ -2007,6 +2206,7 @@ def _queue_entries(
                 max_hold=int(mh) if mh is not None else plan.max_hold,
                 borrow_rate=rate,
                 grp=_int_or_none(r.get("grp")),
+                short=plan.short and plan.long_short,
             )
         )
 
@@ -2555,7 +2755,9 @@ def run_backtest(
             events=state.events,
             exclusions=dict(sorted(state.exclusions.items())),
             warnings=_warnings(cfg, data_stats),
-            assumptions=short_assumptions(cfg) if plan.short else (),
+            assumptions=short_assumptions(cfg, long_short=plan.long_short)
+            if plan.has_shorts
+            else (),
             general_assumptions=[
                 *execution.assumptions(plan.schedule, cfg),
                 *_data_note_assumptions(notes, strategy),
@@ -2642,9 +2844,10 @@ def _data_note_assumptions(notes: Mapping[str, int], strategy: object = None) ->
     return [f"ASSUMPTION data notes (values set to null, never guessed): {listed}"]
 
 
-def short_assumptions(cfg: EngineConfig) -> list[str]:
+def short_assumptions(cfg: EngineConfig, *, long_short: bool = False) -> list[str]:
     """Labelled short-side assumptions for `summary.md` (M2 §9.4, P-4): no borrow, locate or
-    rebate data exists, so each line is a stated, costed assumption."""
+    rebate data exists, so each line is a stated, costed assumption. `long_short` (M7 §3.2,
+    P-M7-3) adds the one-book financing line; the short lines are listed once."""
     mult = getattr(cfg, "cost_multiplier", 1.0)
     rates = ", ".join(f"{t} {r * 100:g} %" for t, r in cfg.borrow_rates)
     listed = {t for t, _ in cfg.borrow_rates}
@@ -2662,7 +2865,11 @@ def short_assumptions(cfg: EngineConfig) -> list[str]:
         f"ASSUMPTION same bar touching stop and target: stop first (adverse side); margin call "
         f"(cover all shorts next open) when equity ≤ 0 or short value > "
         f"{cfg.short_margin_max_ratio:g}× equity at a close",
-    ]
+    ] + ([
+        "ASSUMPTION long_short book: short-sale proceeds fund long entries within max_gross "
+        "(gross_limited otherwise); cash may go negative (financed at 0 %, reported as "
+        "min_cash); margin calls cover the shorts only",
+    ] if long_short else [])  # fmt: skip
 
 
 def _warnings(cfg: EngineConfig, data_stats: Mapping[str, int]) -> list[str]:
