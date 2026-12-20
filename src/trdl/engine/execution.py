@@ -89,14 +89,13 @@ def assumptions(schedule: Schedule, cfg: EngineConfig) -> list[str]:
     """Labelled report lines for a run that fills at the close (empty otherwise)."""
     if not schedule.uses_close:
         return []
-    mult = getattr(cfg, "cost_multiplier", 1.0)
     return [
         f"ASSUMPTION next-close execution (entries at {schedule.entry}, exits at "
         f"{schedule.exit}): orders decided at the close of t fill at the official close of "
         "t+1 (day-bar close, D-055); no same-day closing-print signal",
-        f"ASSUMPTION close-fill costs (P-M7-6): same tier half-spread, slippage, impact and "
-        f"commission as an open fill, no auction discount (no auction data), ×{mult!r} cost "
-        "multiplier",
+        "ASSUMPTION close-fill costs (P-M7-6): same tier half-spread, slippage, impact and "
+        "commission as an open fill, no auction discount (no auction data); cost variants "
+        "scale them like open-fill costs",
         f"ASSUMPTION close-fill participation cap: entries ≤ {cfg.close_participation:g} × "
         "ADV20 (excess not filled, event close_participation_capped); exits ≤ the same share "
         "count per close (at least 1 share; the rest stays pending)",

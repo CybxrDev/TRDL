@@ -18,8 +18,12 @@
   realised holding is `max_hold + 1`), fraction f_j = |entry notional| / equity(s_j).
   - `random_select`: at s_j a uniformly random universe member at s_j that the random
     portfolio does not hold or plan to hold then (shorts: also shortable). Rebalance-mode
-    rules: at each rebalance session, `top_n` random members (exit/replace on the same
-    schedule, sizing = the rule's fraction).
+    rules (D-079 M-4): each member keeps its random score while it stays in the pool
+    (universe / candidates) and is re-drawn with probability ρ per rebalance, ρ = the
+    strategy's realised turnover per rebalance (`realised_turnover`); at each rebalance the
+    `top_n` lowest scores are held (exit/replace on the same schedule, sizing = the rule's
+    fraction). Fresh draws at every rebalance (ρ = 1) would turn the null over far more than
+    the strategy, so S5 would mostly measure turnover cost.
   - `random_timing`: the same number of trades on signal sessions drawn uniformly from the
     period's sessions with a non-empty universe (excluding the last, which cannot fill);
     WITHOUT replacement when there are enough sessions, else WITH replacement (see
@@ -347,6 +351,30 @@ def _random_timing_legs(
     )
 
 
+def rebalance_sessions(sessions: Sequence[dt.date], prev: dt.date | None, rebalance: str) -> int:
+    """Number of rebalance sessions (P-7) among `sessions[:-1]` (the last cannot fill)."""
+    n = 0
+    for d in sessions[:-1]:
+        if is_rebalance_session(prev, d, rebalance):
+            n += 1
+        prev = d
+    return n
+
+
+def realised_turnover(
+    trades: Sequence[Any], side: str, top_n: int | None, n_rebalances: int
+) -> float:
+    """D-079 (M-4): the strategy's realised turnover per rebalance on one leg — the share of
+    the leg's `top_n` slots refilled per rebalance after the first,
+    `(entries − top_n) / (top_n · (n_rebalances − 1))`, clamped to [0, 1]. Entries = round
+    trips of that side (stops / universe exits included, as in the null). 1.0 (fresh draws
+    every rebalance) when it cannot be measured."""
+    if not top_n or n_rebalances < 2:
+        return 1.0
+    n = sum(1 for t in trades if getattr(t, "side", "long") == side)
+    return min(1.0, max(0.0, (n - top_n) / (top_n * (n_rebalances - 1))))
+
+
 def random_rebalance_picks(
     m: Market,
     rules: SimRules,
@@ -356,24 +384,38 @@ def random_rebalance_picks(
     *,
     index: int = 0,
     seed: int = 0,
+    turnover: float = 1.0,
 ) -> Picks:
-    """Rebalance-mode random portfolio: on every rebalance session (P-7, not the last),
-    `top_n` distinct random candidates in draw order (rank)."""
+    """Rebalance-mode random portfolio: on every rebalance session (P-7, not the last), the
+    `top_n` candidates with the lowest persistent random score, in score order (rank).
+    D-079 (M-4): a candidate keeps its score from rebalance to rebalance while it stays a
+    candidate; a new candidate, or one re-drawn with probability `turnover`, gets a fresh
+    uniform score."""
     assert rules.top_n is not None
     sess: list[int] = []
     sid: list[int] = []
     prev = m.prev_session
+    scores: dict[int, float] = {}
     for i, d in enumerate(m.sessions):
         if (
             i < m.n_sessions - 1
             and m.has_bars[i]
             and is_rebalance_session(prev, d, rules.rebalance)
         ):
-            u = cands(i)
-            if len(u):
-                got = rng.choice(u, size=min(rules.top_n, len(u)), replace=False)
+            u = [int(x) for x in cands(i).tolist()]
+            if u:
+                fresh = rng.random(len(u))
+                coin = rng.random(len(u))
+                new: dict[int, float] = {}
+                for k, s in enumerate(u):
+                    old = scores.get(s)
+                    new[s] = old if old is not None and coin[k] >= turnover else float(fresh[k])
+                scores = new  # a name that left the pool loses its score
+                got = sorted(u, key=lambda x: (new[x], x))[: rules.top_n]
                 sess += [i] * len(got)
-                sid += [int(x) for x in got]
+                sid += got
+            else:
+                scores = {}
         prev = d
     a = np.array(sess, dtype=np.int64)
     return _picks(
@@ -790,6 +832,19 @@ def _rebalance_fraction(strategy: Any) -> float:
     return min(1.0 / plan.top_n, plan.max_position)
 
 
+def _leg_turnover(m: Market, pf: Any, trades: Sequence[Any]) -> tuple[float, float]:
+    """(long or single leg, short leg) realised turnover per rebalance (D-079 M-4)."""
+    if pf.rebalance == "daily":
+        return 1.0, 1.0
+    n = rebalance_sessions(m.sessions, m.prev_session, pf.rebalance)
+    if pf.direction == "long_short":
+        return (realised_turnover(trades, "long", pf.top_n, n),
+                realised_turnover(trades, "short", pf.top_n_short, n))  # fmt: skip
+    side = "short" if pf.direction == "short" else "long"
+    t = realised_turnover(trades, side, pf.top_n, n)
+    return t, t
+
+
 def run_random(
     m: Market,
     kind: str,
@@ -801,8 +856,10 @@ def run_random(
     seeds: int,
     rebalance_frac: float | None = None,
     start_index: int = 0,
+    turnover: float = 1.0,
 ) -> list[tuple[Picks, FastResult]]:
-    """Seeds `start_index .. start_index+seeds−1` of one random kind: picks + fast results."""
+    """Seeds `start_index .. start_index+seeds−1` of one random kind: picks + fast results.
+    `turnover`: rebalance-mode re-draw rate per rebalance (D-079 M-4)."""
     if kind not in RANDOM_KINDS:
         raise ValueError(f"unknown random baseline {kind!r}")
     pkey = period_key(m.sessions[0], m.sessions[-1])
@@ -813,7 +870,8 @@ def run_random(
         rng = make_rng(seed)
         if kind == "random_select" and rules.rebalance != "daily":
             assert rebalance_frac is not None
-            p = random_rebalance_picks(m, rules, rebalance_frac, cands, rng, index=i, seed=seed)
+            p = random_rebalance_picks(m, rules, rebalance_frac, cands, rng, index=i, seed=seed,
+                                       turnover=turnover)  # fmt: skip
         elif kind == "random_select":
             p = random_select_picks(m, templates, cands, rng, index=i, seed=seed)
         else:
@@ -909,6 +967,7 @@ def run_baselines(
             strategy_hash=main.strategy_hash,
             seeds=seeds,
             rebalance_frac=frac,
+            turnover=_leg_turnover(m, pf, main.trades)[0],
         )
         seeds_used[kind] = res[:validate]
         if kind == BAND_KIND:
@@ -1032,7 +1091,7 @@ def _full_engine_baselines(
         rebalance = kind == "random_select" and pf.rebalance != "daily"
         strats, notes = full_engine_seeds(
             kind, m, templates, strategy, panels, cfg,
-            strategy_hash=main.strategy_hash, seeds=seeds,
+            strategy_hash=main.strategy_hash, seeds=seeds, trades=main.trades,
         )  # fmt: skip
         notes = [base_note, *notes]
         states = simulate_batch(store, strats, cfg, spec.start, spec.end, shash=gate,
@@ -1089,10 +1148,13 @@ def full_engine_seeds(
     strategy_hash: str,
     seeds: int,
     start_index: int = 0,
+    trades: Sequence[Any] = (),
 ) -> tuple[list[Any], list[str]]:
     """The engine strategies of seeds `start_index ..` of one random kind for a rule on the
     full-engine path (`_full_engine_baselines`), plus the report notes of that kind.
-    `panels`: the base rule's `BasePanels`; `m` loaded with `legs=True` for long_short."""
+    `panels`: the base rule's `BasePanels`; `m` loaded with `legs=True` for long_short.
+    `trades`: the strategy's trades on the period (rebalance-mode re-draw rate, D-079 M-4;
+    none → re-draw every rebalance)."""
     if kind not in RANDOM_KINDS:
         raise ValueError(f"unknown random baseline {kind!r}")
     pf = strategy.portfolio_spec()
@@ -1102,14 +1164,21 @@ def full_engine_seeds(
     idx = range(start_index, start_index + seeds)
     strats: list[Any] = []
     if kind == "random_select" and pf.rebalance != "daily":
+        n_reb = rebalance_sessions(m.sessions, m.prev_session, pf.rebalance)
+        turn = _leg_turnover(m, pf, trades) if trades else (1.0, 1.0)
+        # per-session re-draw probability: ρ over the mean rebalance interval
+        per = tuple(1.0 - (1.0 - t) ** (max(n_reb, 1) / max(m.n_sessions, 1)) for t in turn)
         notes = [
             "random ranks over the rule's candidates (c / c_s); per-leg top_n, hold_rank, "
-            "weights, group caps, exits, execution, hedge, vol_target and reweight as the rule"
+            "weights, group caps, exits, execution, hedge, vol_target and reweight as the rule",
+            "D-079: a name keeps its random score while in the universe; re-drawn at the "
+            f"strategy's realised turnover per rebalance ({', '.join(f'{t:.2f}' for t in turn)})",
         ]
         for i in idx:
             seed = seed_of(strategy_hash, pkey, kind, i)
             params = _seed_params(strategy_hash, kind, i, seed, pkey)
-            strats.append(RandomRankStrategy(f"baseline_{kind}", panels, seed, params))
+            strats.append(RandomRankStrategy(f"baseline_{kind}", panels, seed, params,
+                                             redraw=per))  # fmt: skip
         return strats, notes
     rules = SimRules.of(pf, rebalance=False, matched=True)
     notes = [
@@ -1199,13 +1268,15 @@ def seed_results(
             rules = SimRules.of(pf, rebalance=rebalance, matched=not rebalance)
             frac = _rebalance_fraction(strategy) if pf.rebalance != "daily" else None
             res = run_random(m, kind, templates, rules, cfg, strategy_hash=strategy_hash,
-                             seeds=seeds, rebalance_frac=frac)  # fmt: skip
+                             seeds=seeds, rebalance_frac=frac,
+                             turnover=_leg_turnover(m, pf, trades)[0])  # fmt: skip
             results[kind] = [r for _, r in res]
             engines[kind], notes[kind] = "fast", ()
             continue
         assert panels is not None
         strats, kn = full_engine_seeds(kind, m, templates, strategy, panels, cfg,
-                                       strategy_hash=strategy_hash, seeds=seeds)  # fmt: skip
+                                       strategy_hash=strategy_hash, seeds=seeds,
+                                       trades=trades)  # fmt: skip
         inputs = store if isinstance(store, CachingStore) else None
         states = simulate_batch(store, strats, cfg, start, end, shash=gate, unlock=unlock,
                                 panels=panels, inputs=inputs)  # fmt: skip

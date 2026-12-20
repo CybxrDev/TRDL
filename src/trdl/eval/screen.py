@@ -18,7 +18,7 @@ tool implements exactly S1–S6; nothing else decides):
 | S3 | alpha | Newey-West (10 lags) alpha t vs SPY daily returns ≥ 1.5 (dev) |
 | S4 | costs ×2 | Sharpe(dev) > 0 at 2× costs |
 | S5 | random entries | `random_select` Sharpe percentile ≥ 90 % (≥ 50 seeds) |
-| S6 | concentration | no calendar year (trade exit year) > 60 % of net P&L; net P&L ≤ 0 fails |
+| S6 | concentration | no calendar year > 60 % of book P&L (equity, D-079); net P&L ≤ 0 fails |
 
 `random_timing` and the CAGRs are reported for information only. A screen Sharpe > 2.5 sets
 `leak_protocol` in the record (§4.2: stop and run the leak protocol) — a flag, not a criterion.
@@ -119,6 +119,23 @@ def year_concentration(
     return total, year, sums[year] / total
 
 
+def book_pnl(daily: pl.DataFrame) -> list[tuple[dt.date, float]]:
+    """D-079 (M-3): per-session book P&L `(session, Δequity)` from a run's `daily` (session,
+    equity, ret) — hedge P&L, borrow, costs and ensemble transfer costs included, unlike
+    trade P&L. The first session's P&L is vs the equity before it, `equity/(1 + ret)`."""
+    if daily.height == 0:
+        return []
+    sess = daily.get_column("session").to_list()
+    eq = [float(x) for x in daily.get_column("equity").to_list()]
+    r0 = float(daily.get_column("ret")[0])
+    prev = eq[0] / (1.0 + r0) if math.isfinite(r0) and r0 != -1.0 else eq[0]
+    out = []
+    for d, e in zip(sess, eq, strict=True):
+        out.append((d, e - prev))
+        prev = e
+    return out
+
+
 def _fin(x: float | int | None) -> bool:
     return x is not None and math.isfinite(x)
 
@@ -204,14 +221,15 @@ def screen_evidence(
     random_select: tuple[float | None, int | None] = (None, None),
     random_timing: tuple[float | None, int | None] = (None, None),
 ) -> ScreenEvidence:
-    """Evidence from a run's `daily` (session, ret), the benchmark's (session, ret), and its
-    trades as `(exit_session, net_pnl)` — the same inputs whether from a live run or a run
-    directory's `equity.csv` / `trades.csv`."""
+    """Evidence from a run's `daily` (session, equity, ret), the benchmark's (session, ret),
+    and its trades as `(exit_session, net_pnl)` — the same inputs whether from a live run or a
+    run directory's `equity.csv` / `trades.csv`. Trades give S1's count only; S6 uses the
+    calendar-year book P&L of the equity curve (D-079, `book_pnl`)."""
     from trdl.eval.full import alpha_vs
 
     tr = list(trades)
     alpha = alpha_vs(daily, bench) if bench is not None else None
-    net, year, share = year_concentration(tr)
+    net, year, share = year_concentration(book_pnl(daily))
     return ScreenEvidence(
         n_trades=len(tr),
         sharpe=sharpe,
@@ -477,4 +495,5 @@ __all__ = [
     "screen_evidence",
     "write_screen",
     "year_concentration",
+    "book_pnl",
 ]

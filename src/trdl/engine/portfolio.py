@@ -924,10 +924,14 @@ class Portfolio:
         else:
             exit_ref_raw = 0.0
             exit_cost_bps = exit_fill = proceeds = fees = 0.0
-        if self.cash + proceeds - fees < 0 and not self.allow_negative_cash:
+        # D-079 (M-1): only a net *debit* (fees > proceeds) may not take cash below zero. A
+        # hedged single-sided book can already be below zero (hedge covers, borrow);
+        # a long exit with positive net proceeds then only raises cash and must not abort.
+        net_cash = proceeds - fees
+        if net_cash < 0 and self.cash + net_cash < 0 and not self.allow_negative_cash:
             raise CashError(f"close {sid}: fees exceed cash ({self.cash!r})")
         del self.positions[sid]
-        self.cash += proceeds - fees
+        self.cash += net_cash
         if self.allow_negative_cash:
             self.min_cash = min(self.min_cash, self.cash)
 

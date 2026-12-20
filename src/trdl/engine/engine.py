@@ -426,6 +426,11 @@ class SimState:
     vol: overlay.VolScaler | None = None  # M7 §6: unit-gross return deque (vol_target)
     vol_scale: float = 1.0  # scale decided at the last rebalance (M7 §6.2)
     hedge_order: overlay.HedgeOrder | None = None  # M7 §4.2: pending hedge order
+    # D-079 (M-7) margin/hedge hysteresis: skip the hedge decision at the close after a
+    # margin call that covered the hedge; then cap a short re-hedge so short value stays
+    # ≤ (short_margin_max_ratio − band)·equity until the uncapped target fits again.
+    hedge_cooldown: bool = False
+    hedge_margin_cap: bool = False
 
     @property
     def trades(self) -> list[TradeRecord]:
@@ -1078,6 +1083,11 @@ def simulate(
             pf.rename(sid, new, d, detail)
             if sid in state.exit_reasons:
                 state.exit_reasons[new] = state.exit_reasons.pop(sid)
+            #: a resize decided under the old sid follows the position
+            state.pending_resizes = [
+                dataclasses.replace(pr, sid=new) if pr.sid == sid else pr
+                for pr in state.pending_resizes
+            ]
             renamed[new] = sid
             state.counters["rename_continuation"] += 1
 
@@ -1298,7 +1308,12 @@ def simulate(
                 state.counters["rebalance_sessions"] += 1
                 _rebalance(state, inputs, sig_d, day, d, plan)
         if plan.hedge is not None and not margin:
-            _hedge_decide(state, plan, plan.hedge, sig_parts.get(d), day, d)
+            if state.hedge_cooldown:  # D-079 (M-7): no re-hedge in the session after
+                state.hedge_cooldown = False  # the margin reduction
+                state.counters["hedge_margin_cooldown"] += 1
+                _engine_event(pf, d, "", plan.hedge.ticker, "hedge_margin_cooldown", "")
+            else:
+                _hedge_decide(state, plan, plan.hedge, sig_parts.get(d), day, d)
         if state.vol is not None:  # equity.csv: scale in force after the close of d, σ_d
             state.equity[-1] = dataclasses.replace(
                 state.equity[-1], vol_scale=state.vol_scale,
@@ -1403,6 +1418,16 @@ def _hedge_decide(
         state.counters["hedge_beta_default"] += n_default
     cur = h.value if h is not None else 0.0
     eq = pf.equity()
+    if state.hedge_margin_cap:  # D-079 (M-7): hysteresis after a hedge margin call
+        room = (pf.cfg.short_margin_max_ratio - spec.band) * max(eq, 0.0)
+        cap = max(0.0, room - pf.short_value(hedge=False))
+        if target < -cap:
+            _engine_event(pf, d, hs, spec.ticker, "hedge_margin_capped",
+                          f"target={target!r} cap={-cap!r} equity={eq!r}")  # fmt: skip
+            state.counters["hedge_margin_capped"] += 1
+            target = -cap
+        else:
+            state.hedge_margin_cap = False
     n = overlay.hedge_order_shares(target, cur, eq, spec.band, close)
     state.hedge_order = None
     if n == 0:
@@ -1529,6 +1554,7 @@ def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
             h.sid, h.ticker, math.ceil(-h.shares), d, h.last_mdv20_usd, h.last_adv_sh_raw,
             0.0, "margin_call",
         )  # fmt: skip
+        state.hedge_cooldown = state.hedge_margin_cap = True  # D-079 (M-7)
     return True
 
 
@@ -3185,13 +3211,13 @@ def short_assumptions(cfg: EngineConfig, *, long_short: bool = False) -> list[st
     """Labelled short-side assumptions for `summary.md` (M2 §9.4, P-4): no borrow, locate or
     rebate data exists, so each line is a stated, costed assumption. `long_short` (M7 §3.2,
     P-M7-3) adds the one-book financing line; the short lines are listed once."""
-    mult = getattr(cfg, "cost_multiplier", 1.0)
     rates = ", ".join(f"{t} {r * 100:g} %" for t, r in cfg.borrow_rates)
     listed = {t for t, _ in cfg.borrow_rates}
     blocked = ", ".join(t.name for t in cfg.cost_tiers if t.name not in listed) or "none"
     return [
         f"ASSUMPTION borrow fee: annual rate by cost tier at signal ({rates}), accrued daily at "
-        f"each close on |shares|·close/252, ×{mult!r} cost multiplier; no locate data",
+        "each close on |shares|·close/252 (rates as in this run's config: a cost variant "
+        "scales them); no locate data",
         f"ASSUMPTION not shortable: tiers {blocked} or raw signal close < "
         f"${cfg.short_min_price:g} (event not_shortable)",
         "ASSUMPTION no short rebate: short-sale proceeds earn 0; dividends are paid by the "

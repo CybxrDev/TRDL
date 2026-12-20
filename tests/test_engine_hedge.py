@@ -359,3 +359,66 @@ def test_d075_hedge_target_counts_pending_resizes(settings: Settings) -> None:
         assert -target == pytest.approx(stock, rel=0.1)  # scaled legs, price drift aside
         checked += 1
     assert checked
+
+
+# ----------------------------------------------------------------------- D-079 (M7 review)
+
+
+def test_d079_m1_hedged_long_book_long_exit_with_negative_cash(settings: Settings) -> None:
+    """M-1: hedge losses take a single-sided long book's cash below zero; a later long exit
+    (net proceeds > 0) must book, not raise `CashError`."""
+    m = mkt()
+    for i in range(42, len(m.sessions)):  # SPY rallies 20 → 40 while the longs stay flat
+        px = min(40.0, 20.0 + (i - 41) * 1.0)
+        m.bar("SPY", i, px, px, px, px, 1e7)
+    pf = dataclasses.replace(PF, hedge=HedgeSpec("SPY", 1.0, 252, 0.02))
+    strat = WPanel(script(m, 40, {"A": 1.0, "B": 1.0}), pf, EQ, ExitSpec(max_hold=23))
+    st = run(settings, m, strat, NOCOST)
+    assert min(r.cash for r in st.equity) < 0
+    assert sorted(t.exit_reason for t in st.trades) == ["time", "time"]
+    assert events(st, "negative_cash")
+    last = st.equity[-1]
+    assert last.equity == pytest.approx(last.cash + last.positions_value)
+
+
+def test_d079_m7_margin_call_hedge_hysteresis(settings: Settings) -> None:
+    """M-7: flat prices, a 150 % long book hedged at 1.9 → the first hedge breaches the margin
+    rule. After the margin cover the hedge is not re-established at the next close, and the
+    re-hedge is capped under the margin ratio, so it does not churn every session."""
+    m = base_mkt("A", "B", "C", "D", "SPY", px=20.0)
+    sc = script(m, 40, {"A": 1.5, "B": 1.5})
+    for i in range(42, len(m.sessions)):
+        for t in ("C", "D"):
+            sc[m.d(i)][sid(t)] = {"beta_h": 1.5}
+    for k, t in enumerate(("C", "D")):
+        sc[m.d(42)][sid(t)]["score"] = float(k)
+    pf = PortfolioSpec(max_positions=4, max_position=1.0, max_gross=1.5,
+                       hedge=HedgeSpec("SPY", 1.9, 252, 0.02))  # fmt: skip
+    st = run(settings, m, WPanel(sc, pf, SizingSpec("fixed", fraction=0.37),
+                                 ExitSpec(max_hold=13)), NOCOST)  # fmt: skip
+    assert st.counters["margin_call"] == 1
+    assert st.counters["hedge_margin_cooldown"] == 1
+    assert st.counters["hedge_margin_capped"] >= 1
+    mc = [f.session for f in st.portfolio.hedge_fills if f.reason == "margin_call"]
+    assert len(mc) == 1
+    later = [f for f in st.portfolio.hedge_fills if f.session > mc[0] and f.reason == "hedge"]
+    assert later and later[0].session > m.d(m.sessions.index(mc[0]) + 1)  # skipped a close
+    cfg_ratio = EngineConfig().short_margin_max_ratio
+    for r in st.equity:  # never again above the margin ratio
+        if r.session > mc[0]:
+            assert -(r.hedge_value or 0.0) <= cfg_ratio * r.equity
+
+
+def test_m7_review_m4_assumption_lines_do_not_claim_a_unit_cost_multiplier() -> None:
+    """m-4: `EngineConfig` has no `cost_multiplier` (variants scale the cost fields), so the
+    report lines must not print "×1.0 cost multiplier" in a cost2 run."""
+    from trdl.engine.engine import short_assumptions
+    from trdl.engine.execution import Schedule, assumptions
+    from trdl.eval.runner import scale_costs
+
+    cfg2 = scale_costs(EngineConfig(), 2.0)
+    lines = short_assumptions(cfg2) + assumptions(Schedule("close", "close"), cfg2)
+    assert lines and not any("×1.0" in ln for ln in lines)
+    r1 = dict(EngineConfig().borrow_rates)
+    t, r = next(iter(cfg2.borrow_rates))
+    assert r == pytest.approx(2 * r1[t]) and f"{t} {r * 100:g} %" in lines[0]

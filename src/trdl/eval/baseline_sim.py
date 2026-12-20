@@ -663,6 +663,8 @@ class BasePanels:
         self._key: tuple[Any, ...] | None = None
         self._panel: pl.DataFrame | None = None
         self._keys: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._sks: dict[str, np.ndarray] = {}  # flag → sid keys of its rows
+        self._spells: _Spells | None = None  # D-079 M-4 universe spells of the chunk
         self._sid_key: dict[str, int] = {}
 
     def get(self, frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
@@ -671,7 +673,7 @@ class BasePanels:
             fn = getattr(self.base, "prepare_with_state", None) if self.stateful else None
             self._panel = (fn or self.base.prepare)(frame, ctx)
             self._key = key
-            self._keys = {}
+            self._keys, self._sks, self._spells = {}, {}, None
         return self._panel
 
     def keys(self, flag: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -692,7 +694,68 @@ class BasePanels:
             )
             got = (idx, day.astype(np.int64), _mix64(sk ^ _mix64(day)))
             self._keys[flag] = got
+            self._sks[flag] = sk
         return got
+
+    def sid_keys(self, flag: str) -> np.ndarray:
+        """The sid hash keys of the current panel's `flag` rows (as `keys`)."""
+        self.keys(flag)
+        return self._sks[flag]
+
+    def spells(self, ctx: PanelContext) -> _Spells:
+        """Seed-independent universe spells of the current panel (D-079 M-4), memoised per
+        chunk: the `u` rows on signal sessions sorted by (sid, session)."""
+        got = self._spells
+        if got is None:
+            assert self._panel is not None
+            p = self._panel
+            pos = {d: k for k, d in enumerate(ctx.sessions)}
+            first = pos[ctx.first_signal_session]
+            uu = p.get_column("u").fill_null(False).to_numpy()
+            ss = p.get_column("session").to_list()
+            sidx_all = np.array([pos.get(d, -1) for d in ss], dtype=np.int64)
+            idx = np.flatnonzero(uu & (sidx_all >= first))
+            sids = p.get_column("sid").to_list()
+            for s_ in {sids[k] for k in idx.tolist()} - self._sid_key.keys():
+                self._sid_key[s_] = int.from_bytes(hashlib.sha256(s_.encode()).digest()[:8], "big")
+            sk = np.array([self._sid_key[sids[k]] for k in idx.tolist()], dtype=np.uint64)
+            sidx = sidx_all[idx]
+            order = np.lexsort((sidx, sk))
+            idx, sk, sidx = idx[order], sk[order], sidx[order]
+            day = np.array([ctx.sessions[k].toordinal() for k in sidx.tolist()], dtype=np.int64)
+            n = len(idx)
+            gstart = np.ones(n, dtype=bool)
+            if n:
+                gstart[1:] = sk[1:] != sk[:-1]
+            brk = gstart.copy()
+            if n:
+                brk[1:] |= sidx[1:] != sidx[:-1] + 1
+            prev_day = np.array([ctx.sessions[k - 1].toordinal() if k > 0 else -1
+                                 for k in sidx.tolist()], dtype=np.int64)  # fmt: skip
+            gend = np.ones(n, dtype=bool)
+            if n:
+                gend[:-1] = gstart[1:]
+            last, fs = ctx.sessions[-1].toordinal(), ctx.first_signal_session.toordinal()
+            got = _Spells(idx, sk, day, prev_day, gstart, brk, gend, last, fs)
+            self._spells = got
+        return got
+
+
+@dataclass(frozen=True)
+class _Spells:
+    """`u` rows of one chunk sorted by (sid key, session): panel row index, sid key, session
+    ordinal, previous calendar session's ordinal, first row of the sid in the chunk, spell
+    start within the chunk (first row or a gap), last row of the sid in the chunk."""
+
+    idx: np.ndarray
+    sk: np.ndarray
+    day: np.ndarray
+    prev_day: np.ndarray
+    gstart: np.ndarray
+    brk: np.ndarray
+    gend: np.ndarray
+    last_day: int
+    first_day: int
 
 
 _M1 = np.uint64(0xBF58476D1CE4E5B9)
@@ -731,12 +794,26 @@ class RandomRankStrategy:
     top `top_n` / `top_n_short` by that score (ties by sid). Exit / sizing / portfolio specs
     and `state_exit` are the base rule's, so per-leg counts, `hold_rank` buffers, weights,
     group caps, stops and rule exits, execution, hedge, vol target and re-weighting are the
-    rule's; selection is the only thing randomised. Scores are redrawn every session, so a
-    held name survives a rebalance iff its fresh random rank is within `hold_rank`."""
+    rule's; selection is the only thing randomised.
 
-    version = "1"
+    D-079 (M-4): a name keeps its random score while it stays in the universe (`u` on
+    consecutive sessions); on each session it is re-drawn with probability `redraw[leg]`
+    (the strategy's realised turnover per rebalance spread over the rebalance interval), so
+    the null turns over like the strategy instead of re-ranking from scratch every rebalance.
+    Score of (sid, t) = the hash score of (sid, epoch), epoch = the spell start or the last
+    re-draw ≤ t (pure hashes; the spell carried across chunks, so chunk-invariant).
+    `redraw = None` → a fresh score every session (the pre-D-079 behaviour)."""
 
-    def __init__(self, name: str, panels: BasePanels, seed: int, params: Mapping[str, Any]) -> None:
+    version = "2"
+
+    def __init__(
+        self,
+        name: str,
+        panels: BasePanels,
+        seed: int,
+        params: Mapping[str, Any],
+        redraw: Sequence[float] | None = None,
+    ) -> None:
         self.name = name
         self.display_name = name
         self._panels = panels
@@ -749,6 +826,41 @@ class RandomRankStrategy:
         self._legs = [("c", "score", "e", pf.top_n, 0)]
         if pf.direction == "long_short":
             self._legs.append(("c_s", "score_s", "e_s", pf.top_n_short, 1))
+        self._redraw = None if redraw is None else tuple(float(x) for x in redraw)
+        # carried spells: [(chunk first day, chunk last day, {leg: {sid key: (day, epoch)}})]
+        self._carry: list[tuple[int, int, dict[int, dict[int, tuple[int, int]]]]] = []
+
+    def _epochs(self, ctx: PanelContext, n: int) -> dict[int, np.ndarray]:
+        """Per leg: the epoch session ordinal of every panel row (0 = not a `u` row)."""
+        assert self._redraw is not None
+        sp = self._panels.spells(ctx)
+        prior = [c for c in self._carry if c[1] < sp.first_day]  # a re-run starts afresh
+        carry_in = prior[-1][2] if prior else {}
+        out: dict[int, np.ndarray] = {}
+        carry_out: dict[int, dict[int, tuple[int, int]]] = {}
+        for _flag, _score, _e, _top, leg in self._legs:
+            rho = self._redraw[leg] if leg < len(self._redraw) else self._redraw[0]
+            coin = random_scores(_mix64(sp.sk ^ _mix64(sp.day.astype(np.uint64))),
+                                 self._seed, leg + 2) < rho  # fmt: skip
+            st = carry_in.get(leg, {})
+            carried = np.zeros(len(sp.idx), dtype=np.int64)
+            cont = np.zeros(len(sp.idx), dtype=bool)
+            for k in np.flatnonzero(sp.gstart).tolist():
+                got = st.get(int(sp.sk[k]))
+                if got is not None and got[0] == sp.prev_day[k]:
+                    cont[k], carried[k] = True, got[1]
+            event = (sp.brk & ~cont) | coin
+            mark = event | cont
+            val = np.where(event, sp.day, carried)
+            pos = np.maximum.accumulate(np.where(mark, np.arange(len(sp.idx)), 0))
+            epoch = val[pos] if len(sp.idx) else val
+            full = np.zeros(n, dtype=np.int64)
+            full[sp.idx] = epoch
+            out[leg] = full
+            ends = np.flatnonzero(sp.gend & (sp.day == sp.last_day))
+            carry_out[leg] = {int(sp.sk[k]): (int(sp.day[k]), int(epoch[k])) for k in ends.tolist()}
+        self._carry = [*prior[-1:], (sp.first_day, sp.last_day, carry_out)]
+        return out
 
     @property
     def params(self) -> Mapping[str, Any]:
@@ -761,8 +873,13 @@ class RandomRankStrategy:
         p = self._panels.get(chunk, ctx)
         n = p.height
         cols = []
+        epochs = self._epochs(ctx, n) if self._redraw is not None else None
         for flag, score, e, top_n, leg in self._legs:
             idx, day, keys = self._panels.keys(flag)
+            if epochs is not None and len(idx):
+                ep = epochs[leg][idx]
+                eday = np.where(ep > 0, ep, day).astype(np.uint64)
+                keys = _mix64(self._panels.sid_keys(flag) ^ _mix64(eday))
             sc = random_scores(keys, self._seed, leg)
             full = np.full(n, np.nan)
             full[idx] = sc

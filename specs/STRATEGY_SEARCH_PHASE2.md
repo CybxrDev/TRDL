@@ -315,7 +315,7 @@ Rules for all ensembles (D-070, M7 §7a):
 - S3 NW alpha vs SPY t ≥ 1.5.
 - S4 Sharpe > 0 at 2× costs (borrow and hedge costs doubled too).
 - S5 `random_select` percentile ≥ 90 % (two-sided draws for long/short).
-- S6 no calendar year > 60 % of net P&L.
+- S6 no calendar year > 60 % of net P&L (calendar-year book P&L from the equity curve, hedge and transfer costs included; D-079).
 - Screen Sharpe > 2.5 ⇒ leak protocol.
 
 Note: for a market-neutral book, S3 over about 5 effective dev years needs a Sharpe of about

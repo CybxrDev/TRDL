@@ -24,12 +24,10 @@ from trdl.eval.ensemble import (
     ensemble_baselines,
     replay,
     sleeve_returns,
-    union_applicable,
 )
 from trdl.eval.runner import Evaluator
 from trdl.safeguards.runlog import RunLog
 from trdl.strategies import strategy_hash as strategy_hash_of
-from trdl.strategies.panel import PortfolioSpec
 
 SHA = "0" * 40
 
@@ -102,7 +100,6 @@ def test_ensemble_baselines_long_short_member_combines_member_seeds(
     ev = EnsembleEvaluator(ens, settings, runlog=log, code_version=clean)
     main = ev.run({}, "dev")
     assert all(s.trades for s in main.sleeves)
-    assert not union_applicable(main)
     n0 = len(log.list_runs())
     seeds = 4
     b1 = ensemble_baselines(ev, main, seeds=seeds)
@@ -157,29 +154,6 @@ def test_member_seed_results_match_its_own_run_baselines(settings: Settings, mkt
                                0, 0.0)  # fmt: skip
             assert d.sharpe == rep.distributions[kind].sharpe
             assert got.engines[kind] == rep.distributions[kind].engine
-
-
-def test_union_applicable_only_for_one_single_side() -> None:
-    class _Strat:
-        def __init__(self, pf: PortfolioSpec) -> None:
-            self.pf = pf
-
-        def portfolio_spec(self) -> PortfolioSpec:
-            return self.pf
-
-    class _S:
-        def __init__(self, d: str) -> None:
-            kw = {"rebalance": "weekly", "top_n": 2, "top_n_short": 2} if d == "long_short" else {}
-            self.strategy = _Strat(PortfolioSpec(direction=d, **kw))  # type: ignore[arg-type]
-
-    class _M:
-        def __init__(self, *dirs: str) -> None:
-            self.sleeves = [_S(d) for d in dirs]
-
-    assert union_applicable(_M("long", "long"))  # type: ignore[arg-type]
-    assert union_applicable(_M("short"))  # type: ignore[arg-type]
-    assert not union_applicable(_M("long", "long_short"))  # type: ignore[arg-type]
-    assert not union_applicable(_M("long", "short"))  # type: ignore[arg-type]
 
 
 def _daily(s):  # noqa: ANN001, ANN202

@@ -111,7 +111,7 @@ def test_screen_evidence_alpha_matches_stats() -> None:
     days = [D(2020, 1, 1) + dt.timedelta(days=i) for i in range(300)]
     b = rng.normal(0, 0.01, 300)
     r = 0.0004 + 0.7 * b + rng.normal(0, 0.005, 300)
-    daily = pl.DataFrame({"session": days, "ret": r})
+    daily = pl.DataFrame({"session": days, "equity": 1e5 * np.cumprod(1 + r), "ret": r})
     bench = pl.DataFrame({"session": days[5:], "ret": b[5:]})  # inner join on sessions
     e = screen_evidence(daily=daily, bench=bench, trades=[(days[-1], 1.0)], sharpe=1.0,
                         cagr=0.1, sharpe_2x=0.5, cagr_2x=0.05)  # fmt: skip
@@ -207,3 +207,27 @@ def test_cli_screen(
     assert "screen verdict: FAIL" in out and "S5" in out.split("screen verdict:")[1]
     assert cli.main(["eval", "screen", str(rule), "--param", "bad"]) == cli.EXIT_USAGE
     assert cli.main(["eval", "screen", str(rule), "--param", "nope=1"]) == cli.EXIT_USAGE
+
+
+def test_d079_m3_s6_uses_book_pnl_not_trade_pnl() -> None:
+    """M-3: S6 is judged on calendar-year equity P&L (hedge P&L, borrow, transfer costs
+    included). Trades say all P&L came in 2021; the book (a hedge lost 2021's gain back and
+    earned in 2020) is evenly split."""
+    import polars as pl
+
+    from trdl.eval.screen import book_pnl
+
+    days = [D(2020, 6, 1), D(2020, 12, 31), D(2021, 6, 1), D(2021, 12, 31)]
+    eq = [100_000.0, 101_000.0, 101_500.0, 102_000.0]
+    daily = pl.DataFrame({"session": days, "equity": eq,
+                          "ret": [0.0] + [eq[i] / eq[i - 1] - 1 for i in range(1, 4)]})  # fmt: skip
+    assert book_pnl(daily) == [(days[0], 0.0), (days[1], 1000.0), (days[2], 500.0),
+                               (days[3], 500.0)]  # fmt: skip
+    e = screen_evidence(daily=daily, bench=None, trades=[(D(2021, 12, 31), 2000.0)],
+                        sharpe=1.0, cagr=0.1, sharpe_2x=0.5, cagr_2x=0.05)  # fmt: skip
+    assert e.n_trades == 1
+    assert e.net_pnl == pytest.approx(2000.0)
+    assert e.max_year_share == pytest.approx(0.5)
+    # first-session P&L is measured against the equity before it (initial cash)
+    d1 = pl.DataFrame({"session": [D(2020, 1, 2)], "equity": [101_000.0], "ret": [0.01]})
+    assert book_pnl(d1)[0][1] == pytest.approx(1000.0)

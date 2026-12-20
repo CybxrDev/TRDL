@@ -23,6 +23,7 @@ from trdl.dsl.ensemble import load_ensemble
 from trdl.dsl.parser import parse
 from trdl.eval.baseline_sim import load_market
 from trdl.eval.ensemble import (
+    PER_MEMBER_NOTE,
     EnsembleEvaluator,
     FoldResult,
     MemberStability,
@@ -30,10 +31,10 @@ from trdl.eval.ensemble import (
     c8_members,
     ensemble_baselines,
     ensemble_verdict,
+    member_seed_curves,
     member_stability,
     oos_folds,
     union_market,
-    union_templates,
     yearly_folds,
 )
 from trdl.eval.holdout_flow import (
@@ -172,7 +173,7 @@ def la_world(settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     return m, ens, log
 
 
-def test_union_baselines_use_all_members_trades_and_universes(settings: Settings, la_world):
+def test_union_market_and_per_member_baselines(settings: Settings, la_world):
     _m, ens, log = la_world
     ev = EnsembleEvaluator(ens, settings, runlog=log, code_version=clean)
     main = ev.run({}, "dev")
@@ -189,19 +190,14 @@ def test_union_baselines_use_all_members_trades_and_universes(settings: Settings
         assert got == set().union(*each)
         differs |= any(e != got for e in each)
     assert differs  # the union is not just the first member's market
-    # templates: every trade of every sleeve, sizes rescaled by the sleeve's capital share
-    tpl = union_templates(main)
-    assert len(tpl) == sum(len(s.trades) for s in main.sleeves) == len(main.trades)
-    assert [t.signal_session for t in tpl] == sorted(t.signal_session for t in tpl)
-    assert max(t.frac for t in tpl) < 0.1  # 10 % / 5 % of a sleeve holding ~half the equity
-    # deterministic, seeded by the ensemble hash, one portfolio per seed, never trials
+    # deterministic, per-member seeds combined along the weight path, never trials
     n0 = len(log.list_runs())
     b1 = ensemble_baselines(ev, main, seeds=12)
     b2 = ensemble_baselines(ev, main, seeds=12, log=False)
     for k in ("random_select", "random_timing"):
         assert b1.distributions[k].sharpe == b2.distributions[k].sharpe
         assert b1.distributions[k].k == 12
-        assert max(b1.distributions[k].n_trades) <= len(tpl)
+        assert b1.distributions[k].notes[0] == PER_MEMBER_NOTE
     assert b1.strategy_hash == main.strategy_hash
     new = log.list_runs()[n0:]
     assert {r.run_kind for r in new} == {"baseline"} and not any(r.counts_as_trial for r in new)
@@ -376,3 +372,71 @@ def test_ensemble_frozen_member_edit_and_registration_checked(settings: Settings
     other.write_text(ens.read_text().replace("name: pair", "name: other"))
     with pytest.raises(FreezeError):
         freeze(other, settings, "ev-ens", runlog=log, code_version=clean)
+
+
+# --------------------------------------------------------------------------- D-079 (M-2)
+
+MEMBER_OV = {"dip": "0.95", "sl": "3%", "tp": "6%"}  # the ensemble's params for member "a"
+
+
+def _freeze_member_a(settings: Settings, log: RunLog, ens: Path, rep_from: str) -> str:
+    """Freeze member `a` alone with the ensemble's params (a planted PROMISING eval reusing
+    the ensemble eval's research period and metrics)."""
+    from trdl.dsl.strategy import load_rule
+
+    a = ens.with_name("a.trdl")
+    cs = load_rule(a.read_text(), overrides=MEMBER_OV)
+    h = strategy_hash_of(cs, EngineConfig())
+    rep = json.loads((log.path.parent.parent / "evals" / rep_from / "report.json").read_text())
+    rep = {k: v for k, v in rep.items() if k not in ("eval_id", "eval_kind", "strategy_hash")}
+    _plant_eval(log, "ev-a", h, rep, "PROMISING")
+    freeze(a, settings, "ev-a", MEMBER_OV, runlog=log, code_version=clean)
+    return h
+
+
+def test_d079_m2_ensemble_holdout_consumes_member_holdouts(settings: Settings, ho_world):
+    """M-2: after an ensemble's holdout run (its component rows hold every member's holdout
+    result) a member frozen alone cannot be unlocked for a 'first look'."""
+    m, ens, log = ho_world
+    h = _ens_research_eval(settings, log, m, ens, "ev-ens")
+    freeze(ens, settings, "ev-ens", runlog=log, code_version=clean)
+    unlock(settings, h, "ensemble holdout (synthetic)", runlog=log, code_version=clean)
+    run_holdout(settings, h, runlog=log, code_version=clean, seeds=200)
+    ha = _freeze_member_a(settings, log, ens, "ev-ens")
+    assert ha != h
+    with pytest.raises(HoldoutError, match="holdout already consumed"):
+        unlock(settings, ha, "member first look", runlog=log, code_version=clean)
+    assert log.get_unlock(ha) is None
+
+
+def test_d079_m2_unlocked_member_blocks_the_ensemble(settings: Settings, ho_world):
+    """M-2, reverse order: a member unlocked alone blocks an ensemble that contains it."""
+    m, ens, log = ho_world
+    h = _ens_research_eval(settings, log, m, ens, "ev-ens")
+    freeze(ens, settings, "ev-ens", runlog=log, code_version=clean)
+    ha = _freeze_member_a(settings, log, ens, "ev-ens")
+    unlock(settings, ha, "member holdout", runlog=log, code_version=clean)
+    with pytest.raises(HoldoutError, match="holdout already consumed"):
+        unlock(settings, h, "ensemble holdout", runlog=log, code_version=clean)
+
+
+def test_d079_b1_single_sided_ensemble_null_is_sized_like_the_sleeves(
+    settings: Settings, la_world
+) -> None:
+    """B-1: an all-long ensemble's random null (formerly the union path: one E0 book with
+    every member's trades scaled by w_k) trades at the sleeves' own size (full sleeve capital,
+    D-075), so it does not pay ~1/w_k times the strategy's commission drag."""
+    _m, ens, log = la_world
+    ev = EnsembleEvaluator(ens, settings, runlog=log, code_version=clean)
+    main = ev.run({}, "dev")
+    assert {s.strategy.portfolio_spec().direction for s in main.sleeves} == {"long"}
+    rep = ensemble_baselines(ev, main, seeds=6, log=False)
+    for kind in ("random_select", "random_timing"):
+        assert rep.distributions[kind].notes[0] == PER_MEMBER_NOTE
+    per = member_seed_curves(ev, main, seeds=6, kinds=("random_select",))
+    res = per["random_select"][0]
+    rnd = [t.entry_notional for r in res for t in r.trades]
+    own = [t.shares_entry * t.entry_fill for s in main.sleeves for t in s.trades]
+    assert rnd and own
+    ratio = (sum(rnd) / len(rnd)) / (sum(own) / len(own))
+    assert 0.5 < ratio < 2.0  # same order as the sleeves' positions, not w_k (1/2) of them

@@ -598,3 +598,18 @@ def test_t_la_eng_m7_perturbing_bars_after_cut_keeps_earlier_decisions(
 
 def test_panel_columns_unchanged() -> None:
     assert "weight" not in PANEL_COLUMNS and "grp" not in PANEL_COLUMNS
+
+
+def test_m7_review_m3_pending_resize_follows_a_rename(settings: Settings) -> None:
+    """m-3: a resize decided at r2 for A fills at r2+1 even though A continues as A2 (D-032
+    rename) on that session; it used to be dropped as `resize_skipped not_held`."""
+    m, r1, r2 = _drift_mkt()
+    m.drop("A", *range(r2 + 1, len(m.sessions)))
+    m.flat("A2", 22.0, lo=r2 + 1)
+    m.successors.append(("A", "A2"))
+    pf = dataclasses.replace(WK, max_position=0.5, reweight=True, reweight_band=0.01)
+    st = run(settings, m, WPanel(_drift_script(m, r1, r2), pf), NOCOST)
+    assert events(st, "rename_continuation")
+    assert not [e for e in events(st, "resize_skipped") if "not_held" in e.detail]
+    ra = resizes(st, "A2")
+    assert [(r.session, r.shares) for r in ra] == [(m.d(r2 + 1), -113)]

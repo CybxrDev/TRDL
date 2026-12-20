@@ -24,6 +24,10 @@ Invariants.
   `FrozenError` (a `HoldoutError`).
 * **Unlock** (`unlock`) = the existing append-only `HoldoutLock.unlock` (once per hash, binds
   the code git sha, D-006/D-022) gated additionally on a valid frozen record and a clean tree.
+  D-079 (M-2): an ensemble consumes the holdout of every member. An unlock is refused when
+  any rule it runs (the rule itself, or each member of an ensemble) — identified by strategy
+  hash or by (rule body hash, resolved params) — already has a holdout-touching run-log row
+  (`component` rows included) or belongs to another unlocked strategy.
 * **Holdout evaluation** (`run_holdout`) reads only the frozen record — never the live rule
   file. It refuses (before any data read) without an unlock, with a dirty tree or a code sha
   different from the unlock's, on a second attempt (an earlier `holdout` eval row or `ok`
@@ -477,9 +481,64 @@ def unlock(
     log = runlog or RunLog.from_settings(settings)
     if fr.is_ensemble:
         _load_ensemble_checked(settings, fr.source, log)  # still registered
+    if log.get_unlock(strategy_hash) is None:  # a repeat unlock keeps its own error
+        _refuse_consumed_members(settings, fr, log)
     return HoldoutLock(log, clock=clock, git_sha=lambda: cv.sha).unlock(
         strategy_hash, reason, fr.display_name
     )
+
+
+Identity = tuple[str, str]  # (rule_body_hash, canonical resolved params)
+
+
+def _rules_of(settings: Settings, fr: FrozenRule) -> tuple[set[str], set[Identity]]:
+    """D-079 (M-2): strategy hashes and (rule body hash, params) of every rule `fr` runs on
+    the holdout: the rule itself, or every member of a frozen ensemble (hashes under the
+    ensemble's engine config, as its `component` rows log them)."""
+    from trdl.dsl.strategy import load_rule
+    from trdl.strategies import strategy_hash as shash_of
+
+    hashes, ids = {fr.strategy_hash}, set()
+    if fr.is_ensemble:
+        le = _load_ensemble_checked(settings, fr.source, None)
+        strats = [lm.strategy for lm in le.members]
+    else:
+        strats = [load_rule(fr.source, overrides=dict(fr.overrides),
+                            allow_off_grid=fr.allow_off_grid)]  # fmt: skip
+    for st in strats:
+        hashes.add(shash_of(st, fr.cfg()))  # type: ignore[arg-type]
+        ids.add((str(st.rule_body_hash), canonical_json(dict(st.params))))
+    return hashes, ids
+
+
+def _refuse_consumed_members(settings: Settings, fr: FrozenRule, log: RunLog) -> None:
+    """D-079 (M-2): refuse an unlock whose rules already touched the holdout (any run-log row
+    under an unlock, `component` rows included) or belong to another unlocked strategy (an
+    unlocked ensemble consumes its members; an unlocked member blocks the ensemble)."""
+    hashes, ids = _rules_of(settings, fr)
+    for r in log.list_runs():
+        if r.holdout_unlock_id is None:
+            continue
+        if r.strategy_hash in hashes or (str(r.rule_body_hash), r.params_json) in ids:
+            raise HoldoutError(
+                f"holdout already consumed: run {r.run_id} ({r.run_kind}, "
+                f"{r.strategy_name}) ran a rule of strategy {fr.strategy_hash} on the holdout "
+                "(D-079: an ensemble consumes the holdout of every member)"
+            )
+    for u in log.list_unlocks():
+        if u.strategy_hash == fr.strategy_hash:
+            continue
+        try:
+            o_hashes, o_ids = _rules_of(settings, load_frozen(settings, u.strategy_hash,
+                                                              recompile=False))  # fmt: skip
+        except Exception:  # noqa: BLE001 - no usable frozen record: compare the hash only
+            o_hashes, o_ids = {u.strategy_hash}, set()
+        if hashes & o_hashes or ids & o_ids:
+            raise HoldoutError(
+                f"holdout already consumed: unlock {u.unlock_id} ({u.strategy_name}) shares a "
+                f"rule with strategy {fr.strategy_hash} (D-079: an ensemble consumes the "
+                "holdout of every member)"
+            )
 
 
 # --------------------------------------------------------------------------- verdict

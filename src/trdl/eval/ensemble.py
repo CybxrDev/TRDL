@@ -43,11 +43,11 @@ Invariants.
   `trades.csv` (all sleeve trades, `sleeve` column first, ensemble units),
   `sleeves.csv`, `weights.csv`, `rebalance_costs.csv`, `ensemble.trdl-ens` (canonical text).
   `results_hash = results_hash_of(trades.csv, equity.csv)`; deterministic.
-* **Random baselines** (`ensemble_baselines`, D-070): one random portfolio per seed over the
-  UNION of all members' trades (each sleeve trade's signal session and hold, its size rescaled
-  by the sleeve's capital share), drawn from the union of the members' point-in-time universes
-  (`UnionUniverse`), seeds derived from the ensemble strategy hash. SPY / EW come from the same
-  union market. Logged as `baseline` (holdout: `holdout_baseline`) summary rows, never trials;
+* **Random baselines** (`ensemble_baselines`, D-070, D-077, D-079 B-1): per member, its own
+  random baselines (own seeds and rules, at the full sleeve capital); seed i of every member
+  is combined along the ensemble's weights and transfer-cost path (`member_seed_curves`).
+  SPY / EW come from the union of the members' point-in-time universes (`UnionUniverse`,
+  `union_market`). Logged as `baseline` (holdout: `holdout_baseline`) summary rows, never trials;
   on the holdout the market read is gated by the ensemble's unlock and strategy hash.
 * **Verdict** (D-070, replaces §7a.2 "N/A (no params)"): C7 = OOS consistency, ≥ 3 of the
   yearly folds 2020–2024 with net return > 0 (`oos_folds` on the R run's equity; every fold is
@@ -1030,55 +1030,6 @@ def union_market(ev: EnsembleEvaluator, main: EnsembleOutcome, unlock: Any = Non
                        gate_hash=main.strategy_hash)  # fmt: skip
 
 
-def union_templates(main: EnsembleOutcome) -> list[Any]:
-    """Trade templates of the union of all members' trades: each sleeve trade's signal
-    session and realised hold, its size fraction rescaled from the sleeve's equity to the
-    ensemble's (× the sleeve's capital share at the signal session, before any reset).
-    Ordered by (signal session, sleeve id order, sleeve template order)."""
-    from trdl.eval.baselines import TradeTemplate, trade_templates
-
-    comb = main.combination
-    assert comb is not None
-    sidx = {d: i for i, d in enumerate(comb.sessions)}
-    k_n = len(main.sleeves)
-    keyed = []
-    for k, s in enumerate(main.sleeves):
-        for j, t in enumerate(trade_templates(s.trades, _sleeve_daily(s))):
-            i = sidx[t.signal_session]
-            tot = math.fsum(comb.capital[q][i] for q in range(k_n))
-            share = comb.capital[k][i] / tot if tot > 0 else 0.0
-            keyed.append(((t.signal_session, k, j),
-                          TradeTemplate(t.signal_session, t.hold, t.frac * share)))  # fmt: skip
-    keyed.sort(key=lambda x: x[0])
-    return [t for _, t in keyed]
-
-
-def union_rules(main: EnsembleOutcome) -> Any:
-    """Matched (signal-mode) random-portfolio rules for the union: one direction (members must
-    agree), the largest member `max_position`, gross capped at the largest member cap (none if
-    any member has none)."""
-    from trdl.eval.baseline_sim import SimRules
-
-    pfs = [s.strategy.portfolio_spec() for s in main.sleeves]
-    dirs = {pf.direction for pf in pfs}
-    if len(dirs) != 1 or not dirs <= {"long", "short"}:
-        raise ValueError(f"ensemble random baselines need members of one direction, got {dirs}")
-    base = SimRules.of(pfs[0], rebalance=False, matched=True)
-    gross = [pf.max_gross for pf in pfs]
-    return dataclasses.replace(
-        base,
-        max_position=max(float(pf.max_position or 1.0) for pf in pfs),
-        max_gross=None if any(g is None for g in gross) else max(gross),  # type: ignore[type-var]
-    )
-
-
-def union_applicable(main: EnsembleOutcome) -> bool:
-    """The union path (`union_rules`) expresses the members: all single-sided, one
-    direction. Else the per-member path (`member_seed_curves`, D-077)."""
-    dirs = {s.strategy.portfolio_spec().direction for s in main.sleeves}
-    return len(dirs) == 1 and dirs <= {"long", "short"}
-
-
 PER_MEMBER_NOTE = (
     "per-member baselines (D-077, M7 §7a.3): each member's own random baselines (its own "
     "seeds and rules), seed index i of every member combined along the ensemble's weights "
@@ -1163,17 +1114,14 @@ def ensemble_baselines(
 ) -> Any:
     """Random-entry baselines of an ensemble run (D-070) → `BaselineReport`.
 
-    * Single-sided members of one direction (`union_applicable`): ONE random portfolio per
-      seed over the union of all members' trades (`union_templates`, matched signal mode for
-      every kind) drawn from the union of the members' universes (`union_market`), simulated
-      at the ensemble's capital with the ensemble's seeds (`seed_of(ensemble strategy hash,
-      …)`). The random portfolio pays no sleeve transfer costs (conservative).
-    * Otherwise (a long_short member, or members of different directions; D-077, M7 §7a.3):
-      `member_seed_curves` — each member's own random baselines (its own seeds, its own
-      rules), seed index i of every member combined along the ensemble's weights and
-      transfer-cost path (`replay`).
+    Every ensemble (D-079 B-1; D-077, M7 §7a.3) uses `member_seed_curves`: each member's own
+    random baselines (its own seeds and rules, at the full sleeve capital like the member
+    itself, D-075), seed index i of every member combined along the ensemble's weights and
+    transfer-cost path (`replay`). The former union path (one book of E0 holding every
+    member's trades scaled by its weight) sized the null's positions at w_k of the
+    strategy's and so charged it far more commission drag; it is removed.
 
-    SPY / EW lines come from the union market in both cases."""
+    SPY / EW lines come from the union of the members' universes (`union_market`)."""
     from trdl.eval.baselines import (
         BAND_KIND,
         RANDOM_KINDS,
@@ -1183,7 +1131,6 @@ def ensemble_baselines(
         distribution,
         ew_index,
         period_key,
-        run_random,
         spy_buy_and_hold,
     )
 
@@ -1198,29 +1145,16 @@ def ensemble_baselines(
     strat_tr = em.total_return(main.daily["equity"].to_list(), e0)
     dists = {}
     band = None
-    if union_applicable(main):
-        templates = union_templates(main)
-        rules = union_rules(main)
-        for kind in kinds or RANDOM_KINDS:
-            t1 = time.perf_counter()
-            res = run_random(mk, kind, templates, rules, ev.cfg,
-                             strategy_hash=main.strategy_hash, seeds=seeds)  # fmt: skip
-            if kind == BAND_KIND:
-                band = SeedBand.of(mk.sessions, [r.equity for _, r in res])
-            dists[kind] = distribution(kind, [r for _, r in res], e0, main.metrics.sharpe,
-                                       strat_tr, len(main.trades), time.perf_counter() - t1,
-                                       mode="signal")  # fmt: skip
-    else:
-        t1 = time.perf_counter()
-        per = member_seed_curves(ev, main, seeds=seeds, kinds=kinds or RANDOM_KINDS,
-                                 unlock=unlock)  # fmt: skip
-        secs = (time.perf_counter() - t1) / max(1, len(per))
-        for kind, (res, mode, engine, notes) in per.items():
-            if kind == BAND_KIND:
-                band = SeedBand.of(mk.sessions, [r.equity for r in res])
-            dists[kind] = distribution(kind, res, e0, main.metrics.sharpe, strat_tr,
-                                       len(main.trades), secs, mode=mode, engine=engine,
-                                       notes=notes)  # fmt: skip
+    t1 = time.perf_counter()
+    per = member_seed_curves(ev, main, seeds=seeds, kinds=kinds or RANDOM_KINDS,
+                             unlock=unlock)  # fmt: skip
+    secs = (time.perf_counter() - t1) / max(1, len(per))
+    for kind, (res, mode, engine, notes) in per.items():
+        if kind == BAND_KIND:
+            band = SeedBand.of(mk.sessions, [r.equity for r in res])
+        dists[kind] = distribution(kind, res, e0, main.metrics.sharpe, strat_tr,
+                                   len(main.trades), secs, mode=mode, engine=engine,
+                                   notes=notes)  # fmt: skip
     spy = spy_buy_and_hold(mk, ev.cfg)
     ew_g, ew_n = ew_index(mk, ev.cfg)
     report = BaselineReport(
@@ -1281,9 +1215,6 @@ __all__ = [
     "sleeve_returns",
     "sleeve_scales",
     "target_weights_fn",
-    "union_applicable",
     "union_market",
-    "union_rules",
-    "union_templates",
     "yearly_folds",
 ]

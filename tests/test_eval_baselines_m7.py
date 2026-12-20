@@ -367,9 +367,10 @@ GOLDEN = {
         "csv": "e2d82b37a5a18f7c270782560d5ea703b6eed6f2b522e14c0ecfc0cc9a6d722c",
     },
     "rebalance": {
-        "random_select": "f46cecdbbae29d22be3de74d1f19c3f6e7d46d5561687e8d20dc672ad5343ec7",
+        # D-079 (M-4): persistent scores re-drawn at the strategy's turnover (was f46cecdb…)
+        "random_select": "70a9a05001c61dc4dfa1dd7eb2d8da6d34aed722ed501ef47740ccdb3b67a9f5",
         "random_timing": "bf0eef50387c29fe7848a6fa68a7c74de09f23571d211beefd332c5a47f32485",
-        "csv": "9bf1d35252bca0b66d599bab6746cb598392aaef6d8de01f1b4ab54dbe875f6f",
+        "csv": "7e5d5a9fa165083968659ca60af006f9700f6826173abc937189b094fefde488",  # D-079
     },
 }
 
@@ -411,3 +412,82 @@ def test_cli_screen_long_short_hedge_next_close(
     base = [r for r in runs if r.run_kind == "baseline" and r.strategy_name ==
             "baseline_random_select"]  # fmt: skip
     assert base and json.loads(base[-1].metrics_json)["baseline_engine"] == "full"
+
+
+# --------------------------------------------------------------------------- D-079 (M-4)
+
+
+def _replacement(sess: np.ndarray, sid: np.ndarray, top_n: int) -> float:
+    """Mean share of the picked set replaced from one rebalance to the next."""
+    by: dict[int, set[int]] = {}
+    for s, x in zip(sess.tolist(), sid.tolist(), strict=True):
+        by.setdefault(s, set()).add(x)
+    seq = [by[k] for k in sorted(by)]
+    return float(np.mean([len(b - a) / top_n for a, b in zip(seq, seq[1:], strict=False)]))
+
+
+def test_d079_m4_fast_rebalance_null_turns_over_like_the_strategy(
+    settings: Settings, mkt: Mkt
+) -> None:
+    """M-4: random scores persist between rebalances and are re-drawn at the strategy's
+    realised turnover, so the null's turnover is close to the strategy's, far below fresh
+    draws every rebalance."""
+    ev, spec, main, strat, store, mk, tpl, _ = _setup(settings, mkt, REBAL)
+    pf = strat.portfolio_spec()
+    n_reb = B.rebalance_sessions(mk.sessions, mk.prev_session, pf.rebalance)
+    tau = B.realised_turnover(main.trades, "long", pf.top_n, n_reb)
+    assert 0.0 < tau < 0.9
+    rules = SimRules.of(pf, rebalance=True, matched=False)
+    cands = B._Candidates(mk, ev.cfg, False)
+
+    def rep(turnover: float) -> float:
+        out = []
+        for i in range(8):
+            p = B.random_rebalance_picks(mk, rules, 0.25, cands, B.make_rng(100 + i),
+                                         turnover=turnover)  # fmt: skip
+            out.append(_replacement(p.sess, p.sid, pf.top_n))
+        return float(np.mean(out))
+
+    fresh, matched, frozen = rep(1.0), rep(tau), rep(0.0)
+    assert frozen < matched < fresh
+    assert abs(matched - tau) < 0.25 and frozen < 0.5 * tau
+
+
+def test_d079_m4_full_engine_scores_persist_within_universe_spells(
+    settings: Settings, mkt: Mkt
+) -> None:
+    """M-4 (full engine): with re-draw rate 0 a name's score is constant while it stays in the
+    universe on consecutive sessions, across chunk boundaries too; a re-run is identical."""
+    ev, spec, main, strat, store, mk, tpl, panels = _setup(settings, mkt, LS_REBAL)
+    strats, notes = B.full_engine_seeds("random_select", mk, tpl, strat, panels, ev.cfg,
+                                        strategy_hash=main.strategy_hash, seeds=1,
+                                        trades=main.trades)  # fmt: skip
+    assert "D-079" in notes[1] and strats[0]._redraw is not None
+    seen: list = []
+
+    class Spy(RandomRankStrategy):
+        def prepare(self, frame, ctx):
+            out = super().prepare(frame, ctx)
+            seen.append((ctx, out))
+            return out
+
+    spy = Spy("spy", panels, strats[0]._seed, {}, redraw=(0.0, 0.0))
+    st1 = _batch(ev, spec, strat, store, [spy], panels)[0]
+    assert len(seen) > 1  # several chunks
+    rows: dict[str, dict[dt.date, float]] = {}
+    cal: list[dt.date] = []
+    for ctx, out in seen:
+        cal += [d for d in ctx.sessions if d >= ctx.first_signal_session]
+        for sid_, d, sc in out.filter(out["c"]).select("sid", "session", "score").iter_rows():
+            rows.setdefault(sid_, {})[d] = sc
+    nxt = dict(zip(cal, cal[1:], strict=False))
+    same = 0
+    for by in rows.values():
+        for d, sc in by.items():
+            if nxt.get(d) in by:  # a candidate on consecutive sessions ⇒ same universe spell
+                assert by[nxt[d]] == sc
+                same += 1
+    assert same > 50
+    seen.clear()
+    st2 = _batch(ev, spec, strat, store, [spy], panels)[0]  # same object re-run from scratch
+    assert [r.equity for r in st2.equity] == [r.equity for r in st1.equity]
