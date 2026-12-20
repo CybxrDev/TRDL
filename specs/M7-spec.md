@@ -114,7 +114,7 @@ portfolio:
 
 ### 3.2 Engine semantics
 - Long and short legs are selected independently from `(c, e, score)` and `(c_s, e_s, score_s)`. In signal mode each leg has its own slots; in rebalance mode each leg runs its own `hold_rank` buffer.
-- **Side conflict.** A sid that is a candidate on both legs at t is dropped from both (event `side_conflict`).
+- **Side conflict.** A sid SELECTED on both legs at t (after each leg's ranking, slots and group caps) is dropped from both (event `side_conflict`); the freed slots are not refilled. Being a candidate on both legs is no conflict (D-077).
   - A sid held on one leg is never entered on the other while it is held or its exit is pending.
   - A held sid whose own-leg rank drops out gets `rebalance_out`. It can enter the other leg at a later rebalance after the exit fills.
   - The portfolio is keyed by sid, so a sid can never hold two positions.
@@ -284,7 +284,7 @@ rebalance: monthly             # sleeve re-weighting: monthly | quarterly | neve
   - Since member sims ran at fixed capital, a sleeve's return series is applied to its reset capital (returns are treated as scale-invariant; documented approximation, bounded by the volume caps already applied at `w_k · E0`).
 - **Inverse-vol weights** at t: `w_k ∝ 1/σ_k`, with σ from sleeve daily returns over the last N sessions ≤ t (past only). Fewer than N/2 observations → equal weights.
 - **Outputs.** Ensemble `equity.csv`, per-sleeve equity, the weights path, sleeve rebalance costs and the combined trade list (with a `sleeve` column). Metrics feed the normal verdict machinery.
-- **Random baselines.** The weighted combination of the members' random baselines, with the same seeds per member and the same weights path.
+- **Random baselines.** The weighted combination of the members' random baselines, with the same seeds per member and the same weights path. Implemented for ensembles with a long_short member (or members of different directions): each member's own seeds, seed index i of every member combined by `replay` on the weights and transfer-cost path (D-077); all-single-sided one-direction ensembles keep the union path (D-070).
 
 ---
 

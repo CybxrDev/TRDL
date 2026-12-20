@@ -2088,22 +2088,24 @@ def _long_short(
     d: dt.date,
     plan: Plan,
 ) -> None:
-    """M7 §3.2 on the close of d for a long_short book: side conflicts (a sid that is a
-    candidate on both legs is dropped from both, event `side_conflict`), then each leg selects
-    on its own (`(c, e, score)` / `(c_s, e_s, score_s)`), with its own slots (signal mode) or
-    `hold_rank` buffer (rebalance mode). A sid held — or pending — on either leg is never
-    entered (the book is keyed by sid), so a long whose rank drops can enter the short leg
-    only at a later decision after its exit filled. `max_new_per_day` caps the new entries of
-    both legs together, taken alternately by rank (long 1, short 1, long 2, …). Entries are
-    queued short leg first, so at the fill point the short-sale proceeds are credited before
-    the long buys; sizing per leg (`Plan.leg`, leg budgets for `weight`)."""
+    """M7 §3.2 on the close of d for a long_short book: each leg selects on its own
+    (`(c, e, score)` / `(c_s, e_s, score_s)`), with its own slots (signal mode) or `hold_rank`
+    buffer (rebalance mode); then side conflicts (D-077: a sid SELECTED on both legs, after
+    each leg's ranking/slots, is dropped from both, event `side_conflict`; the freed slots are
+    not refilled). Being a candidate on both legs is no conflict. A sid held — or pending —
+    on either leg is never entered (the book is keyed by sid), so a long whose rank drops can
+    enter the short leg only at a later decision after its exit filled. `max_new_per_day` caps
+    the new entries of both legs together, taken alternately by rank (long 1, short 1, long 2,
+    …). Entries are queued short leg first, so at the fill point the short-sale proceeds are
+    credited before the long buys; sizing per leg (`Plan.leg`, leg budgets for `weight`)."""
     rebalance = plan.rebalance != "daily"
     if rebalance:
         state.counters["rebalance_sessions"] += 1
-    views = _leg_views(state, sig_d, day, d)
+    views = _leg_views(sig_d)
     legs = (plan.leg(False), plan.leg(True))
     picks = [_leg_select(state, v, day, d, leg, rebalance) for leg, v in zip(legs, views,
                                                                          strict=True)]  # fmt: skip
+    picks = _drop_side_conflicts(state, picks, day, d)
     if plan.max_new_per_day is not None:
         lo, so = _interleave_cap(picks[0][0], picks[1][0], plan.max_new_per_day)
         dropped = picks[0][0].height + picks[1][0].height - lo.height - so.height
@@ -2118,28 +2120,40 @@ def _long_short(
 
 
 def _leg_views(
-    state: SimState, sig_d: pl.DataFrame | None, day: pl.DataFrame, d: dt.date
+    sig_d: pl.DataFrame | None,
 ) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
-    """(long view, short view) of the signal rows of d with the side conflicts removed. The
-    short view carries `c_s, e_s, score_s` under the names `c, e, score`."""
+    """(long view, short view) of the signal rows of d. The short view carries `c_s, e_s,
+    score_s` under the names `c, e, score`. Side conflicts are resolved on the selections
+    (`_drop_side_conflicts`, D-077), not here."""
     if sig_d is None:
         return None, None
-    conf = pl.col("c") & pl.col("c_s")
-    conflicts = sorted(sig_d.filter(conf)["sid"].to_list())
-    if conflicts:
-        pf = state.portfolio
-        tick = _rows(day, conflicts)
-        for s in conflicts:
-            ticker = tick[s]["ticker"] if s in tick else ""
-            _engine_event(pf, d, s, ticker, "side_conflict", "candidate on both legs")
-        state.counters["side_conflict"] += len(conflicts)
-    long_v = sig_d.with_columns((pl.col("c") & ~conf).alias("c"), (pl.col("e") & ~conf).alias("e"))
     short_v = sig_d.with_columns(
-        (pl.col("c_s") & ~conf).alias("c"),
-        (pl.col("e_s") & ~conf).alias("e"),
-        pl.col("score_s").alias("score"),
+        pl.col("c_s").alias("c"), pl.col("e_s").alias("e"), pl.col("score_s").alias("score")
     )
-    return long_v, short_v
+    return sig_d, short_v
+
+
+def _drop_side_conflicts(
+    state: SimState,
+    picks: list[tuple[pl.DataFrame, list[str]]],
+    day: pl.DataFrame,
+    d: dt.date,
+) -> list[tuple[pl.DataFrame, list[str]]]:
+    """D-077: a sid chosen on both legs at the close of d (after each leg's ranking, slots and
+    group caps) is dropped from both, event `side_conflict`. Continuing names never conflict:
+    a held sid is busy on the other leg (`_leg_select`)."""
+    (lo, lc), (so, sc) = picks
+    conflicts = sorted(set(lo["sid"].to_list()) & set(so["sid"].to_list()))
+    if not conflicts:
+        return picks
+    pf = state.portfolio
+    tick = _rows(day, conflicts)
+    for s in conflicts:
+        ticker = tick[s]["ticker"] if s in tick else ""
+        _engine_event(pf, d, s, ticker, "side_conflict", "selected on both legs")
+    state.counters["side_conflict"] += len(conflicts)
+    keep = ~pl.col("sid").is_in(conflicts)
+    return [(lo.filter(keep), lc), (so.filter(keep), sc)]
 
 
 def _leg_select(

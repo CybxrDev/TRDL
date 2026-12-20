@@ -219,19 +219,55 @@ def test_not_shortable_skips_only_the_short(settings: Settings) -> None:
 
 
 def test_side_conflict_dropped_from_both_legs(settings: Settings) -> None:
-    m = base_mkt("A", "B", "C")
-    r1, r2 = _rebal_sessions(m, "weekly")[:2]
+    """D-077: the conflict is tested on the names SELECTED on both legs (after ranking/slots),
+    not on candidates. Was: every candidate of both legs was dropped, and a held long
+    that became a short candidate was sent out — that rule made a shared `when` trade nothing."""
+    m = base_mkt("A", "B", "C", "D")
+    r1, r2, r3 = _rebal_sessions(m, "weekly")[:3]
     script = {
-        m.d(r1): day(A={"score": 0.0, "score_s": 0.0}, B=L(1), C=S(1)),
-        m.d(r2): day(B={"score": 0.0, "score_s": 5.0}, C=S(0)),  # held B in conflict → out
+        # long ranks A, B | D; short ranks A, D | C (top_n 2 each): A selected on both → dropped
+        # from both; D is a candidate on both legs but selected only short → no conflict; the
+        # freed slots are not refilled (C, third on the short leg, stays out)
+        m.d(r1): day(
+            A={"score": 0.0, "score_s": 0.0}, B=L(1), C=S(1), D={"score": 3.0, "score_s": 0.5}
+        ),  # fmt: skip
+        m.d(r2): day(B={"score": 0.0, "score_s": 5.0}, D=S(0)),  # held B, short cand: stays
     }
     st = run(settings, m, LSPanel(script, WK), NOCOST)
-    assert sid("A") not in by_sid(st)
+    t = by_sid(st)
+    assert sid("A") not in t and sid("C") not in t
+    assert (t[sid("B")].side, t[sid("D")].side) == ("long", "short")
     conf = [(e.session, e.sid) for e in events(st, "side_conflict")]
-    assert conf == [(m.d(r1), sid("A")), (m.d(r2), sid("B"))]
-    assert st.counters["side_conflict"] == 2
-    b = by_sid(st)[sid("B")]
-    assert (b.exit_reason, b.exit_signal_session) == ("rebalance_out", m.d(r2))
+    assert conf == [(m.d(r1), sid("A"))]
+    assert st.counters["side_conflict"] == 1
+    b = t[sid("B")]
+    assert (b.exit_reason, b.exit_signal_session) == ("rebalance_out", m.d(r3))
+
+
+def test_shared_when_trades_both_legs(settings: Settings) -> None:
+    """D-077 regression: weekly long_short, every name a candidate on both legs (as
+    `when: true` on both legs), long ranks top / short ranks bottom → trades on both legs, no
+    side conflict."""
+    names = [f"N{k}" for k in range(8)]
+    m = base_mkt(*names)
+    rebs = _rebal_sessions(m, "weekly")[:3]
+    # long leg: lowest score ranks first; short leg: the reversed order (bottom of the ranking)
+    script = {m.d(r): day(**{n: {"score": float(k), "score_s": float(-k)}
+                             for k, n in enumerate(names)}) for r in rebs}  # fmt: skip
+    pf = dataclasses.replace(
+        WK,
+        top_n=3,
+        top_n_short=3,
+        hold_rank=3,
+        hold_rank_short=3,
+        max_positions=3,
+        max_short_positions=3,
+    )
+    st = run(settings, m, LSPanel(script, pf), NOCOST)
+    legs = {(x.sid, x.side) for x in st.trades}
+    assert {s for s, side in legs if side == "long"} == {sid(n) for n in names[:3]}
+    assert {s for s, side in legs if side == "short"} == {sid(n) for n in names[-3:]}
+    assert st.counters["side_conflict"] == 0 and events(st, "side_conflict") == []
 
 
 def test_held_long_enters_short_only_after_its_exit_filled(settings: Settings) -> None:

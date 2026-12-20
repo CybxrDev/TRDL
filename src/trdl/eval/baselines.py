@@ -1143,6 +1143,79 @@ def full_engine_seeds(
     return strats, notes
 
 
+@dataclass(frozen=True)
+class SeedResults:
+    """Per-seed results of one rule's random kinds (`seed_results`): `results[kind][i]` is
+    seed index i; `modes` / `engines` / `notes` per kind as `distribution` takes them."""
+
+    sessions: tuple[dt.date, ...]
+    results: Mapping[str, list[FastResult]]
+    modes: Mapping[str, str]
+    engines: Mapping[str, str]
+    notes: Mapping[str, tuple[str, ...]]
+
+
+def seed_results(
+    store: Any,
+    strategy: Any,
+    wrapped: Any,
+    cfg: EngineConfig,
+    start: dt.date,
+    end: dt.date,
+    trades: Sequence[Any],
+    daily: pl.DataFrame,
+    *,
+    strategy_hash: str,
+    seeds: int,
+    kinds: Sequence[str] = RANDOM_KINDS,
+    unlock: Any = None,
+    gate_hash: str | None = None,
+) -> SeedResults:
+    """The per-seed equity results of one rule's random kinds, exactly as `run_baselines`
+    draws them (fast path, or the full-engine path of `_full_engine_baselines`; seeds
+    `seed_of(strategy_hash, period, kind, i)`), without logging or validation. For an
+    ensemble's per-member baselines (D-077): `gate_hash` is the hash the store's holdout read
+    check binds to (the ensemble's; default the rule's own)."""
+    from trdl.eval.cache import CachingStore
+    from trdl.strategies.base import strategy_hash as _shash
+
+    pf = strategy.portfolio_spec()
+    fast_ok, why = fast_expressible(pf, strategy.sizing_spec())
+    m = load_market(store, wrapped, cfg, start, end, unlock=unlock, benchmark=pf.benchmark,
+                    gate_hash=gate_hash, legs=pf.direction == "long_short")  # fmt: skip
+    templates = trade_templates(trades, daily)
+    results: dict[str, list[FastResult]] = {}
+    modes: dict[str, str] = {}
+    engines: dict[str, str] = {}
+    notes: dict[str, tuple[str, ...]] = {}
+    panels = None if fast_ok else BasePanels(wrapped)
+    gate = gate_hash or _shash(engine_strategy(wrapped), cfg)  # type: ignore[arg-type]
+    for kind in kinds:
+        if kind not in RANDOM_KINDS:
+            raise ValueError(f"unknown random baseline {kind!r}")
+        rebalance = kind == "random_select" and pf.rebalance != "daily"
+        modes[kind] = "rebalance" if rebalance else "signal"
+        if fast_ok:
+            rules = SimRules.of(pf, rebalance=rebalance, matched=not rebalance)
+            frac = _rebalance_fraction(strategy) if pf.rebalance != "daily" else None
+            res = run_random(m, kind, templates, rules, cfg, strategy_hash=strategy_hash,
+                             seeds=seeds, rebalance_frac=frac)  # fmt: skip
+            results[kind] = [r for _, r in res]
+            engines[kind], notes[kind] = "fast", ()
+            continue
+        assert panels is not None
+        strats, kn = full_engine_seeds(kind, m, templates, strategy, panels, cfg,
+                                       strategy_hash=strategy_hash, seeds=seeds)  # fmt: skip
+        inputs = store if isinstance(store, CachingStore) else None
+        states = simulate_batch(store, strats, cfg, start, end, shash=gate, unlock=unlock,
+                                panels=panels, inputs=inputs)  # fmt: skip
+        results[kind] = [engine_result(st) for st in states]
+        del states
+        engines[kind] = "full"
+        notes[kind] = ("full engine (" + ", ".join(why) + ")", *kn)
+    return SeedResults(tuple(m.sessions), results, modes, engines, notes)
+
+
 def _seed_params(base_hash: str, kind: str, i: int, seed: int, pkey: str) -> dict[str, Any]:
     return {
         "base_strategy_hash": base_hash,
@@ -1298,6 +1371,7 @@ __all__ = [
     "MIN_SEEDS_VERDICT",
     "RANDOM_KINDS",
     "BaselineReport",
+    "SeedResults",
     "BenchResult",
     "Distribution",
     "TradeTemplate",
@@ -1313,6 +1387,7 @@ __all__ = [
     "run_baselines",
     "run_random",
     "seed_of",
+    "seed_results",
     "spy_buy_and_hold",
     "trade_templates",
 ]
