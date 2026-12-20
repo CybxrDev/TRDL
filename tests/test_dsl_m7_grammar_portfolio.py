@@ -323,7 +323,12 @@ def test_render_max_hold_zero_golden() -> None:
 # ----------------------------------------------------------------------------- compile guard
 
 
-@pytest.mark.parametrize("src", SETS[1:-1])  # sic_hindsight: yes compiles
-def test_compile_refuses_until_m7_17(src: str) -> None:
-    with pytest.raises(CompileError, match="portfolio compile"):
+@pytest.mark.parametrize("src", SETS[2:6])  # hedge, vol_target
+def test_compile_refuses_until_engine_ticket(src: str) -> None:
+    with pytest.raises(CompileError, match="vol-target|beta-hedge"):
         compile_rule(parse(src), check_source(src))
+
+
+@pytest.mark.parametrize("src", [SETS[1], *SETS[6:]])  # sector cap, next_close
+def test_compile_accepts_engine_supported_overlays(src: str) -> None:
+    compile_rule(parse(src), check_source(src))

@@ -377,14 +377,30 @@ def xbrl_dated(
     latest period's end and the value's own fact lies `k` years earlier within
     ±`xbrl.AGO_TOL_DAYS` (the exact date is not stored): `ref_date` = period_end − k years and
     `ref_tol_days` = `AGO_TOL_DAYS`, so the caller can refuse a value whose restatement
-    depends on where in that window the fact lies."""
+    depends on where in that window the fact lies.
+
+    Per-share keys (`xbrl.BY_KEY[key].kind == "per_share"`, e.g. diluted EPS) are anchored at
+    the supplying filing instead (D-073): `ref_date` = the `available_session` of the
+    `xbrl_values` row, `ref_tol_days` = 0, for every `years_ago`. Filed EPS (and its
+    prior-period comparatives) is already retroactively split-adjusted as of filing
+    (ASC 260), so a split between period end and filing must not be applied again.
+    `available_session` is the first session the filing is usable (D-056), ≥ its acceptance
+    date; a split with ex-date in (acceptance date, available_session] is therefore treated
+    as already reflected (`xbrl_values` stores no acceptance time)."""
     from trdl.edgar import xbrl
+
+    concept = xbrl.BY_KEY.get(key)
+    per_share = concept is not None and concept.kind == "per_share"
 
     value = xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
     k = keys.select("session").with_row_index("_row").join(cik_of, on="_row", how="left")
     v = values.filter(
         (pl.col("key") == key) & (pl.col("basis") == basis) & (pl.col("years_ago") == years_ago)
-    ).select("cik", "available_session", "period_end")
+    ).select(
+        "cik",
+        "available_session",
+        (pl.col("available_session") if per_share else pl.col("period_end")).alias("_ref"),
+    )
     j = (
         k.filter(pl.col("cik").is_not_null())
         .sort("session")
@@ -396,11 +412,12 @@ def xbrl_dated(
             strategy="backward",
             check_sortedness=False,
         )  # fmt: skip
-        .select("_row", "period_end")
+        .select("_row", "_ref")
     )
-    pe = k.select("_row").join(j, on="_row", how="left").sort("_row").get_column("period_end")
-    ref = pe.dt.offset_by(f"-{years_ago}y") if years_ago else pe
-    tol = xbrl.AGO_TOL_DAYS if years_ago else 0
+    pe = k.select("_row").join(j, on="_row", how="left").sort("_row").get_column("_ref")
+    shift = years_ago and not per_share
+    ref = pe.dt.offset_by(f"-{years_ago}y") if shift else pe
+    tol = xbrl.AGO_TOL_DAYS if shift else 0
     return pl.DataFrame({"value": value, "ref_date": ref}).select(
         pl.col("value").cast(pl.Float64),
         pl.when(pl.col("value").is_not_null()).then(pl.col("ref_date")).cast(pl.Date)

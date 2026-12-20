@@ -77,12 +77,18 @@ from trdl.dsl.indicators.events import EventDataUnavailable, EventProvider, Null
 from trdl.dsl.lexer import decode_source
 from trdl.dsl.parser import LIST_CALL, parse
 from trdl.strategies.panel import (
+    EXTENSION_COLUMNS,
     PANEL_COLUMNS,
     ExitSpec,
+    HedgeSpec,
     PanelContext,
     PortfolioSpec,
     SizingSpec,
+    VolTargetSpec,
     hash_scores,
+    panel_schema,
+    required_extensions,
+    validate_specs,
 )
 
 RAW, ADJ = "raw", "adj"
@@ -516,9 +522,10 @@ class _Builder:
 
     # ------------------------------------------------------------------ helpers
     def _node(self, e: A.Expr, sset: str, kids: list[Val], v: Val, kind: str, *,
-              warm: int | None = None, conv: _Conv | None = None, **kw: Any) -> Val:  # fmt: skip
+              warm: int | None = None, conv: _Conv | None = None, text: str | None = None,
+              **kw: Any) -> Val:  # fmt: skip
         has_xs = v.has_xs or any(k.has_xs for k in kids)
-        text = _text(e)
+        text = _text(e) if text is None else text
         key = f"[{sset}] {text}" if has_xs else text
         deps = v.deps.union(*(k.deps for k in kids))
         w = warm if warm is not None else max((k.warm for k in kids), default=0)
@@ -606,8 +613,20 @@ class _Builder:
             return self._event(e, spec, bound)
         raise CompileError(f"{e.name}() must be rewritten before compilation")
 
+    def beta_vs(self, n: int, ticker: str) -> Val:
+        """`beta(n)` of each sid against `ticker`'s daily returns (M7 §4.2 hedge column
+        `beta_h`): the `beta` primitive fed `of(ticker, return(1))`. The same node as the
+        rule's own `beta(n)` when `ticker` is the benchmark (CSE)."""
+        call = A.Call("beta", (A.Number(float(n)),))
+        spec = F.FUNCTIONS["beta"]
+        bound = _bind(spec, call)
+        assert bound is not None
+        if ticker == self.bench:
+            return self._series(call, spec, bound, "u")
+        return self._series(call, spec, bound, "u", bench=ticker)
+
     def _series(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr],
-                sset: str) -> Val:  # fmt: skip
+                sset: str, bench: str | None = None) -> Val:  # fmt: skip
         kids: dict[str, Val] = {}
         windows: dict[str, int] = {}
         for a in spec.args:
@@ -635,10 +654,10 @@ class _Builder:
         extra: list[Val] = []
         if e.name == "beta":
             ret1 = A.Call("return", (A.Number(1.0),))
-            ticker = A.String(self.bench)
-            bench = self._of(A.Call("of", (ticker, ret1)), {"ticker": ticker, "expr": ret1})
-            extra.append(bench)
-            args.append(bench.expr)
+            ticker = A.String(bench or self.bench)
+            bret = self._of(A.Call("of", (ticker, ret1)), {"ticker": ticker, "expr": ret1})
+            extra.append(bret)
+            args.append(bret.expr)
         assert spec.impl is not None
         expr = spec.impl(*args)
         dim = spec.result
@@ -647,7 +666,9 @@ class _Builder:
         space = (RAW if e.name == "avg_volume" else ADJ) if dim in SPACED else None
         allk = [*kids.values(), *extra]
         warm = max((k.warm for k in allk), default=0) + spec.warmup(windows)
-        return self._node(e, sset, allk, Val(expr, dim, space), "series", warm=warm, conv=conv)
+        text = None if bench is None else f"{_text(e)} vs {format_expr(A.String(bench))}"
+        return self._node(e, sset, allk, Val(expr, dim, space), "series", warm=warm, conv=conv,
+                          text=text)  # fmt: skip
 
     def _month_return(self, e: A.Call, spec: F.FunctionSpec, bound: dict[str, A.Expr]) -> Val:
         """`month_return(k)` (M7 §9): a frame op, since its anchors come from the session
@@ -829,6 +850,12 @@ def _prepare_rule(rule: A.Rule, report: CheckReport) -> A.Rule:
     if rank is not None:
         rank = dataclasses.replace(rank, expr=m(rank.expr), top=m(rank.top))
     entry = dataclasses.replace(r.entry, when=m(r.entry.when), rank=rank)
+    entry_short = r.entry_short
+    if entry_short is not None:
+        rank_s = entry_short.rank
+        if rank_s is not None:
+            rank_s = dataclasses.replace(rank_s, expr=m(rank_s.expr), top=m(rank_s.top))
+        entry_short = dataclasses.replace(entry_short, when=m(entry_short.when), rank=rank_s)
     ex = r.exit
     exit_ = dataclasses.replace(ex, stop=m(ex.stop), target=m(ex.target),
                                 trailing=m(ex.trailing), max_hold=m(ex.max_hold),
@@ -842,9 +869,18 @@ def _prepare_rule(rule: A.Rule, report: CheckReport) -> A.Rule:
         hold_rank=m(p.hold_rank),
         max_new_per_day=m(p.max_new_per_day),
         max_gross=m(p.max_gross),
+        max_short_positions=m(p.max_short_positions),
+        hold_rank_short=m(p.hold_rank_short),
+        net_target=m(p.net_target),
+        reweight_band=m(p.reweight_band),
+        max_per_sector=m(p.max_per_sector),
+        hedge_ratio=m(p.hedge_ratio),
+        hedge_band=m(p.hedge_band),
+        vol_target=m(p.vol_target),
+        vol_target_window=m(p.vol_target_window),
     )
-    return dataclasses.replace(r, universe=universe, entry=entry, exit=exit_, size=size,
-                               portfolio=portfolio)  # fmt: skip
+    return dataclasses.replace(r, universe=universe, entry=entry, entry_short=entry_short,
+                               exit=exit_, size=size, portfolio=portfolio)  # fmt: skip
 
 
 def _const(e: A.Expr | None) -> float | None:
@@ -912,6 +948,12 @@ class CompiledPlan:
     spec_sizing: SizingSpec
     spec_portfolio: PortfolioSpec
     size_amount: float | None = None
+    #: Short leg (M7 §3, `entry_short`): rank order / top-N, like `rank_order` / `top_n`.
+    rank_order_short: str | None = None
+    top_n_short: int | None = None
+    #: Protocol v3 extension columns the panel carries (`required_extensions` of the specs,
+    #: in `EXTENSION_COLUMNS` order; empty for every M2 rule, whose panel is unchanged).
+    extensions: tuple[str, ...] = ()
     notes: list[str] = field(default_factory=list)
     #: SIC: column of the `<sic basis>` node when the rule reads `sic`/`sic2`/`sic3`.
     sic_basis_col: str | None = None
@@ -1075,33 +1117,41 @@ class CompiledPlan:
             self._count_sic(frame, u)
         out = frame.select(cols)
 
-        if self.rank_order is not None:
-            ok = pl.col("_c0") & pl.col("_score").is_not_null()
-            out = out.with_columns(ok.alias("c")).with_columns(
-                pl.when("c").then("_score").otherwise(None).alias("score")
-            )
-        else:
-            cand = out.filter("_c0").select("sid", "session")
-            scored = cand.with_columns(hash_scores(cand).alias("_h"))
-            out = out.join(scored, on=["sid", "session"], how="left", maintain_order="left")
-            out = out.with_columns(pl.col("_c0").alias("c"), pl.col("_h").alias("score"))
-        if self.top_n is not None:
-            ranked = (
-                out.filter("c")
-                .select("sid", "session", "score")
-                .sort(["session", "score", "sid"])
-                .with_columns((pl.int_range(pl.len()).over("session") < self.top_n).alias("_e"))
-                .select("sid", "session", "_e")
-            )
-            out = out.join(ranked, on=["sid", "session"], how="left", maintain_order="left")
-            out = out.with_columns(pl.col("_e").fill_null(False).alias("e"))
-        else:
-            out = out.with_columns(pl.col("c").alias("e"))
-        names = list(PANEL_COLUMNS)
+        out = _select_leg(out, ("_c0", "_score"), ("c", "score", "e"), self.rank_order,
+                          self.top_n)  # fmt: skip
+        if self.extensions:
+            out = self._extensions(out, frame, live, u)
+        names = list(PANEL_COLUMNS) + list(self.extensions)
         if state_inputs:
             names += list(self.exports)
         out = out.sort(["session", "sid"]).select(names)
-        return out.cast(PANEL_COLUMNS)  # type: ignore[arg-type]
+        return out.cast(panel_schema(self.extensions))  # type: ignore[arg-type]
+
+    def _extensions(
+        self, out: pl.DataFrame, frame: pl.DataFrame, live: pl.Expr, u: pl.Expr
+    ) -> pl.DataFrame:
+        """Protocol v3 columns (M7 §1.3) at the signal close t: the short leg `c_s, e_s,
+        score_s` (selected exactly like the long leg), `weight` (finite > 0, else null),
+        `grp` and `beta_h` (own sessions only; warm-up rows are null / never signal)."""
+        o = self.outputs
+        cols: list[pl.Expr] = []
+        if "c_s" in self.extensions:
+            cols.append((u & o["when_s"].expr.fill_null(False)).alias("_c0s"))
+            score = o["rank_s"].expr if "rank_s" in o else pl.lit(None, pl.Float64)
+            cols.append(score.alias("_score_s"))
+        if "weight" in self.extensions:
+            w = o["weight"].expr
+            cols.append(pl.when(live & (w > 0)).then(w).cast(pl.Float64).alias("weight"))
+        for name in ("grp", "beta_h"):
+            if name in self.extensions:
+                e = o[name].expr
+                cols.append(pl.when(live).then(e).cast(EXTENSION_COLUMNS[name]).alias(name))
+        ext = frame.select(cols)
+        out = pl.concat([out, ext], how="horizontal")
+        if "c_s" in self.extensions:
+            out = _select_leg(out, ("_c0s", "_score_s"), ("c_s", "score_s", "e_s"),
+                              self.rank_order_short, self.top_n_short)  # fmt: skip
+        return out
 
     def _count_sic(self, frame: pl.DataFrame, u: pl.Expr) -> None:
         """`sic_rows_{pit,hindsight,null}` over the universe rows of the own sessions (the
@@ -1159,6 +1209,13 @@ class CompiledPlan:
             lines.append(
                 f"  rank order  {self.rank_order} top={self.top_n} (score: lower = better)"
             )
+        if "c_s" in self.extensions:
+            lines.append(
+                f"  short rank  {self.rank_order_short or 'sha256 tie-break'} "
+                f"top={self.top_n_short}"
+            )
+        if self.extensions:
+            lines.append(f"  extensions  {', '.join(self.extensions)}")
         if self.residual_text is not None:
             lines.append(f"state residual: {self.residual_text}")
             lines.append(f"  state inputs: {', '.join(self.exports) or '-'}")
@@ -1177,17 +1234,6 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
     """Compile a parsed rule that `check` accepted (`report` supplies the resolved params,
     integer-ness from the source spelling, and the rule warmup)."""
     report.raise_on_error()
-    p0 = rule.portfolio
-    if rule.entry_short is not None or rule.size.kind == "weight" or (p0 and p0.reweight):
-        # Parses/checks these; compiling them is portfolio compile. Never run them
-        # one-sided/unsized.
-        raise CompileError("entry_short / weight by / reweight are not compiled yet")
-    p1 = rule.portfolio or A.Portfolio()
-    overlays = (p1.max_per_sector, p1.hedge, p1.vol_target, p1.hedge_ratio, p1.hedge_band)
-    closes = "next_close" in (p1.execution, p1.exit_execution)
-    if any(v is not None for v in overlays) or closes:
-        # Grammar (sector cap, hedge, vol_target, next_close): portfolio compile.
-        raise CompileError("portfolio overlays are not compiled yet")
     r = _prepare_rule(rule, report)
     assert r.universe is not None and r.portfolio is not None
     bench = r.portfolio.benchmark or "SPY"
@@ -1223,15 +1269,20 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
     rank_order: str | None = None
     top_n: int | None = None
     if r.entry.rank is not None:
-        rv = b.build(r.entry.rank.expr, "u")
-        score = _Conv().to(rv, RAW, rv.dim) if rv.dim in SPACED else rv.expr
-        if r.entry.rank.order == "desc":
-            score = -score
-        outputs["rank"] = dataclasses.replace(
-            rv, expr=_finite(score.cast(pl.Float64)), dim=F.NUMBER, space=None
-        )
+        outputs["rank"] = _rank_output(b.build(r.entry.rank.expr, "u"), r.entry.rank.order)
         rank_order = r.entry.rank.order
         top_n = _int(r.entry.rank.top)
+
+    # short leg (M7 §3): same DAG (CSE with the long side), its own candidates and top-N
+    rank_order_short: str | None = None
+    top_n_short: int | None = None
+    if r.entry_short is not None:
+        outputs["when_s"] = b.build(r.entry_short.when, "u")
+        if r.entry_short.rank is not None:
+            outputs["rank_s"] = _rank_output(b.build(r.entry_short.rank.expr, "u"),
+                                             r.entry_short.rank.order)  # fmt: skip
+            rank_order_short = r.entry_short.rank.order
+            top_n_short = _int(r.entry_short.rank.top)
 
     ex = r.exit
     legs: dict[str, float | None] = {}
@@ -1275,8 +1326,25 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         uv = b.build(size.using, "u")
         outputs["size_frac"] = dataclasses.replace(uv, expr=_finite(pl.lit(amount) / uv.expr))
 
+    if size.kind == "weight":  # §5.1: raw (dollars/number) weight input at t
+        assert size.amount is not None
+        wv = b.build(size.amount, "u")
+        wexpr = _Conv().to(wv, RAW, wv.dim) if wv.dim in SPACED else wv.expr
+        outputs["weight"] = dataclasses.replace(wv, expr=_finite(wexpr.cast(pl.Float64)),
+                                                space=None)  # fmt: skip
+
     p = r.portfolio
+    if p.max_per_sector is not None:  # §2.2: group key = the `sector_key` node at t
+        gv = b.build(A.Ident(p.sector_key or "sic2"), "u")
+        outputs["grp"] = dataclasses.replace(gv, expr=gv.expr.round(0).cast(pl.Int64))
+    hedge = _hedge_spec(p)
+    if hedge is not None:  # §4.2: β of each sid vs the hedge instrument (or the constant)
+        if hedge.ratio == "beta":
+            outputs["beta_h"] = b.beta_vs(hedge.beta_window, hedge.ticker)
+        else:
+            outputs["beta_h"] = _const_val(float(hedge.ratio), F.NUMBER)
     max_positions = _int(p.max_positions) or 10
+    vol_target = _const(p.vol_target)
     spec_portfolio = PortfolioSpec(
         direction=r.direction or "long",
         max_positions=max_positions,
@@ -1287,8 +1355,25 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         max_new_per_day=_int(p.max_new_per_day),
         max_gross=_const(p.max_gross),
         benchmark=bench,
+        max_short_positions=_int(p.max_short_positions),
+        top_n_short=top_n_short,
+        hold_rank_short=_int(p.hold_rank_short) if top_n_short is not None else None,
+        net_target=_const(p.net_target) or 0.0,
+        reweight=bool(p.reweight),
+        reweight_band=_or(_const(p.reweight_band), PortfolioSpec.reweight_band),
+        max_per_group=_int(p.max_per_sector),
+        execution=p.execution or "next_open",
+        exit_execution=p.exit_execution,
+        hedge=hedge,
+        vol_target=(
+            None
+            if vol_target is None
+            else VolTargetSpec(vol_target, _or(_int(p.vol_target_window), _VOL_WINDOW))
+        ),
     )
-    if size.kind == "fixed":
+    if size.kind == "weight":
+        spec_sizing = SizingSpec("weight")
+    elif size.kind == "fixed":
         spec_sizing = SizingSpec("fixed", fraction=amount)
     elif size.kind == "equal":
         spec_sizing = SizingSpec("equal", fraction=1.0 / max_positions)
@@ -1307,6 +1392,11 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         uses_x="x" in outputs,
         has_state_exit=residual is not None,
     )
+    try:
+        validate_specs(spec_portfolio, spec_sizing, spec_exit)
+    except ValueError as err:  # the checker reports these first (E309/E312)
+        raise CompileError(str(err)) from err
+    _refuse_pending(spec_portfolio)
     for v in outputs.values():
         dag.keep |= v.deps
     dag.keep |= base.deps
@@ -1319,6 +1409,9 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         outputs=outputs,
         rank_order=rank_order,
         top_n=top_n,
+        rank_order_short=rank_order_short,
+        top_n_short=top_n_short,
+        extensions=required_extensions(spec_portfolio, spec_sizing),
         residual=residual,
         exports=exports,
         residual_text=residual_text,
@@ -1329,6 +1422,103 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         sic_basis_col=sic_basis_col,
         note_sink=sink,
     )
+
+
+def _select_leg(
+    out: pl.DataFrame,
+    src: tuple[str, str],
+    dst: tuple[str, str, str],
+    rank_order: str | None,
+    top_n: int | None,
+) -> pl.DataFrame:
+    """Candidates / score / top-N of one leg: `src` = (raw candidate flag, rank score),
+    `dst` = (c, score, e) names. With a rank, a candidate needs a finite score; without one,
+    the P-6 hash tie-break scores the candidates. Ties in top-N break by sid."""
+    c0, s0 = src
+    c, score, e = dst
+    if rank_order is not None:
+        ok = pl.col(c0) & pl.col(s0).is_not_null()
+        out = out.with_columns(ok.alias(c)).with_columns(
+            pl.when(c).then(s0).otherwise(None).alias(score)
+        )
+    else:
+        cand = out.filter(c0).select("sid", "session")
+        scored = cand.with_columns(hash_scores(cand).alias("_h"))
+        out = out.join(scored, on=["sid", "session"], how="left", maintain_order="left")
+        out = out.with_columns(pl.col(c0).alias(c), pl.col("_h").alias(score)).drop("_h")
+    if top_n is not None:
+        ranked = (
+            out.filter(c)
+            .select("sid", "session", score)
+            .sort(["session", score, "sid"])
+            .with_columns((pl.int_range(pl.len()).over("session") < top_n).alias("_e"))
+            .select("sid", "session", "_e")
+        )
+        out = out.join(ranked, on=["sid", "session"], how="left", maintain_order="left")
+        out = out.with_columns(pl.col("_e").fill_null(False).alias(e)).drop("_e")
+    else:
+        out = out.with_columns(pl.col(c).alias(e))
+    return out
+
+
+#: Engine features the compiler still refuses: a rule using one fails at compile time
+#: instead of running one-sided, unscaled or unhedged. Each engine feature deletes its entry
+#: when it lands (long-short long/short legs, vol-target vol targeting, beta-hedge beta hedge).
+ENGINE_PENDING: dict[str, str] = {
+    "long_short": "long-short",
+    "vol_target": "vol-target",
+    "hedge": "beta-hedge",
+}
+
+_VOL_WINDOW = 63  # VolTargetSpec default (`vol_target: x` without `using N`)
+
+
+def _or(v: Any, default: Any) -> Any:
+    return default if v is None else v
+
+
+def _rank_output(rv: Val, order: str) -> Val:
+    """Rank score (lower = better): the value in raw units, negated for `desc`."""
+    score = _Conv().to(rv, RAW, rv.dim) if rv.dim in SPACED else rv.expr
+    if order == "desc":
+        score = -score
+    return dataclasses.replace(rv, expr=_finite(score.cast(pl.Float64)), dim=F.NUMBER,
+                               space=None)  # fmt: skip
+
+
+def _hedge_spec(p: A.Portfolio) -> HedgeSpec | None:
+    """`hedge` / `hedge_ratio` / `hedge_band` (M7 §4.1) as a `HedgeSpec` (None: no hedge).
+    `hedge_ratio` is `beta(n)` (omitted = `beta(252)`) or a constant β."""
+    if p.hedge is None:
+        return None
+    band = _or(_const(p.hedge_band), HedgeSpec.band)
+    ratio = p.hedge_ratio
+    if ratio is None:
+        return HedgeSpec(p.hedge, "beta", HedgeSpec.beta_window, band)
+    if isinstance(ratio, A.Call) and ratio.name == "beta":
+        bound = _bind(F.FUNCTIONS["beta"], ratio)
+        n = _int(next(iter(bound.values()))) if bound else None
+        if n is None:
+            raise CompileError("hedge_ratio: beta(n) needs a constant n")
+        return HedgeSpec(p.hedge, "beta", n, band)
+    c = _const(ratio)
+    if c is None:
+        raise CompileError("hedge_ratio must be beta(n) or a constant")
+    return HedgeSpec(p.hedge, c, HedgeSpec.beta_window, band)
+
+
+def _refuse_pending(pf: PortfolioSpec) -> None:
+    used = {
+        "long_short": pf.direction == "long_short",
+        "vol_target": pf.vol_target is not None,
+        "hedge": pf.hedge is not None,
+    }
+    pending = [f"{k} ({ENGINE_PENDING[k]})" for k, on in used.items() if on and k in ENGINE_PENDING]
+    if pending:
+        raise CompileError(
+            f"not supported by the engine yet: {', '.join(pending)}; the rule is checked and "
+            "hashed, but the engine cannot run it yet"
+        )
 
 
 def _sic_basis_node(dag: _Dag) -> str | None:

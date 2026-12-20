@@ -219,19 +219,13 @@ class CompiledStrategy:
             (pl.col("c") & ok).alias("c"),
             pl.when(ok & pl.col("c")).then(pl.col("score")).alias("score"),
         )
-        top_n = self.plan.top_n
-        if top_n is None:
-            out = out.with_columns(pl.col("c").alias("e"))
-        else:  # re-select top-N among the remaining candidates (ties by sid, as compiled)
-            ranked = (
-                out.filter("c")
-                .select("sid", "session", "score")
-                .sort(["session", "score", "sid"])
-                .with_columns((pl.int_range(pl.len()).over("session") < top_n).alias("_e"))
-                .select("sid", "session", "_e")
+        out = _reselect(out, ("c", "score", "e"), self.plan.top_n)
+        if "c_s" in cols:  # short leg (M7 §3): same mask, its own top-N
+            out = out.with_columns(
+                (pl.col("c_s") & ok).alias("c_s"),
+                pl.when(ok & pl.col("c_s")).then(pl.col("score_s")).alias("score_s"),
             )
-            out = out.join(ranked, on=["sid", "session"], how="left", maintain_order="left")
-            out = out.with_columns(pl.col("_e").fill_null(False).alias("e"))
+            out = _reselect(out, ("c_s", "score_s", "e_s"), self.plan.top_n_short)
         return out.select(cols).cast(PANEL_COLUMNS)  # type: ignore[arg-type]
 
     def state_exit(self, held: pl.DataFrame) -> pl.Series | None:
@@ -258,6 +252,22 @@ class CompiledStrategy:
 
     def __repr__(self) -> str:
         return f"CompiledStrategy({self.display_name!r}, params={dict(self.params)})"
+
+
+def _reselect(out: pl.DataFrame, names: tuple[str, str, str], top_n: int | None) -> pl.DataFrame:
+    """Re-select one leg's top-N among its remaining candidates (ties by sid, as compiled)."""
+    c, score, e = names
+    if top_n is None:
+        return out.with_columns(pl.col(c).alias(e))
+    ranked = (
+        out.filter(c)
+        .select("sid", "session", score)
+        .sort(["session", score, "sid"])
+        .with_columns((pl.int_range(pl.len()).over("session") < top_n).alias("_e"))
+        .select("sid", "session", "_e")
+    )
+    out = out.join(ranked, on=["sid", "session"], how="left", maintain_order="left")
+    return out.with_columns(pl.col("_e").fill_null(False).alias(e)).drop("_e")
 
 
 def load_rule(

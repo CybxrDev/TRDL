@@ -357,16 +357,19 @@ def test_render_e311_missing_entry_short_has_hint() -> None:
 # ----------------------------------------------------------------------------- compile guard
 
 
+def test_compile_refuses_long_short_until_m7_18() -> None:
+    src = ls()
+    with pytest.raises(CompileError, match="long-short"):
+        compile_rule(parse(src), check_source(src))
+
+
 @pytest.mark.parametrize(
     "src",
     [
-        ls(),
         wt(),
         wt().replace("size: weight by 1 / volatility(63)", "size: equal weight")
         + "  reweight: yes\n",
     ],
 )
-def test_compile_refuses_until_m7_17(src: str) -> None:
-    rule = parse(src)
-    with pytest.raises(CompileError, match="portfolio compile"):
-        compile_rule(rule, check_source(src))
+def test_compile_accepts_weights_and_reweight(src: str) -> None:
+    compile_rule(parse(src), check_source(src))

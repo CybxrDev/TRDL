@@ -291,7 +291,7 @@ rebalance: monthly             # sleeve re-weighting: monthly | quarterly | neve
 ## 8. G8 — Split-adjusted share counts (and per-share XBRL values)
 
 ### 8.1 Rule
-- **Restating to t's units.** An XBRL share count (or per-share value) refers to its fact date `ref_date` (the `instant` end for shares; the period end for per-share flows). Its value in **t's units** is
+- **Restating to t's units.** An XBRL share count (or per-share value) refers to its fact date `ref_date` (the `instant` end for shares; for per-share values the supplying filing's `available_session`, D-073 — filed EPS and its comparatives are already split-adjusted as of filing, so `years_ago` per-share values have no ±20-day window). Its value in **t's units** is
   `shares_t = shares_ref · Π r_j` over splits j of the same sid with `ref_date < ex_date_j ≤ t`,
   where `r_j` is the share ratio (2-for-1 → 2) of the **applied** split table: the one `bars.adjust` applied (D-034), with D-043 mismatches excluded exactly as for prices. Per-share values divide by the same product.
 - **Suspects.** If a D-044 suspect missed split of the sid lies in `(ref_date, t]`, the value is **null** (counted `restate_suspect_null`). Never guess.

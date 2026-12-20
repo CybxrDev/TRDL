@@ -157,7 +157,28 @@ def test_years_ago_adjusted_and_ambiguous_window() -> None:
     assert approx(got[("C", CAL[10])], 10 * 8e5)  # split before the window: not applied
     assert strat.data_notes == Counter({NOTE_AGO_AMBIGUOUS: 37})
     eps1 = scores('eps("q", years_ago=1)', ctx(sp))
-    assert approx(eps1[("A", CAL[25])], 0.25) and eps1[("B", CAL[25])] is None
+    # D-073: per-share values are anchored at the filing (CAL[2]), not the year-ago fact date,
+    # so B's split near AGO is already in the filed units and C's too: neither is applied
+    assert approx(eps1[("A", CAL[25])], 0.25)
+    assert eps1[("B", CAL[25])] == 0.5 and eps1[("C", CAL[25])] == 0.5
+
+
+def test_d073_split_between_period_end_and_filing_is_not_applied_twice() -> None:
+    """D-073 regression: period end REF, split on CAL[2], filing available on CAL[4] already
+    reports post-split EPS (1.0). Anchoring at the period end would halve it again (0.5);
+    anchored at the filing it stays 1.0 and a later split still halves it."""
+    filed = xbrl_rows().with_columns(
+        pl.when(pl.col("key") == "eps_diluted").then(pl.lit(1.0)).otherwise("value")
+        .alias("value"),
+        pl.lit(CAL[4]).alias("available_session"),
+    )  # fmt: skip
+    sp = splits(("A", CAL[2], 2.0), ("B", CAL[30], 2.0))
+    eps = scores("eps()", ctx(sp, provider=prov(filed)))
+    assert eps[("A", CAL[3])] is None  # not filed yet
+    assert eps[("A", CAL[4])] == 1.0 and eps[("A", CAL[39])] == 1.0  # no double adjustment
+    assert eps[("B", CAL[29])] == 1.0 and approx(eps[("B", CAL[30])], 0.5)  # after filing
+    eps1 = scores('eps("q", years_ago=1)', ctx(sp, provider=prov(filed)))
+    assert eps1[("A", CAL[10])] == 1.0 and approx(eps1[("B", CAL[30])], 0.5)
 
 
 def test_new_fundamental_concepts() -> None:
