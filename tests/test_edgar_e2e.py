@@ -113,7 +113,11 @@ def _write_edgar_sources(settings: Settings, s: list[dt.date], evt_mm: int) -> N
     zp.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zp, "w") as zf:
         for t, rows in docs.items():
-            zf.writestr(f"CIK{CIK[t]}.json", json.dumps(main_doc(CIK[t], rows)))
+            # SEC registrant name = the vendor's security name (the delisting classifier follow-up
+            # CIK check
+            # drops a CIK whose SEC names do not match the sid's name)
+            doc = main_doc(CIK[t], rows, name=f"{t} Synthetic Inc")
+            zf.writestr(f"CIK{CIK[t]}.json", json.dumps(doc))
     # Output stand-in: every accession verified (no +5 h delay, D-056)
     ver = [
         {

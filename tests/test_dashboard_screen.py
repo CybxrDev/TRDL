@@ -85,7 +85,7 @@ def test_screen_handler_and_pages(sw, monkeypatch: pytest.MonkeyPatch) -> None:
     rec["status"] = "running"
     store.write(rec)
     out = W.screen(rec, s, W.Progress(store, rec["job_id"], 0.0))
-    assert out["verdict"] == "FAIL" and "S3" in out["verdict_line"]  # 20 seeds < 200
+    assert out["verdict"] == "FAIL" and "S5" in out["verdict_line"]  # 20 seeds < 50
     assert store.read(rec["job_id"])["progress"]["phase"] == "write"
     main = RunLog.from_settings(s).get_run(out["run_id"])
     assert main is not None and main.counts_as_trial and main.period_name == "dev"
@@ -98,8 +98,18 @@ def test_screen_handler_and_pages(sw, monkeypatch: pytest.MonkeyPatch) -> None:
     t = c.get(f"/screens/{sid}").text
     assert t.index("SCREEN FAIL") < t.index("Sharpe (dev, ann.)")  # verdict before numbers
     assert t.index("Not passed") < t.index("tile-value")
-    assert all(f"<strong>{i}</strong>" in t for i in ("S1", "S2", "S3", "S4"))
+    assert all(f"<strong>{i}</strong>" in t for i in ("S1", "S2", "S3", "S4", "S5", "S6"))
     assert f"/runs/{out['run_id']}/trades" in t and "does not match" not in t
+    assert "Legacy criteria" not in t and "legacy criteria" not in lst
+
+    # A record judged under the pre-D-074 tool thresholds is labelled legacy.
+    lp = s.data_dir / "evals" / sid / S.SCREEN_FILE
+    legacy = json.loads(lp.read_text())
+    good = lp.read_text()
+    lp.write_text(json.dumps({**legacy, "criteria": {"s1_min_trades": 100}}))
+    assert "Legacy criteria" in c.get(f"/screens/{sid}").text
+    assert "legacy criteria" in c.get("/screens").text
+    lp.write_text(good)
 
     # A record that no longer matches the run log is flagged.
     p = s.data_dir / "evals" / sid / S.SCREEN_FILE

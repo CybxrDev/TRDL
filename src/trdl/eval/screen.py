@@ -6,19 +6,26 @@ and baselines combined from the members' random seeds.
 
 A cheap first look on the **development period only**: one strategy backtest (`run_kind =
 backtest`, so the rule counts as a trial — D-065: every screened rule does), its 2× cost
-variant, and the random-entry baselines (`random_select` + `random_timing`, K seeds each via
-the fast simulator, logged as `baseline`). PASS iff every screen criterion passes:
+variant, the random-entry baselines (`random_select` + `random_timing`, K seeds each via the
+fast simulator, logged as `baseline`) and the SPY benchmark returns (read, not logged). PASS
+iff every **pre-registered** criterion of specs/STRATEGY_SEARCH.md §4.2 passes (D-074: the
+tool implements exactly S1–S6; nothing else decides):
 
 | id | criterion | threshold (`ScreenCriteria`) |
 |---|---|---|
-| S1 | sample size | ≥ 100 round trips in dev |
-| S2 | performance | Sharpe(dev, net of default costs) > 0.3 |
-| S3 | random entries | Sharpe pct ≥ 90 % vs random_select AND random_timing (≥ 200 seeds each) |
-| S4 | costs ×2 | Sharpe(dev) > 0 and CAGR(dev) > 0 at 2× costs |
+| S1 | sample size | ≥ 60 round trips in dev (rebalance rules: entries) |
+| S2 | performance | net Sharpe(dev) ≥ 0.5 |
+| S3 | alpha | Newey-West (10 lags) alpha t vs SPY daily returns ≥ 1.5 (dev) |
+| S4 | costs ×2 | Sharpe(dev) > 0 at 2× costs |
+| S5 | random entries | `random_select` Sharpe percentile ≥ 90 % (≥ 50 seeds) |
+| S6 | concentration | no calendar year (trade exit year) > 60 % of net P&L; net P&L ≤ 0 fails |
+
+`random_timing` and the CAGRs are reported for information only. A screen Sharpe > 2.5 sets
+`leak_protocol` in the record (§4.2: stop and run the leak protocol) — a flag, not a criterion.
 
 A screen PASS is NOT evidence of an edge: it only selects rules for the full research
-evaluation (`trdl eval full`, criteria C1..C13 on dev+val). The thresholds are looser than
-C2/C5 on purpose and live only in the frozen `ScreenCriteria` (serialised into the record).
+evaluation (`trdl eval full`, criteria C1..C13 on dev+val). The thresholds live only in the
+frozen `ScreenCriteria` (serialised into the record).
 
 Invariants.
 
@@ -26,7 +33,9 @@ Invariants.
   holdout before any read).
 * Record `data/evals/<screen_id>/screen.json` (canonical JSON) + `screen.md`. `find_screen`
   returns the newest record for a strategy hash whose main run is still in the run log with
-  the same `results_hash` (a record that does not match the log is ignored).
+  the same `results_hash` and whose `criteria` equal the current `ScreenCriteria` (a record
+  that does not match the log, or was judged under other thresholds — e.g. the pre-D-074
+  tool criteria — is ignored: its verdict is not the pre-registered one).
 """
 
 from __future__ import annotations
@@ -34,11 +43,14 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import json
+import math
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
+
+import polars as pl
 
 from trdl.config import EngineConfig, Settings
 from trdl.eval.verdict import FAIL, INSUFFICIENT, PASS, CriterionResult, fmt
@@ -52,14 +64,17 @@ SCREEN_PASS, SCREEN_FAIL = "PASS", "FAIL"
 
 @dataclasses.dataclass(frozen=True)
 class ScreenCriteria:
-    """Stage-1 thresholds (D-065)."""
+    """Stage-1 thresholds — exactly STRATEGY_SEARCH.md §4.2 S1–S6 (pre-registered, D-065;
+    D-074: a tool/pre-registration mismatch is a bug)."""
 
-    s1_min_trades: int = 100  # ≥ dev round trips
-    s2_min_sharpe: float = 0.3  # > dev Sharpe, net
-    s3_min_percentile: float = 0.90  # ≥ vs random_select AND random_timing
-    s3_min_seeds: int = 200
-    s4_min_sharpe_2x: float = 0.0  # >
-    s4_min_cagr_2x: float = 0.0  # >
+    s1_min_trades: int = 60  # ≥ dev round trips (rebalance rules: entries)
+    s2_min_sharpe: float = 0.5  # ≥ net Sharpe(dev)
+    s3_min_alpha_t: float = 1.5  # ≥ Newey-West alpha t vs SPY (10 lags, dev)
+    s4_min_sharpe_2x: float = 0.0  # > Sharpe(dev) at 2× costs
+    s5_min_percentile: float = 0.90  # ≥ random_select Sharpe percentile
+    s5_min_seeds: int = 50  # "50 quick seeds"
+    s6_max_year_share: float = 0.60  # no calendar year (by exit year) > this share of net P&L
+    leak_sharpe: float = 2.5  # screen Sharpe > this ⇒ leak protocol (a flag, not a criterion)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -67,20 +82,44 @@ class ScreenCriteria:
 
 @dataclasses.dataclass(frozen=True)
 class ScreenEvidence:
+    """Inputs of S1–S6. `random_timing_*` and the CAGRs are reported, never judged (they are
+    not in the pre-registration). `net_pnl` = Σ trade net P&L; `max_year_share` = the largest
+    calendar-year (exit year) share of it, None when `net_pnl` ≤ 0 (S6 then fails)."""
+
     n_trades: int | None
     sharpe: float | None
     cagr: float | None
+    alpha_t: float | None
+    alpha_ann: float | None
+    beta: float | None
+    sharpe_2x: float | None
+    cagr_2x: float | None
     random_select_pct: float | None
     random_select_k: int | None
     random_timing_pct: float | None
     random_timing_k: int | None
-    sharpe_2x: float | None
-    cagr_2x: float | None
+    net_pnl: float | None
+    max_year: int | None
+    max_year_share: float | None
+
+
+def year_concentration(
+    trades: Iterable[tuple[dt.date, float]],
+) -> tuple[float, int | None, float | None]:
+    """(net P&L, year with the largest share, that share) over `(exit_session, net_pnl)`
+    pairs, bucketed by exit year. The share is None when net P&L ≤ 0 (no meaningful share)."""
+    by: dict[int, list[float]] = {}
+    for exit_session, pnl in trades:
+        by.setdefault(exit_session.year, []).append(float(pnl))
+    sums = {y: math.fsum(v) for y, v in by.items()}
+    total = math.fsum(sums.values())
+    if total <= 0 or not sums:
+        return total, None, None
+    year = max(sums, key=lambda y: (sums[y], -y))
+    return total, year, sums[year] / total
 
 
 def _fin(x: float | int | None) -> bool:
-    import math
-
     return x is not None and math.isfinite(x)
 
 
@@ -97,7 +136,7 @@ def _pct(x: float | None) -> str:
 def judge_screen(
     e: ScreenEvidence, c: ScreenCriteria = ScreenCriteria()
 ) -> tuple[str, tuple[CriterionResult, ...]]:
-    """(`PASS` | `FAIL`, S1..S4); `insufficient` (missing input / too few seeds) fails."""
+    """(`PASS` | `FAIL`, S1..S6); `insufficient` (missing input / too few seeds) fails."""
 
     def ge(x: float | int | None, t: float) -> bool | None:
         return x >= t if _fin(x) else None  # type: ignore[operator]
@@ -105,36 +144,91 @@ def judge_screen(
     def gt(x: float | int | None, t: float) -> bool | None:
         return x > t if _fin(x) else None  # type: ignore[operator]
 
-    s3 = _st(ge(e.random_select_pct, c.s3_min_percentile),
-             ge(e.random_timing_pct, c.s3_min_percentile))  # fmt: skip
-    seeds_ok = (e.random_select_k or 0) >= c.s3_min_seeds and (
-        e.random_timing_k or 0
-    ) >= c.s3_min_seeds
-    if s3 != FAIL and not seeds_ok:
-        s3 = INSUFFICIENT
+    s5 = _st(ge(e.random_select_pct, c.s5_min_percentile))
+    if s5 != FAIL and (e.random_select_k or 0) < c.s5_min_seeds:
+        s5 = INSUFFICIENT
+    if e.net_pnl is None:
+        s6, s6v = INSUFFICIENT, "n/a"
+    elif e.net_pnl <= 0 or not _fin(e.max_year_share):
+        s6, s6v = FAIL, f"net P&L {e.net_pnl:,.0f} ≤ 0 (no share)"
+    else:
+        s6 = PASS if e.max_year_share <= c.s6_max_year_share else FAIL  # type: ignore[operator]
+        s6v = f"{e.max_year}: {_pct(e.max_year_share)} of net P&L {e.net_pnl:,.0f}"
     res = (
         CriterionResult(
             "S1", "sample size (dev)", _st(ge(e.n_trades, c.s1_min_trades)),
             f"{fmt(e.n_trades)} round trips", f"≥ {c.s1_min_trades}",
         ),
         CriterionResult(
-            "S2", "performance (dev, net)", _st(gt(e.sharpe, c.s2_min_sharpe)),
-            f"Sharpe {fmt(e.sharpe, 2)} (CAGR {_pct(e.cagr)})", f"Sharpe > {c.s2_min_sharpe}",
+            "S2", "performance (dev, net)", _st(ge(e.sharpe, c.s2_min_sharpe)),
+            f"Sharpe {fmt(e.sharpe, 2)} (CAGR {_pct(e.cagr)})", f"Sharpe ≥ {c.s2_min_sharpe}",
         ),
         CriterionResult(
-            "S3", "random entries (dev)", s3,
-            f"select {_pct(e.random_select_pct)} (K={fmt(e.random_select_k)}), "
-            f"timing {_pct(e.random_timing_pct)} (K={fmt(e.random_timing_k)})",
-            f"Sharpe percentile ≥ {c.s3_min_percentile:.0%} vs both, ≥ {c.s3_min_seeds} seeds",
+            "S3", "NW alpha vs SPY (dev)", _st(ge(e.alpha_t, c.s3_min_alpha_t)),
+            f"t {fmt(e.alpha_t, 2)} (alpha {_pct(e.alpha_ann)}/yr, beta {fmt(e.beta, 2)})",
+            f"t ≥ {c.s3_min_alpha_t}",
         ),
         CriterionResult(
-            "S4", "costs ×2 (dev)",
-            _st(gt(e.sharpe_2x, c.s4_min_sharpe_2x), gt(e.cagr_2x, c.s4_min_cagr_2x)),
-            f"Sharpe {fmt(e.sharpe_2x, 2)}, CAGR {_pct(e.cagr_2x)}",
-            f"Sharpe > {c.s4_min_sharpe_2x:g} and CAGR > {c.s4_min_cagr_2x:g}",
+            "S4", "costs ×2 (dev)", _st(gt(e.sharpe_2x, c.s4_min_sharpe_2x)),
+            f"Sharpe {fmt(e.sharpe_2x, 2)} (CAGR {_pct(e.cagr_2x)})",
+            f"Sharpe > {c.s4_min_sharpe_2x:g}",
+        ),
+        CriterionResult(
+            "S5", "random_select (dev)", s5,
+            f"{_pct(e.random_select_pct)} (K={fmt(e.random_select_k)}); random_timing "
+            f"{_pct(e.random_timing_pct)} (info)",
+            f"percentile ≥ {c.s5_min_percentile:.0%}, ≥ {c.s5_min_seeds} seeds",
+        ),
+        CriterionResult(
+            "S6", "single-year concentration (dev)", s6, s6v,
+            f"no calendar year > {c.s6_max_year_share:.0%} of net P&L",
         ),
     )  # fmt: skip
     return (SCREEN_PASS if all(r.status == PASS for r in res) else SCREEN_FAIL), res
+
+
+def leak_flag(e: ScreenEvidence, c: ScreenCriteria = ScreenCriteria()) -> bool:
+    """§4.2: a screen Sharpe > 2.5 ⇒ stop and run the leak protocol."""
+    return _fin(e.sharpe) and e.sharpe > c.leak_sharpe  # type: ignore[operator]
+
+
+def screen_evidence(
+    *,
+    daily: pl.DataFrame,
+    bench: pl.DataFrame | None,
+    trades: Iterable[tuple[dt.date, float]],
+    sharpe: float | None,
+    cagr: float | None,
+    sharpe_2x: float | None,
+    cagr_2x: float | None,
+    random_select: tuple[float | None, int | None] = (None, None),
+    random_timing: tuple[float | None, int | None] = (None, None),
+) -> ScreenEvidence:
+    """Evidence from a run's `daily` (session, ret), the benchmark's (session, ret), and its
+    trades as `(exit_session, net_pnl)` — the same inputs whether from a live run or a run
+    directory's `equity.csv` / `trades.csv`."""
+    from trdl.eval.full import alpha_vs
+
+    tr = list(trades)
+    alpha = alpha_vs(daily, bench) if bench is not None else None
+    net, year, share = year_concentration(tr)
+    return ScreenEvidence(
+        n_trades=len(tr),
+        sharpe=sharpe,
+        cagr=cagr,
+        alpha_t=alpha.t_alpha if alpha else None,
+        alpha_ann=alpha.alpha_ann if alpha else None,
+        beta=alpha.beta if alpha else None,
+        sharpe_2x=sharpe_2x,
+        cagr_2x=cagr_2x,
+        random_select_pct=random_select[0],
+        random_select_k=random_select[1],
+        random_timing_pct=random_timing[0],
+        random_timing_k=random_timing[1],
+        net_pnl=net,
+        max_year=year,
+        max_year_share=share,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -176,6 +270,7 @@ class ScreenResult:
                 },
                 "verdict": self.verdict,
                 "one_line": self.one_line(),
+                "leak_protocol": leak_flag(self.evidence, self.criteria),
                 "criteria": self.criteria.to_dict(),
                 "results": [dataclasses.asdict(r) for r in self.results],
                 "evidence": self.evidence,
@@ -222,8 +317,25 @@ class ScreenResult:
         ]
         for x in self.results:
             lines.append(f"| {x.id} | {x.name} | {x.status} | {x.value} | {x.threshold} |")
+        if r["leak_protocol"]:
+            lines += [
+                "",
+                f"**Sharpe > {self.criteria.leak_sharpe}: stop and run the leak "
+                "protocol (STRATEGY_SEARCH.md §4.2) before anything else.**",
+            ]
         t = ", ".join(f"{k} {v:.0f}s" for k, v in self.timings.items())
         return "\n".join([*lines, "", f"Timings: {t}", ""])
+
+
+def _benchmark(
+    settings: Settings, main: Any, code_version: Callable[[], CodeVersion] | None
+) -> tuple[pl.DataFrame, int]:
+    """SPY daily returns on the main run's period (the loader `eval full` uses for C-alpha)."""
+    from trdl.eval.regimes import BenchmarkStore, RegimeConfig, load_benchmark
+
+    rc = RegimeConfig()
+    store = BenchmarkStore(settings, rc.benchmark, code_version=code_version)
+    return load_benchmark(store, main.period.start, main.period.end, rc)
 
 
 def new_screen_id(now: dt.datetime | None = None) -> str:
@@ -278,19 +390,20 @@ def run_screen(
             else run_baselines(ev, params, main.period, main=main, seeds=seeds)
         ),
     )
+    bench, _breaks = timed("benchmark", lambda: _benchmark(settings, main, code_version))
     rs = base.distributions.get("random_select")
     rt = base.distributions.get("random_timing")
     m = main.metrics
-    e = ScreenEvidence(
-        n_trades=len(main.trades),
+    e = screen_evidence(
+        daily=main.daily,
+        bench=bench,
+        trades=[(t.exit_session, t.net_pnl) for t in main.trades],
         sharpe=m.sharpe,
         cagr=m.cagr,
-        random_select_pct=rs.sharpe_pct if rs else None,
-        random_select_k=rs.k if rs else None,
-        random_timing_pct=rt.sharpe_pct if rt else None,
-        random_timing_k=rt.k if rt else None,
         sharpe_2x=cost2.metrics.sharpe,
         cagr_2x=cost2.metrics.cagr,
+        random_select=(rs.sharpe_pct, rs.k) if rs else (None, None),
+        random_timing=(rt.sharpe_pct, rt.k) if rt else (None, None),
     )
     verdict, results = judge_screen(e, criteria)
     strategy = ev.load(params)
@@ -344,6 +457,8 @@ def find_screen(runlog: RunLog, strategy_hash: str) -> dict[str, Any] | None:
             continue
         if row.strategy_hash != strategy_hash or row.status != "ok":
             continue
+        if rec.get("criteria") != ScreenCriteria().to_dict():
+            continue
         found.append(rec)
     return max(found, key=lambda r: r["screen_id"]) if found else None
 
@@ -356,7 +471,10 @@ __all__ = [
     "ScreenResult",
     "find_screen",
     "judge_screen",
+    "leak_flag",
     "new_screen_id",
     "run_screen",
+    "screen_evidence",
     "write_screen",
+    "year_concentration",
 ]

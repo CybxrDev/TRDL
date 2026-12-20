@@ -14,6 +14,8 @@ Invariants:
   otherwise a red banner says the numbers are untrusted.
 - A screen is development-only, so no holdout-dated value can appear.
 - A PASS is labelled as a selection step, not evidence of an edge.
+- A record judged under criteria other than the current pre-registered S1–S6 (D-074; e.g.
+  the pre-D-074 tool thresholds) is labelled "legacy criteria": its verdict does not count.
 """
 
 from __future__ import annotations
@@ -64,6 +66,15 @@ def verified(rec: dict[str, Any], snap: Snapshot | None) -> bool | None:
     )
 
 
+def preregistered(rec: dict[str, Any]) -> bool:
+    """Was the record judged under the current (pre-registered S1–S6, D-074) criteria? Older
+    records used the tool's own thresholds; their verdict is not the pre-registered one and
+    `find_screen` ignores them."""
+    from trdl.eval.screen import ScreenCriteria
+
+    return rec.get("criteria") == ScreenCriteria().to_dict()
+
+
 def _snapshot(request: Request) -> Snapshot | None:
     from trdl.dashboard.views.trials import reader
 
@@ -86,7 +97,7 @@ def list_screens(request: Request) -> list[dict[str, Any]]:
         rec = _read(d / sid / SCREEN_FILE)
         if rec is None or rec.get("screen_id") != sid:
             continue
-        out.append({**rec, "verified": verified(rec, snap)})
+        out.append({**rec, "verified": verified(rec, snap), "prereg": preregistered(rec)})
     return out
 
 
@@ -117,6 +128,7 @@ async def screen_page(request: Request, screen_id: str) -> HTMLResponse:
         {
             "rec": rec,
             "verified": verified(rec, snap),
+            "prereg": preregistered(rec),
             "failing": [r for r in results if r.get("status") != "pass"],
             "results": results,
             "m": rec.get("metrics") or {},

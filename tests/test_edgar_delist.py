@@ -273,3 +273,219 @@ def test_read_classes_rejects_invalid_class(tmp_path) -> None:  # noqa: ANN001
     with pytest.raises(ValueError, match="invalid class"):
         read_classes(f)
     assert read_classes(tmp_path / "missing.parquet") == {}
+
+
+# delisting classifier follow-up (D-074): long-review mergers, SPAC liquidations, CIK check
+
+
+def test_r5_change_of_control_signature_and_long_deal_window() -> None:
+    # MON/PX-style: proxy 1.5 years before closing (outside the 180 d window), completion 8-K
+    # with 2.01 + 3.01 + 5.01 and a 25-NSE at the last bar
+    close = [fil("8-K", 1, ["2.01", "3.01", "3.03", "5.01"]), fil("25-NSE", 1)]
+    assert run([fil("DEFM14A", -550), *close]) == ("stock_merger", "R5")
+    assert run(close) == ("stock_merger", "R5")
+    assert run([fil("SC TO-T", -400), *close]) == ("cash_buyout", "R5")  # label only
+    # 2.01 + 3.01 without 5.01 also counts; 5.01 alone too
+    assert run([fil("8-K", 0, ["2.01", "3.01"]), fil("15-12B", 10)]) == ("stock_merger", "R5")
+    assert run([fil("8-K", -3, ["5.01"]), fil("25", 2)]) == ("stock_merger", "R5")
+    # not R5: completion far from the last bar, no delisting form, reverse merger (5.06),
+    # penny close, or 2.01 alone (an asset sale)
+    assert run([fil("8-K", -60, ["2.01", "3.01", "5.01"]), fil("25-NSE", 1)])[0] == "unknown"
+    assert run([fil("8-K", 1, ["2.01", "5.01"])]) == ("unknown", "no_evidence")
+    assert run([fil("8-K", 0, ["2.01", "5.01", "5.06"]), fil("25-NSE", 1)])[0] == "unknown"
+    assert run(close, last_close=0.5) == ("failure", "R4")
+    assert run([fil("8-K", 0, ["2.01"]), fil("25-NSE", 1)]) == ("unknown", "no_evidence")
+    # an early proxy is not R2 evidence (R2 keeps the 180 d window) and is never read
+    # beyond the deal window
+    assert run([fil("DEFM14A", -550), fil("25-NSE", 1)]) == ("unknown", "no_evidence")
+    assert run([fil("SC TO-T", -731), *close]) == ("stock_merger", "R5")
+    # guards: bankruptcy conflict, continuing CIK, successor
+    assert run([fil("8-K", -100, ["1.03"]), *close]) == ("unknown", "conflict")
+    assert run(close, cik_continues=True) == ("unknown", "cik_continues")
+
+
+def test_r5_evidence_lists_early_deal_forms_only_for_r5() -> None:
+    c = cands(cand("A"), cand("B", last_close=0.2))
+    rows = [fil("DEFM14A", -550), fil("8-K", 1, ["2.01", "3.01", "5.01"]), fil("25-NSE", 1)]
+    dec = classify(c, evidence_filings(filings(*rows).lazy(), [CIK]))
+    a, b = dec.iter_rows(named=True)
+    assert a["rule_id"] == "R5" and [e["form"] for e in a["evidence"]][0] == "DEFM14A"
+    assert b["rule_id"] == "R4" and "DEFM14A" not in [e["form"] for e in b["evidence"]]
+
+
+def test_r6_blank_check_trust_redemption() -> None:
+    gone = [fil("25-NSE", 1), fil("15-12G", 12)]
+    assert run(gone, blank_check=True, last_close=10.1) == ("cash_buyout", "R6")
+    assert run(gone, blank_check=False, last_close=10.1) == ("unknown", "no_evidence")
+    assert run(gone, blank_check=True, last_close=4.0) == ("unknown", "no_evidence")
+    # de-SPAC signatures: completion 8-K (→ R5 merger) or a registered business combination
+    assert run([*gone, fil("8-K", 0, ["2.01", "5.01"])], blank_check=True)[1] == "R5"
+    assert run([*gone, fil("S-4/A", -50)], blank_check=True) == ("unknown", "no_evidence")
+    assert run(gone, blank_check=True, cik_continues=True) == ("unknown", "cik_continues")
+    # exchange-forced delisting (3.01 notice, 25-NSE) without deregistration: the SPAC keeps
+    # its trust and trades OTC — not a redemption
+    forced = [fil("8-K", -20, ["3.01"]), fil("25-NSE", 1)]
+    assert run(forced, blank_check=True, last_close=11.1)[0] == "unknown"
+
+
+def test_unambiguous_successors_mirror_engine() -> None:
+    from trdl.edgar.delist import unambiguous_successors
+
+    s = pl.DataFrame({
+        "sid": ["A", "B", "C", "C"], "successor_sid": ["A2", "B2", "C2", "C3"],
+        "ambiguous": [False, True, False, False],
+    })  # fmt: skip
+    assert unambiguous_successors(s) == {"A"}
+    assert unambiguous_successors(s.drop("ambiguous")) == {"A", "B"}
+    assert unambiguous_successors(pl.DataFrame({"sid": []})) == set()
+
+
+def test_name_normalisation_and_matching() -> None:
+    from trdl.edgar.delist import names_match as m
+    from trdl.edgar.delist import normalize_name as n
+
+    assert n("Scripps Networks Interactive, Inc Common Class A") == n(
+        "Scripps Networks Interactive, Inc."
+    )
+    assert n("MONSANTO CO /NEW/") == n("Monsanto Co") == "monsanto"
+    assert n("W.R. Grace & Co.") == n("W R GRACE & CO") == "w r grace"
+    assert n("Twelve Seas Investment Company II Class A") == n("Twelve Seas Investment Co. II")
+    assert n("HMG / Courtland Properties Inc") == "hmg courtland properties"
+    assert n(None) == n("") == ""
+    assert m(n("The L.S. Starrett Company"), n("STARRETT L S CO"), loose=False)  # word order
+    loose = [
+        ("Maiden Hldgs Ltd", "Maiden Holdings, Ltd."), ("Cenevo, Inc.", "CENVEO, INC"),
+        ("PHI, Inc.", "PHI Group, Inc./DE"), ("Michaels Stores, Inc", "Michaels Companies"),
+        ("OTI On Track Innovations Ltd", "ON TRACK INNOVATIONS LTD"),
+        ("Alum Corp of China Limited", "ALUMINUM CORP OF CHINA LTD"),
+    ]  # fmt: skip
+    for a, b in loose:
+        assert m(n(a), n(b), loose=True), (a, b)
+        assert not m(n(a), n(b), loose=False) or n(a) == n(b), (a, b)
+    unrelated = [
+        ("Scripps Networks Interactive", "ENERGY FOCUS, INC/DE"),
+        ("Alexion Pharmaceuticals Inc", "Vanda Pharmaceuticals Inc."),
+        ("Level 3 Communications Inc", "EXPEDITORS INTERNATIONAL OF WASHINGTON INC"),
+        ("Stamps.com, Inc.", "RENAISSANCE TECHNOLOGIES LLC"),
+        ("American Outdoor Brands", "AMERICAN SUPERCONDUCTOR CORP /DE/"),
+    ]  # fmt: skip
+    for a, b in unrelated:
+        assert not m(n(a), n(b), loose=True), (a, b)
+
+
+def _companies(rows: list[tuple]) -> pl.DataFrame:
+    return pl.DataFrame(
+        [{"cik": c, "name": nm, "former_names": [{"name": f, "from": lo, "to": hi}
+                                                 for f, lo, hi in fn], "sic": sic}
+         for c, nm, fn, sic in rows],
+        schema={"cik": pl.String, "name": pl.String,
+                "former_names": pl.List(pl.Struct({"name": pl.String, "from": pl.String,
+                                                   "to": pl.String})),
+                "sic": pl.String},
+    )  # fmt: skip
+
+
+def _check(c: pl.DataFrame, comp: pl.DataFrame, sid_names: dict, act: dict,
+           others: pl.DataFrame | None = None) -> list[dict[str, Any]]:  # fmt: skip
+    from trdl.edgar.delist import check_ciks, name_index, normalize_name, sec_names
+
+    names = sec_names(comp)
+    want = {normalize_name(v).replace(" ", "") for v in sid_names.values()}
+    others = others if others is not None else pl.DataFrame(
+        schema={"cik": pl.String, "sid": pl.String, "end": pl.Date})  # fmt: skip
+    return list(check_ciks(c, sid_names, names, name_index(names, want), act, others)
+                .iter_rows(named=True))  # fmt: skip
+
+
+def test_check_ciks_validates_and_resolves_by_name() -> None:
+    wrong, right, other = "0000000901", "0000000902", "0000000903"
+    comp = _companies([
+        (wrong, "ENERGY FOCUS, INC/DE", [], None),
+        (right, "Scripps Networks Interactive, Inc.", [], None),
+        (other, "Level 3 Parent, LLC",
+         [("LEVEL 3 COMMUNICATIONS INC", "1998-05-05T00:00:00.000Z", "2020-07-01T00:00:00Z")],
+         None),
+        ("0000000904", "Level 3 Communications, LLC", [], None),
+        ("0000000905", "SEALED AIR CORP/DE",
+         [("WR GRACE & CO/DE", "1996-11-19T00:00:00Z", "1998-03-30T00:00:00Z")], None),
+        ("0000000906", "W R GRACE & CO", [], None),
+    ])  # fmt: skip
+    recent = [LAST - dt.timedelta(days=20)]
+    act = {k: recent for k in (wrong, right, other, "0000000904", "0000000905", "0000000906")}
+    c = cands(
+        cand("SNI", ciks=[wrong]), cand("LVLT", ciks=[wrong]), cand("GRA", ciks=[wrong]),
+        cand("OK", ciks=[right]), cand("X", ciks=[wrong]), cand("N", ciks=[], cik_basis="none"),
+    )  # fmt: skip
+    names = {"SNI": "Scripps Networks Interactive, Inc Common Class A",
+             "LVLT": "Level 3 Communications Inc", "GRA": "W.R. Grace & Co.",
+             "OK": "Scripps Networks Interactive", "X": "Nothing Like It Corp",
+             "N": "Scripps Networks Interactive"}  # fmt: skip
+    r = {x["sid"]: x for x in _check(c, comp, names, act)}
+    assert (r["SNI"]["ciks"], r["SNI"]["cik_basis"], r["SNI"]["cik_check"]) == (
+        [right], "name", "resolved")  # fmt: skip
+    # a dated former name in use at the last bar beats an undated current name
+    assert r["LVLT"]["ciks"] == [other]
+    # a former name that ended decades ago is not in use: Sealed Air is not W.R. Grace
+    assert r["GRA"]["ciks"] == ["0000000906"]
+    assert (r["OK"]["ciks"], r["OK"]["cik_check"]) == ([right], "ok")
+    assert (r["X"]["ciks"], r["X"]["cik_basis"], r["X"]["cik_check"]) == ([], "none", "mismatch")
+    assert r["N"]["ciks"] == [right]  # no vendor CIK: found by name
+    # the replacement must be active in the window; then the wrong CIK is just dropped
+    r2 = _check(cands(cand("SNI", ciks=[wrong])), comp, {"SNI": names["SNI"]}, {wrong: recent})
+    assert (r2[0]["ciks"], r2[0]["cik_check"]) == ([], "mismatch")
+    d = classify(cands(*[{**x} for x in r2]), evidence_filings(filings().lazy(), []))
+    assert d.row(0, named=True)["rule_id"] == "cik_mismatch"
+    # no name on the sid or no SEC names for the CIK: unchanged ("unchecked")
+    r3 = _check(cands(cand("Z", ciks=["0000000999"])), comp, {"Z": "Zeta Corp"}, {})
+    assert (r3[0]["ciks"], r3[0]["cik_check"]) == (["0000000999"], "unchecked")
+
+
+def test_check_ciks_inactive_vendor_cik_and_continuation() -> None:
+    old, new = "0000000911", "0000000912"
+    comp = _companies([
+        (old, "Williams Partners L.P.", [], None),
+        (new, "Williams Partners L.P.",
+         [("ACCESS MIDSTREAM PARTNERS LP", "2012-01-01T00:00:00Z", "2015-02-02T00:00:00Z")],
+         None),
+        ("0000000913", "Cornerstone OnDemand Inc", [], None),
+    ])  # fmt: skip
+    act = {new: [LAST - dt.timedelta(days=5)], "0000000913": [LAST]}
+    c = cands(cand("WPZ", ciks=[old]), cand("CSOD", ciks=["0000000913"], cik_continues=True))
+    others = pl.DataFrame({
+        "cik": ["0000000913"], "sid": ["AGC"], "end": [LAST + dt.timedelta(days=90)],
+    })  # fmt: skip
+    names = {"WPZ": "Williams Partners LP", "CSOD": "Cornerstone OnDemand, Inc.",
+             "AGC": "Altimeter Growth Corp. Class A"}  # fmt: skip
+    r = {x["sid"]: x for x in _check(c, comp, names, act, others)}
+    # the vendor CIK matches by name but filed nothing near the last bar; the unique active
+    # registrant of that name replaces it
+    assert (r["WPZ"]["ciks"], r["WPZ"]["cik_check"]) == ([new], "resolved")
+    # another sid mapped to the CIK whose name is unrelated does not count as continuing
+    assert r["CSOD"]["cik_continues"] is False
+    names["AGC"] = "Cornerstone OnDemand Class B"
+    r = {x["sid"]: x for x in _check(c, comp, names, act, others)}
+    assert r["CSOD"]["cik_continues"] is True
+
+
+def test_blank_check_flag_is_point_in_time() -> None:
+    from trdl.edgar.delist import attach_blank_check, blank_check_ciks, sic_at
+
+    hist = pl.DataFrame({
+        "cik": [CIK, CIK], "sic": [6770, 7372],
+        "available_session": [D(2019, 1, 2), LAST + dt.timedelta(days=60)],
+    })  # fmt: skip
+    comp = _companies([("0000000002", "Some SPAC Corp", [], "6770")])
+    sics = blank_check_ciks(hist, comp)
+    assert sic_at(sics[CIK], LAST) == "6770"  # de-SPAC SIC change after the last bar ignored
+    assert sic_at(sics[CIK], LAST + dt.timedelta(days=61)) == "7372"
+    assert sic_at(sics["0000000002"], D(2000, 1, 1)) == "6770"  # companies fallback
+    c = attach_blank_check(cands(cand("A"), cand("B", ciks=["0000000003"])), sics)
+    assert c["blank_check"].to_list() == [True, False]
+
+
+def test_generic_words_do_not_make_a_match() -> None:
+    from trdl.edgar.delist import names_match as m
+    from trdl.edgar.delist import normalize_name as n
+
+    assert not m(n("First National Bank Alaska"), n("First National Bank of Omaha"), loose=True)
+    assert not m(n("American Capital Ltd"), n("American Capital Agency Corp"), loose=True)

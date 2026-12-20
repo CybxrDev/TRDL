@@ -29,7 +29,7 @@
   {% for s in screens %}{% set m = s.metrics or {} %}
   <tr>
     <td class="nowrap"><a href="/screens/{{ s.screen_id }}"><code>{{ s.screen_id }}</code></a></td>
-    <td><span class="tag {{ 'tag-good' if s.verdict == 'PASS' else 'tag-bad' }}">{{ s.verdict }}</span></td>
+    <td><span class="tag {{ 'tag-good' if s.verdict == 'PASS' else 'tag-bad' }}">{{ s.verdict }}</span>{% if not s.prereg %} <span class="tag tag-bad" title="judged under pre-D-074 tool thresholds, not the pre-registered S1–S6">legacy criteria</span>{% endif %}</td>
     <td>{{ s.display_name }} <code class="muted small" title="{{ s.strategy_hash }}">{{ (s.strategy_hash or "")[:10] }}</code></td>
     <td>{% if s.params %}{% for k, v in s.params.items() %}<code>{{ k }}={{ v }}</code> {% endfor %}{% else %}<span class="muted">defaults</span>{% endif %}</td>
     <td class="num {{ m.sharpe|r_sign }}">{{ m.sharpe|r_num }}</td>

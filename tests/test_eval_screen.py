@@ -21,37 +21,116 @@ from trdl.eval.screen import (
     ScreenEvidence,
     find_screen,
     judge_screen,
+    leak_flag,
     run_screen,
+    screen_evidence,
     write_screen,
+    year_concentration,
 )
 from trdl.eval.verdict import INSUFFICIENT, PASS
 from trdl.safeguards.runlog import RunLog
 
 D = dt.date
-GOOD = ScreenEvidence(150, 0.8, 0.1, 0.95, 200, 0.93, 200, 0.4, 0.05)
+GOOD = ScreenEvidence(
+    n_trades=150, sharpe=0.8, cagr=0.1, alpha_t=2.0, alpha_ann=0.05, beta=0.6,
+    sharpe_2x=0.4, cagr_2x=0.05, random_select_pct=0.95, random_select_k=50,
+    random_timing_pct=0.10, random_timing_k=50, net_pnl=50_000.0, max_year=2021,
+    max_year_share=0.4,
+)  # fmt: skip
 
 
 def _st(e: ScreenEvidence) -> dict[str, str]:
     return {r.id: r.status for r in judge_screen(e)[1]}
 
 
+def test_screen_criteria_are_the_preregistered_s1_s6() -> None:
+    """STRATEGY_SEARCH.md §4.2 (D-074): S1 ≥ 60, S2 ≥ 0.5, S3 NW t ≥ 1.5, S4 2× Sharpe > 0,
+    S5 random_select ≥ 90 % (50 seeds), S6 no year > 60 %; leak protocol at Sharpe > 2.5."""
+    assert ScreenCriteria().to_dict() == {
+        "s1_min_trades": 60, "s2_min_sharpe": 0.5, "s3_min_alpha_t": 1.5,
+        "s4_min_sharpe_2x": 0.0, "s5_min_percentile": 0.9, "s5_min_seeds": 50,
+        "s6_max_year_share": 0.6, "leak_sharpe": 2.5,
+    }  # fmt: skip
+    assert [r.id for r in judge_screen(GOOD)[1]] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+
+
 def test_screen_thresholds() -> None:
     rep = dataclasses.replace
     assert judge_screen(GOOD)[0] == SCREEN_PASS
     assert judge_screen(GOOD, ScreenCriteria(s2_min_sharpe=0.9))[0] == SCREEN_FAIL
-    assert _st(rep(GOOD, n_trades=100))["S1"] == PASS
-    assert _st(rep(GOOD, n_trades=99))["S1"] == "fail"
-    assert _st(rep(GOOD, sharpe=0.3))["S2"] == "fail"  # strict >
-    assert _st(rep(GOOD, sharpe=0.3001))["S2"] == PASS
+    assert _st(rep(GOOD, n_trades=60))["S1"] == PASS
+    assert _st(rep(GOOD, n_trades=59))["S1"] == "fail"
+    assert _st(rep(GOOD, sharpe=0.5))["S2"] == PASS  # ≥
+    assert _st(rep(GOOD, sharpe=0.4999))["S2"] == "fail"
     assert _st(rep(GOOD, sharpe=None))["S2"] == INSUFFICIENT
-    assert _st(rep(GOOD, random_select_pct=0.90))["S3"] == PASS  # ≥
-    assert _st(rep(GOOD, random_timing_pct=0.8999))["S3"] == "fail"
-    assert _st(rep(GOOD, random_timing_k=199))["S3"] == INSUFFICIENT
-    assert _st(rep(GOOD, random_timing_k=199, random_select_pct=0.1))["S3"] == "fail"
-    assert _st(rep(GOOD, sharpe_2x=0.0))["S4"] == "fail"
-    assert _st(rep(GOOD, cagr_2x=-0.01))["S4"] == "fail"
-    v, res = judge_screen(rep(GOOD, n_trades=5, cagr_2x=None))
-    assert v == SCREEN_FAIL and [r.status for r in res] == ["fail", PASS, PASS, INSUFFICIENT]
+    assert _st(rep(GOOD, alpha_t=1.5))["S3"] == PASS  # ≥
+    assert _st(rep(GOOD, alpha_t=1.49))["S3"] == "fail"
+    assert _st(rep(GOOD, alpha_t=None))["S3"] == INSUFFICIENT
+    assert _st(rep(GOOD, sharpe_2x=0.0))["S4"] == "fail"  # strict >
+    assert _st(rep(GOOD, cagr_2x=-0.01))["S4"] == PASS  # CAGR is not pre-registered
+    assert _st(rep(GOOD, random_select_pct=0.90))["S5"] == PASS  # ≥
+    assert _st(rep(GOOD, random_select_pct=0.8999))["S5"] == "fail"
+    assert _st(rep(GOOD, random_select_k=49))["S5"] == INSUFFICIENT
+    assert _st(rep(GOOD, random_select_k=49, random_select_pct=0.1))["S5"] == "fail"
+    assert _st(rep(GOOD, random_timing_pct=0.0, random_timing_k=0))["S5"] == PASS  # info only
+    assert _st(rep(GOOD, max_year_share=0.6))["S6"] == PASS  # "no year > 60 %"
+    assert _st(rep(GOOD, max_year_share=0.6001))["S6"] == "fail"
+    assert _st(rep(GOOD, net_pnl=-1.0, max_year=None, max_year_share=None))["S6"] == "fail"
+    assert _st(rep(GOOD, net_pnl=None))["S6"] == INSUFFICIENT
+    v, res = judge_screen(rep(GOOD, n_trades=5, alpha_t=None))
+    assert v == SCREEN_FAIL
+    assert [r.status for r in res] == ["fail", PASS, INSUFFICIENT, PASS, PASS, PASS]
+
+
+def test_leak_flag() -> None:
+    assert not leak_flag(GOOD)
+    assert not leak_flag(dataclasses.replace(GOOD, sharpe=2.5))
+    assert leak_flag(dataclasses.replace(GOOD, sharpe=2.51))
+
+
+def test_year_concentration_by_exit_year() -> None:
+    tr = [(D(2020, 12, 31), 100.0), (D(2021, 1, 4), 300.0), (D(2021, 6, 1), -50.0),
+          (D(2022, 3, 1), 50.0)]  # fmt: skip
+    assert year_concentration(tr) == (400.0, 2021, 250.0 / 400.0)
+    assert year_concentration([(D(2021, 1, 4), 10.0), (D(2022, 1, 4), -20.0)]) == (
+        -10.0, None, None,
+    )  # fmt: skip
+    assert year_concentration([]) == (0.0, None, None)
+    # a year above 100 % (other years lose) is the max share and fails S6
+    tot, y, sh = year_concentration([(D(2020, 1, 2), 115.0), (D(2021, 1, 4), -15.0)])
+    assert (tot, y) == (100.0, 2020) and sh == pytest.approx(1.15)
+
+
+def test_screen_evidence_alpha_matches_stats() -> None:
+    import numpy as np
+    import polars as pl
+
+    from trdl.eval.stats import alpha_newey_west
+
+    rng = np.random.default_rng(3)
+    days = [D(2020, 1, 1) + dt.timedelta(days=i) for i in range(300)]
+    b = rng.normal(0, 0.01, 300)
+    r = 0.0004 + 0.7 * b + rng.normal(0, 0.005, 300)
+    daily = pl.DataFrame({"session": days, "ret": r})
+    bench = pl.DataFrame({"session": days[5:], "ret": b[5:]})  # inner join on sessions
+    e = screen_evidence(daily=daily, bench=bench, trades=[(days[-1], 1.0)], sharpe=1.0,
+                        cagr=0.1, sharpe_2x=0.5, cagr_2x=0.05)  # fmt: skip
+    ref = alpha_newey_west(r[5:], b[5:])
+    assert e.alpha_t == pytest.approx(ref.t_alpha) and e.beta == pytest.approx(ref.beta)
+    assert e.n_trades == 1 and e.max_year_share == 1.0
+    assert screen_evidence(daily=daily, bench=None, trades=[], sharpe=None, cagr=None,
+                           sharpe_2x=None, cagr_2x=None).alpha_t is None  # fmt: skip
+
+
+def test_find_screen_ignores_records_judged_under_other_criteria(settings: Settings, mkt) -> None:
+    log = RunLog.from_settings(settings)
+    res = run_screen(SMA_DIP, settings, seeds=50, code_version=clean, runlog=log)
+    out, _ = write_screen(res, log, settings)
+    assert find_screen(log, res.strategy_hash) is not None
+    rec = json.loads((out / "screen.json").read_text())
+    rec["criteria"] = {"s1_min_trades": 100, "s2_min_sharpe": 0.3}  # pre-D-074 tool record
+    (out / "screen.json").write_text(json.dumps(rec))
+    assert find_screen(log, res.strategy_hash) is None
 
 
 @pytest.fixture
@@ -87,8 +166,10 @@ def test_run_screen_logs_trial_variant_baselines_and_record(settings: Settings, 
     out, _ = write_screen(res, log, settings)
     rec = json.loads((out / "screen.json").read_text())
     assert rec["strategy_hash"] == res.strategy_hash and rec["verdict"] == res.verdict
-    assert rec["criteria"]["s2_min_sharpe"] == 0.3
-    assert "S3" in (out / "screen.md").read_text()
+    assert rec["criteria"]["s2_min_sharpe"] == 0.5 and rec["leak_protocol"] is False
+    assert [r["id"] for r in rec["results"]] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+    assert rec["evidence"]["alpha_t"] == res.evidence.alpha_t
+    assert "S6" in (out / "screen.md").read_text()
     assert find_screen(log, res.strategy_hash)["screen_id"] == res.screen_id
     assert find_screen(log, "0" * 64) is None
     # a record that no longer matches the run log is ignored
@@ -122,7 +203,7 @@ def test_cli_screen(
     rule.write_text(SMA_DIP)
     rc = cli.main(["eval", "screen", str(rule), "--seeds", "20"])
     out = capsys.readouterr().out
-    assert rc == cli.EXIT_VERDICT  # 20 seeds < 200 ⇒ S3 cannot pass ⇒ FAIL
-    assert "screen verdict: FAIL" in out and "S3" in out.split("screen verdict:")[1]
+    assert rc == cli.EXIT_VERDICT  # 20 seeds < 50 ⇒ S5 cannot pass ⇒ FAIL
+    assert "screen verdict: FAIL" in out and "S5" in out.split("screen verdict:")[1]
     assert cli.main(["eval", "screen", str(rule), "--param", "bad"]) == cli.EXIT_USAGE
     assert cli.main(["eval", "screen", str(rule), "--param", "nope=1"]) == cli.EXIT_USAGE

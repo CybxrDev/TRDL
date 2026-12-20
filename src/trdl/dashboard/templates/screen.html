@@ -9,6 +9,9 @@
     <strong class="verdict-word">SCREEN {{ rec.verdict }}</strong>
     <span>{% if rec.verdict == 'PASS' %}selected for a full research evaluation. This is a selection step on development data only, not evidence of an edge.{% else %}{{ failing|length }} of {{ results|length }} screen criteria not passed: not worth a full research evaluation as it stands.{% endif %}</span>
   </div>
+  {% if not prereg %}
+  <div class="banner banner-bad" role="alert"><strong>Legacy criteria.</strong> This record was judged under thresholds other than the pre-registered S1–S6 (specs/STRATEGY_SEARCH.md §4.2, D-074); its verdict is not the pre-registered one and does not count.</div>
+  {% endif %}
   {% if verified is none %}
   <div class="banner banner-warn" role="status">Run log busy: could not check this record against the run log; reload in a moment.</div>
   {% elif not verified %}
