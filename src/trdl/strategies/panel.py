@@ -144,8 +144,10 @@ class ExitSpec:
     """Static exit rules (§3.3, §9.2). `*_pct` are fractions of `entry_ref`; `uses_*_dist` say
     the price-form distance is read (frozen at signal) from the panel column of the same name.
     A leg is either pct or dist, never both. `max_hold` = sessions (P-8: exit signalled at the
-    close where `held` reaches it). `uses_x`: panel `x` is a close exit; `has_state_exit`:
-    `state_exit` must be called. "At least one rule" is enforced by the DSL checker (E307)."""
+    close where `held` reaches it); an integer ≥ 0, where 0 (the M7 §7.2 overnight hold) is legal
+    only with `execution: next_close` + `exit_execution: next_open` (`validate_specs`). `uses_x`:
+    panel `x` is a close exit; `has_state_exit`: `state_exit` must be called. "At least one
+    rule" is enforced by the DSL checker (E307)."""
 
     stop_pct: float | None = None
     target_pct: float | None = None
@@ -165,7 +167,8 @@ class ExitSpec:
             _pos_finite(f"{leg}_pct", pct)
             if pct is not None and getattr(self, f"uses_{leg}_dist"):
                 raise ValueError(f"{leg}: give either {leg}_pct or uses_{leg}_dist, not both")
-        _pos_int("max_hold", self.max_hold)
+        if self.max_hold is not None and (not _is_int(self.max_hold) or self.max_hold < 0):
+            raise ValueError(f"max_hold must be an integer ≥ 0, got {self.max_hold!r}")
 
 
 @dataclass(frozen=True)
@@ -362,13 +365,24 @@ class PortfolioSpec:
             raise ValueError("hedge must be a HedgeSpec")
 
 
-def validate_specs(portfolio: PortfolioSpec, sizing: SizingSpec) -> None:
-    """Cross-spec rules (spec M7 §5.1): `weight` sizing needs rebalance ≠ daily; `reweight`
-    is legal only with `equal`, `weight` or `fixed` sizing. Raises `ValueError`."""
+def validate_specs(
+    portfolio: PortfolioSpec, sizing: SizingSpec, exit: ExitSpec | None = None
+) -> None:
+    """Cross-spec rules (spec M7 §5.1, §7.2): `weight` sizing needs rebalance ≠ daily;
+    `reweight` is legal only with `equal`, `weight` or `fixed` sizing; `max_hold: 0` (given
+    `exit`) only with `execution: next_close` + `exit_execution: next_open`. Raises
+    `ValueError`."""
     if sizing.kind == "weight" and portfolio.rebalance == "daily":
         raise ValueError("sizing 'weight' needs rebalance weekly|monthly")
     if portfolio.reweight and sizing.kind not in ("equal", "weight", "fixed"):
         raise ValueError(f"reweight is not legal with sizing {sizing.kind!r}")
+    if exit is not None and exit.max_hold == 0:
+        legs = (portfolio.execution, portfolio.exit_execution)
+        if legs != ("next_close", "next_open"):
+            raise ValueError(
+                "max_hold 0 needs execution next_close and exit_execution next_open, got "
+                f"{legs[0]}/{legs[1]}"
+            )
 
 
 def required_extensions(

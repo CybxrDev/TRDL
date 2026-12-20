@@ -289,7 +289,7 @@ def test_exit_spec_validation() -> None:
         {"stop_pct": True},
         {"stop_pct": 0.03, "uses_stop_dist": True},
         {"trail_pct": 0.1, "uses_trail_dist": True},
-        {"max_hold": 0},
+        {"max_hold": -1},
         {"max_hold": 2.5},
         {"uses_x": 1},
     ):

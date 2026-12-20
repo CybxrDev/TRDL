@@ -55,7 +55,17 @@ Timeline per session d (strict order, §8):
      `rebalance_out`; new entries are the best-ranked unheld rows until (held − exiting) +
      new = `min(top_n, max_positions)` (also capped by `max_new_per_day`). Exits fill before
      entries at d+1 (step 2 before step 3). No entries between rebalances; continuing
-     positions are not re-weighted.
+     positions are not re-weighted (they drift) unless `reweight` is set.
+   - *M7 §5 / §2.2*: `max_per_group` skips a candidate whose group (panel `grp` at
+     the signal; held positions keep the group frozen at their entry signal) already holds N
+     positions (`sector_limited`, `targets.select_with_groups`), in signal mode too.
+     `weight` sizing: target fractions `targets.target_fractions` over continuing + new
+     names (leg budget `targets.leg_budgets`, water-filled at `max_position`); new entries
+     get `f·equity(d)`. `reweight`: each continuing position off target by ≥ `reweight_band`
+     gets a resize order `round_toward_zero(Δ/close_d)` shares (`targets.resize_orders`).
+     Resizes fill at the entry leg's fill point on d+1, after exits and before entries,
+     reductions first; increases are capped by participation (`resize_capped`) and cash,
+     reductions are not capped. A resize never flips or closes a position (`resizes.csv`).
    Sizing (§3.4): fixed/equal fraction, target_vol (`size_frac` of the signal row), risk
    (shares = floor(risk·equity(d)/stop distance at the fill)), all capped by `max_position`
    (`position_capped`); a null/non-positive input skips the entry (`size_unavailable`).
@@ -120,13 +130,19 @@ from trdl.config import EngineConfig, Settings
 from trdl.data.identity import SUCCESSOR_MAX_GAP, securities_asof
 from trdl.data.paths import DataPaths, atomic_write_bytes, utc_stamp
 from trdl.data.store import Chunk, Store
-from trdl.engine import costs, execution, fills
+from trdl.engine import costs, execution, fills, targets
 from trdl.engine.bars import FEATURE_COLUMNS
 from trdl.engine.delist_window import DelistClasses
 from trdl.engine.metrics import compute_metrics
 from trdl.engine.minute_fills import Fallback, open_fill, resolve_exit, stop_extra_bps
 from trdl.engine.minute_mode import MinuteMode
-from trdl.engine.portfolio import EquityRow, Portfolio, PortfolioEvent, TradeRecord
+from trdl.engine.portfolio import (
+    EquityRow,
+    Portfolio,
+    PortfolioEvent,
+    ResizeRecord,
+    TradeRecord,
+)
 from trdl.hashing import canonical_json
 from trdl.report.summary import render_summary, write_summary
 from trdl.report.trades import trades_csv_bytes, write_trades
@@ -156,8 +172,11 @@ from trdl.strategies.panel import (
     LegacyPanelAdapter,
     PanelContext,
     PanelStrategy,
+    panel_schema,
     quiet_rows,
+    required_extensions,
     validate_panel,
+    validate_specs,
 )
 
 PANEL_EXTRA: tuple[str, ...] = ("ticker", "src")
@@ -370,6 +389,20 @@ class PendingEntry:
     trail_dist: float | None = None
     max_hold: int | None = None  # per-row override at signal, else ExitSpec.max_hold
     borrow_rate: float = 0.0  # shorts: annual rate of the cost tier at the signal close
+    grp: int | None = None  # M7 §2.2: group key at the signal (frozen on the position)
+
+
+@dataclass(frozen=True)
+class PendingResize:
+    """A resize decided at the close of `signal_session` (M7 §5.3), to fill at the entry
+    leg's next fill point. `shares` = exposure shares in the basis of the signal session
+    (> 0 more exposure on the position's side, < 0 less); never closes the position."""
+
+    sid: str
+    ticker: str
+    shares: int
+    signal_session: dt.date
+    reason: str = "reweight"
 
 
 @dataclass
@@ -378,6 +411,7 @@ class SimState:
 
     portfolio: Portfolio
     pending: list[PendingEntry] = field(default_factory=list)
+    pending_resizes: list[PendingResize] = field(default_factory=list)
     sidx_of: dict[dt.date, int] = field(default_factory=dict)
     equity: list[EquityRow] = field(default_factory=list)
     counters: Counter[str] = field(default_factory=Counter)
@@ -521,6 +555,14 @@ class Plan:
     raw_fraction: float | None = None  # fixed/equal fraction before the max_position cap
     short: bool = False  # direction: short
     schedule: execution.Schedule = execution.Schedule()  # M7 §7 fill venues per leg
+    reweight: bool = False  # M7 §5.3: resize continuing positions at each rebalance
+    reweight_band: float = 0.20
+    max_per_group: int | None = None  # M7 §2.2 group cap (panel `grp`)
+
+    @property
+    def tracks_resizes(self) -> bool:
+        """Trades carry `n_resizes, resize_cost, max_shares` (weights or re-weighting)."""
+        return self.reweight or self.size_kind == "weight"
 
     @property
     def exits_v2(self) -> bool:
@@ -587,6 +629,10 @@ class Plan:
             raise EngineError(f"trailing pct must be < 1, got {ex.trail_pct!r}")
         if ex.stop_pct is not None and not ex.stop_pct < 1:
             raise EngineError(f"stop pct must be < 1, got {ex.stop_pct!r}")
+        try:
+            validate_specs(pf, sz, ex)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
         return cls(
             stop_pct=ex.stop_pct,
             target_pct=ex.target_pct,
@@ -610,6 +656,9 @@ class Plan:
             raw_fraction=frac,
             short=short,
             schedule=execution.Schedule.of(pf.execution, pf.exit_execution),
+            reweight=pf.reweight,
+            reweight_band=pf.reweight_band,
+            max_per_group=pf.max_per_group,
         )
 
 
@@ -634,6 +683,10 @@ SIGNAL_COLUMNS: tuple[str, ...] = (
 )  # fmt: skip
 """Panel columns kept per session for the loop (entries read the frozen distances,
 `size_frac` and the `max_hold` override from the signal row)."""
+
+SIGNAL_EXTENSIONS: tuple[str, ...] = ("weight", "grp")
+"""Protocol-v3 extension columns kept with `SIGNAL_COLUMNS` when the specs ask for them
+(M7 §5 weights, §2.2 groups)."""
 
 STATE_COLUMNS: tuple[str, ...] = (
     "gain",
@@ -660,31 +713,22 @@ def prepare_panel(
     frame = inputs.strategy_frame()
     if isinstance(strategy, M1PanelAdapter):
         strategy.bind(inputs.attrs)
-    ctx = PanelContext(
-        sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
-        first_signal_session=inputs.sessions[0],
-        splits=_with_prior(
-            inputs.prior_splits, _ctx_splits(inputs.actions, inputs.sessions[-1]), "ex_date",
-            inputs.sessions[-1],
-        ),
-        suspects=_with_prior(
-            inputs.prior_suspects, _ctx_suspects(frame, inputs.sessions[-1]), "session",
-            inputs.sessions[-1],
-        ),
-    )  # fmt: skip
+    ctx = panel_context(inputs, frame)
     stateful = plan is not None and plan.has_state_exit
     with_state = getattr(strategy, "prepare_with_state", None) if stateful else None
+    specs = {"portfolio": strategy.portfolio_spec(), "sizing": strategy.sizing_spec()}
+    want = required_extensions(**specs)
     if with_state is not None:
         full = with_state(frame, ctx)
         st_cols = [c for c in full.columns if c.startswith("_st_")]
-        panel = full.select(list(PANEL_COLUMNS))
-        validate_panel(panel, frame, ctx)
+        panel = full.select(list(panel_schema(want)))
+        validate_panel(panel, frame, ctx, **specs)
         panel = panel.hstack(full.select(st_cols)) if st_cols else panel
         del full
     else:
         st_cols = []
         panel = strategy.prepare(frame, ctx)
-        validate_panel(panel, frame, ctx)
+        validate_panel(panel, frame, ctx, **specs)
     del frame
     own = panel.filter(pl.col("session") >= inputs.sessions[0])
     if isinstance(strategy, M1PanelAdapter):
@@ -694,11 +738,29 @@ def prepare_panel(
         excluded = Counter({str(k): int(v) for k, v in vc.iter_rows()})
     if not stateful:
         own = own.filter(pl.col("c") | pl.col("e") | pl.col("x"))
-    rows = own.select(*SIGNAL_COLUMNS, *st_cols)
+    ext = [c for c in want if c in SIGNAL_EXTENSIONS]
+    rows = own.select(*SIGNAL_COLUMNS, *ext, *st_cols)
     parts = {
         k[0]: v for k, v in rows.partition_by("session", as_dict=True, maintain_order=True).items()
     }
     return parts, excluded
+
+
+def panel_context(inputs: SimInputs, frame: pl.DataFrame | None = None) -> PanelContext:
+    """The `PanelContext` of a chunk (M7 §8.2): calendar incl. warm-up, first own session,
+    `splits`/`suspects` = `prior_*` ∪ the chunk's own tables, nothing after its last session.
+    Every caller of a strategy's `prepare` on engine inputs uses it (the engine, the
+    baseline universe panel), so a cached panel never depends on who computed it."""
+    frame = inputs.strategy_frame() if frame is None else frame
+    last = inputs.sessions[-1]
+    return PanelContext(
+        sessions=tuple(sorted(set(inputs.warmup) | set(inputs.sessions))),
+        first_signal_session=inputs.sessions[0],
+        splits=_with_prior(inputs.prior_splits, _ctx_splits(inputs.actions, last), "ex_date",
+                           last),
+        suspects=_with_prior(inputs.prior_suspects, _ctx_suspects(frame, last), "session",
+                             last),
+    )  # fmt: skip
 
 
 def _ctx_splits(actions: pl.DataFrame, last: dt.date) -> pl.DataFrame:
@@ -968,6 +1030,9 @@ def simulate(
             ]
             if plan.schedule.entry == "open":
                 cands += [p.sid for p in state.pending if p.sid in rows]
+                for pr in state.pending_resizes:
+                    if pr.sid in rows and pr.sid not in cands:
+                        cands.append(pr.sid)
             mins = minute.frames(d, cands)
 
         # 2. pending exits (time, rebalance_out) at the open (exit leg `next_open`)
@@ -992,8 +1057,11 @@ def simulate(
                 adv_sh_raw=pos.last_adv_sh_raw,
             )
 
-        # 3. pending entries at the open, in rank order (entry leg `next_open`)
+        # 3. pending resizes (M7 §5.3), then entries at the open in rank order (entry leg
+        # `next_open`)
         if plan.schedule.entry == "open":
+            if state.pending_resizes:
+                _fill_resizes(state, rows, acts_d, d, cfg, "open", minute, mins)
             pending, state.pending = state.pending, []
             for pe in pending:
                 _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan,
@@ -1136,9 +1204,14 @@ def _close_fills(
     cfg: EngineConfig,
 ) -> set[str]:
     """M7 §7 close-time fills on d: pending exits of a `next_close` exit leg at the day-bar
-    close (no bar → stay pending), then pending entries of a `next_close` entry leg in rank
-    order (no bar → `unfilled_no_bar`). Minute mode uses the day close too. Returns the sids
-    entered at this close."""
+    close (no bar → stay pending), then pending resizes and entries of a `next_close` entry
+    leg (no bar → `unfilled_no_bar`). Minute mode uses the day close too. Returns the sids
+    entered at this close.
+
+    An exit at the close is capped at `max(1, floor(close_participation · ADV))` shares (ADV
+    of the previous close; unknown ADV → not capped): a larger position sells the cap as a
+    partial exit (a resize, reason `exit_partial`, event `close_participation_capped`) and
+    the rest stays pending for the next close."""
     pf = state.portfolio
     if plan.schedule.exit == "close":
         for sid in pf.held_sids():
@@ -1146,6 +1219,13 @@ def _close_fills(
             if pos.exit_signal_session is None or sid not in rows:
                 continue
             r = rows[sid]
+            cap = close_exit_cap(pos.last_adv_sh_raw, cfg)
+            if (
+                cap is not None
+                and abs(pos.shares) > cap
+                and _partial_close_exit(state, sid, r, d, cap, cfg)
+            ):
+                continue
             pf.close_position(
                 sid,
                 exit_session=d,
@@ -1158,6 +1238,8 @@ def _close_fills(
             )
     entered: set[str] = set()
     if plan.schedule.entry == "close":
+        if state.pending_resizes:
+            _fill_resizes(state, rows, acts_d, d, cfg, "close")
         pending, state.pending = state.pending, []
         for pe in pending:
             _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan, cfg,
@@ -1165,6 +1247,114 @@ def _close_fills(
             if pe.sid in pf.positions and pf.positions[pe.sid].entry_session == d:
                 entered.add(pe.sid)
     return entered
+
+
+def close_exit_cap(adv_sh_raw: float | None, cfg: EngineConfig) -> int | None:
+    """Shares an exit at the close may sell per session: `max(1, floor(close_participation ·
+    ADV))`; None (not capped) when the ADV is unknown or non-positive."""
+    if adv_sh_raw is None or not math.isfinite(adv_sh_raw) or adv_sh_raw <= 0:
+        return None
+    return max(1, math.floor(cfg.close_participation * adv_sh_raw))
+
+
+def _partial_close_exit(
+    state: SimState, sid: str, r: Mapping[str, Any], d: dt.date, cap: int, cfg: EngineConfig
+) -> bool:
+    """Sell (cover) `cap` shares of a pending close exit at the close of d; the exit stays
+    pending. False (caller closes in full) if the post-cost fill is not positive."""
+    pf = state.portfolio
+    pos = pf.positions[sid]
+    side: costs.Side = "buy" if pos.is_short else "sell"
+    ref = float(r["close"])
+    cb = costs.cost_bps(ref, pos.last_mdv20_usd, cap, pos.last_adv_sh_raw, cfg, "close")
+    fill = costs.fill_price(ref, side, cb.total)
+    if not fill > 0:
+        return False
+    commission = costs.commission(cap, cap * fill, side, cfg).total
+    held = abs(pos.shares)
+    pf.resize(sid, cap if pos.is_short else -cap, price_raw=ref, fill=fill,
+              commission=commission, session=d, reason="exit_partial")  # fmt: skip
+    state.counters["close_participation_capped"] += 1
+    _engine_event(pf, d, sid, r["ticker"], "close_participation_capped",
+                  f"exit shares={cap} of {held!r} cap={cap} close={ref!r}")  # fmt: skip
+    return True
+
+
+def _fill_resizes(
+    state: SimState,
+    rows: Mapping[str, Mapping[str, Any]],
+    acts_d: Mapping[str, Sequence[tuple[str, float]]],
+    d: dt.date,
+    cfg: EngineConfig,
+    venue: execution.Venue,
+    minute: MinuteMode | None = None,
+    mins: Mapping[str, pl.DataFrame] | None = None,
+) -> None:
+    """M7 §5.3: fill the pending resizes at `venue` of d in queue order (reductions first).
+
+    Skipped (event) if the position is gone or its exit is pending, or there is no bar on d.
+    Shares are converted by a split effective on d and rounded toward zero, never closing.
+    Increases: participation cap (`max_participation`, or `close_participation` at the
+    close; ADV of the previous close in the current basis), cash cap for long buys, minute
+    opening-window cap in minute mode. Reductions are not capped. Costs: M1 side costs on
+    the traded shares at the venue's reference price (minute opening reference at the open
+    in minute mode)."""
+    pf = state.portfolio
+    orders, state.pending_resizes = state.pending_resizes, []
+    for pr in orders:
+        pos = pf.positions.get(pr.sid)
+        if pos is None or pos.exit_signal_session is not None:
+            why = "not_held" if pos is None else "exit_pending"
+            _engine_event(pf, d, pr.sid, pr.ticker, "resize_skipped", f"reason={why}")
+            continue
+        r = rows.get(pr.sid)
+        if r is None:
+            _engine_event(pf, d, pr.sid, pr.ticker, "resize_unfilled_no_bar",
+                          f"signal={pr.signal_session}")  # fmt: skip
+            continue
+        ratio = math.prod(v for k, v in acts_d.get(pr.sid, ()) if k == "split")
+        n = fills.clamp_reduction(int(pr.shares * ratio), pos.shares)
+        if n == 0:
+            continue
+        increase = n > 0
+        buy = increase != pos.is_short  # long increase or short reduction
+        side: costs.Side = "buy" if buy else "sell"
+        ref = float(r["close"] if venue == "close" else r["open"])
+        mcap: int | None = None
+        if minute is not None and venue == "open":
+            ref, mcap = _minute_open(state, minute, (mins or {}).get(pr.sid), side, d, pr.sid,
+                                     r["ticker"], ref, "resize")  # fmt: skip
+        adv, mdv = pos.last_adv_sh_raw, pos.last_mdv20_usd
+        part = cfg.close_participation if venue == "close" else cfg.max_participation
+        k = abs(n)
+        cb0 = costs.cost_bps(ref, mdv, k, adv, cfg, venue)
+        fill0 = costs.fill_price(ref, side, cb0.total)
+
+        def comm(m: int, notional: float, side: costs.Side = side) -> float:
+            return costs.commission(m, notional, side, cfg).total
+
+        k, evs = fills.resize_fill_shares(
+            k, increase=increase, adv_sh_raw=adv, participation=part, fill_price=fill0,
+            cash=pf.cash if increase and buy else None, commission_fn=comm,
+        )  # fmt: skip
+        if increase and mcap is not None and k > mcap:
+            k, evs = mcap, (*evs, "open_participation_capped")
+        detail = f"wanted={abs(n)} shares={k} {venue}={ref!r} adv_sh_raw={adv!r}"
+        for e in evs:
+            state.counters[e if e != "cash_limited" else "resize_cash_limited"] += 1
+            _engine_event(pf, d, pr.sid, r["ticker"], e, detail)
+        if k < 1 or not fill0 > 0:
+            _engine_event(pf, d, pr.sid, r["ticker"], "resize_too_small", detail)
+            continue
+        cb = costs.cost_bps(ref, mdv, k, adv, cfg, venue)
+        fill = costs.fill_price(ref, side, cb.total)
+        commission = comm(k, k * fill)
+        if buy and not pos.is_short and k * fill + commission > pf.cash:  # pragma: no cover
+            fill = fill0
+            commission = comm(k, k * fill)
+        pf.resize(pr.sid, k if buy else -k, price_raw=ref, fill=fill, commission=commission,
+                  session=d, reason=pr.reason)  # fmt: skip
+        state.counters["resizes"] += 1
 
 
 def _fill_entry(
@@ -1289,10 +1479,18 @@ def _fill_entry(
     )
     pos.last_mdv20_usd = pe.mdv20_usd  # latest known at the previous close
     pos.last_adv_sh_raw = adv
+    _track(pos, pe, plan)
     at = " venue=close" if at_close else ""
     _engine_event(
         pf, d, pe.sid, r["ticker"], "entry", f"shares={shares} fill={fill!r} tier={cb.tier}{at}"
     )
+
+
+def _track(pos: Any, pe: PendingEntry, plan: Plan) -> None:
+    """Freeze the entry signal's group (M7 §2.2); start `max_shares` on tracked runs."""
+    pos.group = pe.grp
+    if plan.tracks_resizes:
+        pos.max_shares = abs(pos.shares)
 
 
 def _size_events(
@@ -1408,6 +1606,7 @@ def _fill_short(
     )
     pos.last_mdv20_usd = pe.mdv20_usd
     pos.last_adv_sh_raw = adv
+    _track(pos, pe, plan)
     _engine_event(
         pf, d, pe.sid, r["ticker"], "entry",
         f"side=short shares={-shares} fill={fill!r} tier={cb.tier} "
@@ -1462,6 +1661,18 @@ def _signal_mode(
         return
     sig = sort_signals(sig_d.filter(pl.col("e")))
     state.counters["signals"] += sig.height
+    if plan.max_per_group is not None:
+        held = pf.held_sids()
+        pend = [p.sid for p in state.pending]
+        eligible = sig.filter(~pl.col("sid").is_in(sorted(set(held) | set(pend))))
+        slots = max(0, plan.max_positions - len(held) - len(pend))
+        if plan.max_new_per_day is not None:
+            slots = min(slots, plan.max_new_per_day)
+        chosen, skipped = _group_select(state, eligible, [*held, *pend], slots, sig_d, day, d,
+                                        plan)  # fmt: skip
+        state.counters["signals_dropped_for_slots"] += eligible.height - chosen.height - skipped
+        _queue_entries(state, inputs, chosen, sig_d, day, d, plan)
+        return
     if plan.max_new_per_day is not None:
         busy = sorted(set(pf.held_sids()) | {p.sid for p in state.pending})
         eligible = sig.filter(~pl.col("sid").is_in(busy))
@@ -1507,12 +1718,167 @@ def _rebalance(
     if plan.max_new_per_day is not None:
         n_new = min(n_new, plan.max_new_per_day)
     eligible = cand.filter(~pl.col("sid").is_in(sorted(held)))
-    chosen = eligible.head(max(0, n_new))
-    state.counters["signals_dropped_for_slots"] += eligible.height - chosen.height
-    _queue_entries(state, inputs, chosen, sig_d, day, d, plan)
+    continuing = [s for s in held if s not in exiting]
+    if plan.max_per_group is None:
+        chosen, skipped = eligible.head(max(0, n_new)), 0
+    else:
+        chosen, skipped = _group_select(state, eligible, continuing, max(0, n_new), sig_d, day,
+                                        d, plan)  # fmt: skip
+    state.counters["signals_dropped_for_slots"] += eligible.height - chosen.height - skipped
+    if plan.size_kind == "weight" or plan.reweight:
+        _rebalance_targets(state, inputs, chosen, continuing, sig_d, day, d, plan)
+    else:
+        _queue_entries(state, inputs, chosen, sig_d, day, d, plan)
 
 
 _EMPTY_SIG = pl.DataFrame(schema={"sid": pl.Utf8, "score": pl.Float64})
+
+
+def _int_or_none(v: Any) -> int | None:
+    return None if v is None else int(v)
+
+
+def _group_select(
+    state: SimState,
+    eligible: pl.DataFrame,
+    busy: Sequence[str],
+    slots: int,
+    sig_d: pl.DataFrame | None,
+    day: pl.DataFrame,
+    d: dt.date,
+    plan: Plan,
+) -> tuple[pl.DataFrame, int]:
+    """M7 §2.2 / §5.2 selection under `max_per_group`: walk `eligible` (rank order) and skip a
+    candidate whose group already holds the cap (`busy` = held/pending sids, counted first
+    with the group frozen at their entry signal; a candidate's group is its `grp` at d; null
+    = own group). Returns (chosen rows in rank order, number skipped)."""
+    pf = state.portfolio
+    groups: dict[str, int | None] = {}
+    if sig_d is not None and "grp" in sig_d.columns:
+        groups.update({s: _int_or_none(g) for s, g in sig_d.select("sid", "grp").iter_rows()})
+    groups.update({p.sid: p.grp for p in state.pending})
+    groups.update({s: p.group for s, p in pf.positions.items()})
+    picked, skipped = targets.select_with_groups(
+        eligible["sid"].to_list(), busy, slots, groups, plan.max_per_group
+    )
+    if skipped:
+        tick = _rows(day, [s for s, _ in skipped])
+        for s, why in skipped:
+            ticker = tick[s]["ticker"] if s in tick else ""
+            detail = f"group={groups.get(s)!r} max_per_group={plan.max_per_group}"
+            _engine_event(pf, d, s, ticker, why, detail)
+            state.counters[why] += 1
+    chosen = eligible.filter(pl.col("sid").is_in(picked))
+    return chosen, len(skipped)
+
+
+def _rebalance_targets(
+    state: SimState,
+    inputs: SimInputs,
+    chosen: pl.DataFrame,
+    continuing: Sequence[str],
+    sig_d: pl.DataFrame | None,
+    day: pl.DataFrame,
+    d: dt.date,
+    plan: Plan,
+) -> None:
+    """M7 §5.2–5.3 at the close of rebalance session d (weights and/or re-weighting).
+
+    New entries failing a sizing input (not shortable, missing distance, null/≤0 weight) are
+    dropped first, so the normalisation covers only names that can be entered. `weight`:
+    `f = targets.target_fractions(continuing + new, w, B', max_position)`, where a continuing
+    name with an unusable weight keeps its current size and its value is taken out of the leg
+    budget (`B' = B − value/equity`); otherwise `f = fraction` (equal/fixed). With `reweight`,
+    each continuing position gets a resize order when |f·equity − value| ≥ band·f·equity
+    (`round_toward_zero(Δ/close_d)` shares). New entries are then queued with
+    `target = f·equity`; the `max_gross` check uses the post-resize value of continuing
+    positions and (weights) trims the last entry to the remaining room."""
+    pf = state.portfolio
+    eq = pf.equity()
+    if not eq > 0:
+        _engine_event(pf, d, "", "", "rebalance_skipped", f"equity={eq!r}")
+        state.counters["rebalance_skipped"] += 1
+        return
+    weighted = plan.size_kind == "weight"
+    sig_rows = {r["sid"]: r for r in sig_d.iter_rows(named=True)} if sig_d is not None else {}
+    w: dict[str, float] = {}
+    kept = 0.0
+    if weighted:
+        for s in continuing:
+            v = _num(sig_rows.get(s, {}).get("weight"))
+            if v is not None and v > 0:
+                w[s] = v
+                continue
+            pos = pf.positions[s]
+            kept += abs(pos.shares * pos.last_close)
+            detail = f"weight={sig_rows.get(s, {}).get('weight')!r} keeps current size"
+            _engine_event(pf, d, s, pos.ticker_last, "size_unavailable", detail)
+            state.counters["size_unavailable"] += 1
+    new = chosen["sid"].to_list()
+    day_rows = _rows(day, new)
+    ok: list[str] = []
+    for s in new:
+        r = {**day_rows.get(s, {}), **sig_rows.get(s, {})}
+        ticker = r.get("ticker", "")
+        why = None
+        if plan.short:
+            got, reason = shortable(_num(r.get("close")), _num(r.get("mdv20_usd")), pf.cfg)
+            if got is None:
+                _engine_event(pf, d, s, ticker, "not_shortable", reason)
+                state.counters["not_shortable"] += 1
+                continue
+        for c in plan.needs_dist:
+            v = _num(r.get(c))
+            if v is None or v <= 0:
+                why = f"{c}={r.get(c)!r}"
+                break
+        if why is None and weighted:
+            v = _num(r.get("weight"))
+            if v is None or v <= 0:
+                why = f"weight={r.get('weight')!r}"
+            else:
+                w[s] = v
+        if why is not None:
+            _engine_event(pf, d, s, ticker, "size_unavailable", why)
+            state.counters["size_unavailable"] += 1
+            continue
+        ok.append(s)
+    chosen = chosen.filter(pl.col("sid").is_in(ok))
+    entry_targets: dict[str, float] | None = None
+    if weighted:
+        side = "short" if plan.short else "long"
+        budget = targets.leg_budgets(side, plan.max_gross)[1 if plan.short else 0]
+        budget = max(0.0, budget - kept / eq)
+        fr, unallocated = targets.target_fractions(w, w, budget, plan.max_position)
+        if w and unallocated > 1e-12:
+            _engine_event(pf, d, "", "", "budget_unallocated",
+                          f"unallocated={unallocated!r} budget={budget!r}")  # fmt: skip
+            state.counters["budget_unallocated"] += 1
+        entry_targets = {s: fr[s] for s in ok}
+        cont = {s: fr[s] for s in continuing if s in fr}
+    else:
+        assert plan.fraction is not None
+        cont = {s: plan.fraction for s in continuing}
+    projected: dict[str, float] = {}
+    if plan.reweight:
+        values = {s: abs(pf.positions[s].shares * pf.positions[s].last_close) for s in cont}
+        for s, dv in targets.resize_orders(cont, values, eq, plan.reweight_band):
+            pos = pf.positions[s]
+            n = fills.resize_shares(dv, pos.last_close, pos.shares)
+            if n == 0:
+                continue
+            state.pending_resizes.append(PendingResize(s, pos.ticker_last, n, d))
+            state.counters["resize_orders"] += 1
+            projected[s] = values[s] + n * pos.last_close
+            _engine_event(pf, d, s, pos.ticker_last, "resize_order",
+                          f"target={cont[s] * eq!r} value={values[s]!r} shares={n:+d}")  # fmt: skip
+    gross0 = math.fsum(
+        projected.get(s, abs(p.shares * p.last_close))
+        for s, p in sorted(pf.positions.items())
+        if p.exit_signal_session is None
+    )
+    _queue_entries(state, inputs, chosen, sig_d, day, d, plan,
+                   entry_targets=entry_targets, gross0=gross0, trim=weighted)  # fmt: skip
 
 
 def _signal_target(plan: Plan, row: Mapping[str, Any], eq: float) -> tuple[float | None, str, bool]:
@@ -1553,21 +1919,33 @@ def _queue_entries(
     day: pl.DataFrame,
     d: dt.date,
     plan: Plan,
+    *,
+    entry_targets: Mapping[str, float] | None = None,
+    gross0: float | None = None,
+    trim: bool = False,
 ) -> None:
     """Pending entries for d+1 from `chosen` (sid, score in rank order). `target_notional` per
-    `_signal_target` (sizing form, capped by `max_position`; event `position_capped`); with
-    `max_gross`, entries that would lift Σ value (held positions not exiting + queued
-    targets) above `max_gross · equity(d)` are dropped (event `gross_limited`). Frozen exit
-    distances and the `max_hold` override are taken from the signal row."""
+    `_signal_target` (sizing form, capped by `max_position`; event `position_capped`), or
+    `entry_targets[sid]·equity(d)` (M7 §5 target fractions); with `max_gross`, entries that
+    would lift Σ value (held positions not exiting — or `gross0` — + queued targets) above
+    `max_gross · equity(d)` are dropped (event `gross_limited`), or with `trim` cut to the
+    remaining room. Frozen exit distances, the `max_hold` override and the group `grp` are
+    taken from the signal row."""
     if chosen.height == 0:
         return
     pf = state.portfolio
     eq = pf.equity()
-    gross = math.fsum(
-        abs(p.shares * p.last_close) for p in pf.positions.values() if p.exit_signal_session is None
-    )
+    if gross0 is not None:
+        gross = gross0
+    else:
+        gross = math.fsum(
+            abs(p.shares * p.last_close)
+            for p in pf.positions.values()
+            if p.exit_signal_session is None
+        )
     limit = None if plan.max_gross is None else plan.max_gross * eq * (1.0 + 1e-9)
-    extra = [c for c in SIGNAL_COLUMNS[6:] if sig_d is not None and c in sig_d.columns]
+    extra = [c for c in (*SIGNAL_COLUMNS[6:], *SIGNAL_EXTENSIONS)
+             if sig_d is not None and c in sig_d.columns]  # fmt: skip
     info = chosen.select("sid", "score").with_row_index("rank")
     if extra:
         assert sig_d is not None
@@ -1583,7 +1961,10 @@ def _queue_entries(
                 state.counters["not_shortable"] += 1
                 continue
             rate = got
-        target, why, capped = _signal_target(plan, r, eq)
+        if entry_targets is not None:
+            target, why, capped = entry_targets[r["sid"]] * eq, "", False
+        else:
+            target, why, capped = _signal_target(plan, r, eq)
         if target is None:
             _engine_event(pf, d, r["sid"], r["ticker"], "size_unavailable", why)
             state.counters["size_unavailable"] += 1
@@ -1593,12 +1974,16 @@ def _queue_entries(
                           f"max_position={plan.max_position!r} {why}".strip())  # fmt: skip
             state.counters["position_capped"] += 1
         if limit is not None and gross + target > limit:
+            room = plan.max_gross * eq - gross  # type: ignore[operator]
             _engine_event(
                 pf, d, r["sid"], r["ticker"], "gross_limited",
-                f"gross={gross!r} target={target!r} limit={plan.max_gross!r}*equity={eq!r}",
+                f"gross={gross!r} target={target!r} limit={plan.max_gross!r}*equity={eq!r}"
+                + (f" trimmed_to={room!r}" if trim and room > 0 else ""),
             )  # fmt: skip
             state.counters["gross_limited"] += 1
-            continue
+            if not (trim and room > 0):
+                continue
+            target = room
         gross += target
         mh = r.get("max_hold")
         state.pending.append(
@@ -1621,6 +2006,7 @@ def _queue_entries(
                 trail_dist=_num(r.get("trail_dist")) if plan.uses_trail_dist else None,
                 max_hold=int(mh) if mh is not None else plan.max_hold,
                 borrow_rate=rate,
+                grp=_int_or_none(r.get("grp")),
             )
         )
 
@@ -1746,8 +2132,13 @@ def finish(state: SimState) -> SimState:
             )
         for pe in state.pending:
             _engine_event(pf, d, pe.sid, pe.ticker, "pending_dropped_end_of_period", "")
+        for pr in state.pending_resizes:
+            _engine_event(pf, d, pr.sid, pr.ticker, "resize_dropped_end_of_period", "")
     state.counters["pending_dropped_end_of_period"] += len(state.pending)
+    if state.pending_resizes:
+        state.counters["resize_dropped_end_of_period"] += len(state.pending_resizes)
     state.pending = []
+    state.pending_resizes = []
     state.finished = True
     return state
 
@@ -1794,6 +2185,18 @@ def events_csv_bytes(events: Sequence[PortfolioEvent]) -> bytes:
     out += [
         ",".join(_cell(v) for v in (e.session, e.sid, e.ticker, e.event, e.detail)) for e in events
     ]
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+RESIZE_CSV_COLUMNS: tuple[str, ...] = (
+    "session", "sid", "ticker", "shares", "price", "fill", "cost", "realised_pnl", "reason",
+)  # fmt: skip
+"""`resizes.csv` (M7 §5.3): one row per resize / capped partial exit, in booking order."""
+
+
+def resizes_csv_bytes(rows: Sequence[ResizeRecord]) -> bytes:
+    out = [",".join(RESIZE_CSV_COLUMNS)]
+    out += [",".join(_cell(getattr(r, c)) for c in RESIZE_CSV_COLUMNS) for r in rows]
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
@@ -1878,6 +2281,9 @@ def simulate_store(
     succ = successor_map(store.successors())
     uncertain = _hindsight_uncertain(store.paths)
     warm = max(strategy.warmup_sessions, cfg.warmup_sessions)
+    reset = getattr(strategy, "reset_data_notes", None)
+    if callable(reset):  # fundamentals: a run's data notes are its own chunks' only
+        reset()
     data_stats: Counter[str] = Counter()
     for sim_inputs, counts in _prepared_inputs(
         store, cfg, start, end, warm, unlock, shash, chunks, inputs, delisted, succ, uncertain
@@ -1909,24 +2315,38 @@ def _prepared_inputs(
     with `prior_splits/prior_suspects` = `Store.ca_history` before the first chunk plus the
     own tables of the earlier chunks of this run (M7 §8: the full applied split table and
     suspect set up to the chunk's last session)."""
-    prior: tuple[pl.DataFrame, pl.DataFrame] | None = None
+    history = CaHistory(store, start, end, unlock, shash)
     for sim_inputs, counts in _raw_inputs(
         store, cfg, start, end, warm, unlock, shash, chunks, inputs, delisted, succ, uncertain
     ):
+        yield history.attach(sim_inputs), counts
+
+
+class CaHistory:
+    """Fills `SimInputs.prior_splits/prior_suspects` chunk by chunk (M7 §8): `Store.ca_history`
+    before the first chunk, then the own tables of the earlier chunks. Feed it the chunks of
+    one pass over `[start, end]` in order."""
+
+    def __init__(self, store: Store, start: dt.date, end: dt.date,
+                 unlock: HoldoutUnlock | None, shash: str) -> None:  # fmt: skip
+        self.store, self.start, self.end, self.unlock, self.shash = store, start, end, unlock, shash
+        self.prior: tuple[pl.DataFrame, pl.DataFrame] | None = None
+
+    def attach(self, sim_inputs: SimInputs) -> SimInputs:
         if not sim_inputs.sessions:
-            yield sim_inputs, counts
-            continue
-        if prior is None:
-            sp, su = store.ca_history(
-                start, end, unlock, shash, before=max(start, sim_inputs.sessions[0])
-            )
-            prior = (sp.cast(SPLITS_SCHEMA), su.cast(SUSPECTS_SCHEMA))  # type: ignore[arg-type]
+            return sim_inputs
+        if self.prior is None:
+            sp, su = self.store.ca_history(
+                self.start, self.end, self.unlock, self.shash,
+                before=max(self.start, sim_inputs.sessions[0]),
+            )  # fmt: skip
+            self.prior = (sp.cast(SPLITS_SCHEMA), su.cast(SUSPECTS_SCHEMA))  # type: ignore[arg-type]
         own = _own_history(sim_inputs)
         lo = sim_inputs.sessions[0]
-        p_sp = prior[0].filter(pl.col("ex_date") < lo)
-        p_su = prior[1].filter(pl.col("session") < lo)
-        yield dataclasses.replace(sim_inputs, prior_splits=p_sp, prior_suspects=p_su), counts
-        prior = (pl.concat([p_sp, own[0]]), pl.concat([p_su, own[1]]))
+        p_sp = self.prior[0].filter(pl.col("ex_date") < lo)
+        p_su = self.prior[1].filter(pl.col("session") < lo)
+        self.prior = (pl.concat([p_sp, own[0]]), pl.concat([p_su, own[1]]))
+        return dataclasses.replace(sim_inputs, prior_splits=p_sp, prior_suspects=p_su)
 
 
 def _raw_inputs(
@@ -2096,6 +2516,10 @@ def run_backtest(
         write_trades(staging, state.trades, settings, state.events)
         atomic_write_bytes(staging / "equity.csv", equity_csv, settings)
         atomic_write_bytes(staging / "events.csv", events_csv_bytes(state.events), settings)
+        if state.portfolio.resizes:
+            atomic_write_bytes(
+                staging / "resizes.csv", resizes_csv_bytes(state.portfolio.resizes), settings
+            )
         if (staging / "trades.csv").read_bytes() != trades_csv:  # pragma: no cover
             raise EngineError("trades.csv bytes differ from the hashed bytes")
         rec = log.append_run(
@@ -2134,7 +2558,7 @@ def run_backtest(
             assumptions=short_assumptions(cfg) if plan.short else (),
             general_assumptions=[
                 *execution.assumptions(plan.schedule, cfg),
-                *_data_note_assumptions(notes),
+                *_data_note_assumptions(notes, strategy),
             ],
         )
         write_summary(staging, text, settings)
@@ -2206,9 +2630,14 @@ def _data_notes(strategy: object) -> dict[str, int]:
     return {str(k): int(v) for k, v in sorted(notes.items()) if v}
 
 
-def _data_note_assumptions(notes: Mapping[str, int]) -> list[str]:
+def _data_note_assumptions(notes: Mapping[str, int], strategy: object = None) -> list[str]:
+    """Assumption lines for `metrics["data_notes"]`: the strategy's own wording when it has
+    `data_note_lines` (DSL: null-reason counts vs hindsight SIC use), else generic."""
     if not notes:
         return []
+    lines = getattr(strategy, "data_note_lines", None)
+    if callable(lines):
+        return list(lines(notes))
     listed = ", ".join(f"{k} {v}" for k, v in notes.items())
     return [f"ASSUMPTION data notes (values set to null, never guessed): {listed}"]
 

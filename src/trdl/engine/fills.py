@@ -393,3 +393,72 @@ def size_entry(
         shares = 0
         events.append("too_small")
     return shares, tuple(events)
+
+
+# --------------------------------------------------------------------------- resizes (M7 §5.3)
+
+
+def resize_shares(delta_value: float, price: float, shares_held: float) -> int:
+    """Whole-share size of a resize order: `Δvalue / price` rounded toward zero (`Δvalue > 0`
+    = more exposure on the position's side, `price` = raw close of the decision session).
+
+    A reduction is clamped so it never closes the position (`|n| < |shares_held|`; a full
+    close is an exit), so a resize can never flip or close. 0 = no order."""
+    p = _positive("price", price)
+    if not math.isfinite(delta_value):
+        raise ValueError(f"delta_value must be finite, got {delta_value!r}")
+    return clamp_reduction(int(delta_value / p), shares_held)
+
+
+def clamp_reduction(n: int, shares_held: float) -> int:
+    """`n` (exposure shares, < 0 = reduction) limited so at least a fraction of a share stays."""
+    held = abs(shares_held)
+    if n < 0 and -n >= held:
+        return -max(0, math.ceil(held) - 1)
+    return n
+
+
+def resize_fill_shares(
+    n: int,
+    *,
+    increase: bool,
+    adv_sh_raw: float | None,
+    participation: float,
+    fill_price: float,
+    cash: float | None,
+    commission_fn: Callable[[int, float], float],
+) -> tuple[int, tuple[str, ...]]:
+    """Shares a resize of `n ≥ 0` exposure shares actually trades (M7 §5.3).
+
+    Reductions are not capped (like exits). Increases are capped at
+    `floor(participation · adv_sh_raw)` (unknown / non-positive ADV → 0, as for entries;
+    event `resize_capped`) and, when `cash` is given (a long buy), at the largest count with
+    `n·fill + commission ≤ cash` (`cash_limited`). The excess is never filled later."""
+    if n < 0:
+        raise ValueError(f"n must be >= 0, got {n}")
+    if not increase or n == 0:
+        return n, ()
+    events: list[str] = []
+    cap = 0
+    if _known(adv_sh_raw) and adv_sh_raw > 0:  # type: ignore[operator]
+        cap = math.floor(participation * adv_sh_raw)  # type: ignore[operator]
+    if n > cap:
+        n = cap
+        events.append("resize_capped")
+    if cash is not None and n > 0:
+        price = _positive("fill_price", fill_price)
+
+        def affordable(k: int) -> bool:
+            return k * price + commission_fn(k, k * price) <= cash
+
+        if not affordable(n):
+            lo, hi = 0, n
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if affordable(mid):
+                    lo = mid
+                else:
+                    hi = mid
+            n = lo
+            events.append("cash_limited")
+    return n, tuple(events)

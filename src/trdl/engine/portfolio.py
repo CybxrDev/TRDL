@@ -26,6 +26,11 @@ Invariants:
   the liquidity values the caller supplies (latest known at/before the previous close);
   delisting/stale exits use the last values recorded by `mark_bar`.
 - Deterministic: positions are kept in a dict but every iteration is over sorted sids.
+- Resizes (M7 §5.3, `resize`): whole-share changes of an open position that never flip its
+  sign and never close it. Each is a cash flow booked on the trade (`net_pnl` = Σ cash flows
+  of the round trip), with average-cost realised P&L reported per resize (`ResizeRecord`).
+  Stops/targets stay anchored to the unchanged `entry_ref` (D-019b). A position with no resize
+  books exactly the M2 arithmetic (no resize term is added).
 """
 
 from __future__ import annotations
@@ -125,6 +130,14 @@ class Position:
     side: str = "long"  # "long" | "short" (M2 §9.4)
     borrow_rate: float = 0.0  # annual, frozen from the cost tier at signal (shorts)
     borrow_cash: float = 0.0  # borrow fees paid so far (>= 0)
+    group: int | None = None  # M7 §2.2: group key frozen at the entry signal (`grp`)
+    book_cash: float = 0.0  # signed cash flows of the shares held (average-cost basis)
+    n_resizes: int = 0  # M7 §5.3: resizes (and capped partial exits) booked so far
+    resize_cash: float = 0.0  # Σ cash flows of those resizes (credits > 0)
+    resize_gross: float = 0.0  # Σ −Δshares·ref (pre-cost cash flows)
+    resize_cost: float = 0.0  # Σ $ costs of those resizes (spread/slippage/impact + fees)
+    resize_outlay: float = 0.0  # Σ |cash flow| of exposure increases (capital added)
+    max_shares: float | None = None  # max |shares| over the hold, current basis (tracked runs)
 
     @property
     def is_short(self) -> bool:
@@ -222,6 +235,35 @@ class TradeRecord:
     """Shorts: annual borrow rate (assumption, by cost tier at signal)."""
     borrow_fee_cash: float = 0.0
     """Shorts: borrow fees accrued over the hold (subtracted in `net_pnl`, not `gross_pnl`)."""
+    n_resizes: int = 0
+    """M7 §5.3: resizes during the hold (incl. capped partial exits at the close). With any,
+    `gross_pnl`/`net_pnl` include their cash flows and `net_return_pct` divides by
+    `|cost_basis| + Σ` capital added by increases."""
+    resize_cost: float = 0.0
+    """M7 §5.3: $ costs of those resizes (spread, slippage, impact, commission, fees)."""
+    max_shares: float | None = None
+    """M7 §5.3: max |shares| held (split-rescaled to the exit basis); None unless the run
+    re-weights / weights or the trade had a resize."""
+
+
+@dataclass(frozen=True)
+class ResizeRecord:
+    """One row of `resizes.csv` (M7 §5.3): a whole-share change of an open position.
+
+    `shares` is the signed change of the position's shares (long increase > 0, short increase
+    < 0), `price` the raw reference (open or close of `session`), `fill` the post-cost price,
+    `cost` the $ cost (|shares|·|fill − price| + commission/fees), `realised_pnl` the
+    average-cost P&L released by a reduction (0 for an increase)."""
+
+    session: dt.date
+    sid: str
+    ticker: str
+    shares: int
+    price: float
+    fill: float
+    cost: float
+    realised_pnl: float
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -263,6 +305,7 @@ class Portfolio:
     positions: dict[str, Position] = field(default_factory=dict, init=False)
     trades: list[TradeRecord] = field(default_factory=list, init=False)
     events: list[PortfolioEvent] = field(default_factory=list, init=False)
+    resizes: list[ResizeRecord] = field(default_factory=list, init=False)
     _next_trade_id: int = field(default=1, init=False)
 
     def __post_init__(self) -> None:
@@ -379,6 +422,7 @@ class Portfolio:
             side=side,
             borrow_rate=borrow_rate if short else 0.0,
         )
+        pos.book_cash = -pos.cost_basis
         self.positions[sid] = pos
         return pos
 
@@ -402,6 +446,8 @@ class Portfolio:
         pos.last_close /= ratio
         pos.split_ratio_during_hold *= ratio
         pos.split_since_last_bar *= ratio
+        if pos.max_shares is not None:
+            pos.max_shares *= ratio
         if pos.last_adv_sh_raw is not None:  # raw-share ADV moves to the new basis (I-6)
             pos.last_adv_sh_raw *= ratio
         self._event(session, pos, "split", f"ratio={ratio!r}")
@@ -533,6 +579,73 @@ class Portfolio:
         )
         return pos
 
+    def resize(
+        self,
+        sid: str,
+        delta_shares: int,
+        *,
+        price_raw: float,
+        fill: float,
+        commission: float,
+        session: dt.date,
+        reason: str,
+    ) -> ResizeRecord:
+        """Change an open position by `delta_shares` whole shares at `fill` (M7 §5.3).
+
+        `delta_shares > 0` buys (long increase / short reduction), `< 0` sells. The result
+        must keep the sign of the position and be non-zero (a full close is an exit). Cash:
+        a buy debits `n·fill + commission` (long: never below zero, `CashError`; short cover:
+        may go negative), a sell credits `n·fill − commission`. Average cost: an increase adds
+        its cash flow to `book_cash`; a reduction releases `book_cash·n/|shares|` and
+        realises `cash flow + released`. `entry_ref`, levels and trailing state are unchanged.
+        """
+        pos = self.positions[sid]
+        if not isinstance(delta_shares, int) or isinstance(delta_shares, bool) or not delta_shares:
+            raise ValueError(f"resize {sid}: delta_shares must be a non-zero int, got "
+                             f"{delta_shares!r}")  # fmt: skip
+        if not (math.isfinite(fill) and fill > 0 and math.isfinite(price_raw) and price_raw > 0):
+            raise ValueError(f"resize {sid}: prices must be > 0, got {price_raw!r}/{fill!r}")
+        old = pos.shares
+        new = old + delta_shares
+        if not (new > 0 if old > 0 else new < 0):
+            raise ValueError(f"resize {sid}: {old!r}{delta_shares:+d} flips or closes the position")
+        n = abs(delta_shares)
+        buy = delta_shares > 0
+        if buy:
+            flow = -(n * fill + commission)
+            if pos.is_short:
+                self._debit_short(session, pos, -flow, f"resize {sid}")
+            else:
+                self._debit(-flow, f"resize {sid}")
+        else:
+            if commission > n * fill:
+                raise CashError(f"resize {sid}: fees exceed proceeds")
+            flow = n * fill - commission
+            self.cash += flow
+        increase = abs(new) > abs(old)
+        if increase:
+            realised = 0.0
+            pos.book_cash += flow
+            pos.resize_outlay += abs(flow)
+        else:
+            released = pos.book_cash * n / abs(old)
+            realised = flow + released
+            pos.book_cash -= released
+        cost = n * abs(fill - price_raw) + commission
+        pos.shares = float(new)
+        pos.n_resizes += 1
+        pos.resize_cash += flow
+        pos.resize_gross += -delta_shares * price_raw
+        pos.resize_cost += cost
+        pos.max_shares = max(abs(old) if pos.max_shares is None else pos.max_shares, abs(new))
+        rec = ResizeRecord(session, sid, pos.ticker_last, delta_shares, price_raw, fill, cost,
+                           realised, reason)  # fmt: skip
+        self.resizes.append(rec)
+        self._event(session, pos, "resize",
+                    f"reason={reason} shares={delta_shares:+d} price={price_raw!r} "
+                    f"fill={fill!r} cost={cost!r} realised_pnl={realised!r}")  # fmt: skip
+        return rec
+
     def set_exit_pending(self, sid: str, signal_session: dt.date) -> None:
         """Time exit signalled at close of `signal_session`; fills at a later open."""
         self.positions[sid].exit_signal_session = signal_session
@@ -603,6 +716,11 @@ class Portfolio:
                 fill = costs.fill_price(ref, "sell", cb.total)
                 fee = costs.commission(shares, shares * fill, "sell", self.cfg).total  # type: ignore[arg-type]
                 net_full_loss = shares * fill - fee - pos.cost_basis + pos.dividends_cash
+            if pos.n_resizes:
+                net_full_loss += pos.resize_cash
+        if pos.n_resizes:
+            gross += pos.resize_gross
+            net += pos.resize_cash
 
         return self._record(
             pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_fill, exit_cost_bps, fees,
@@ -653,6 +771,11 @@ class Portfolio:
             net_full_loss = (
                 shares * fill - fee - pos.cost_basis + pos.dividends_cash - pos.borrow_cash
             )
+            if pos.n_resizes:
+                net_full_loss += pos.resize_cash
+        if pos.n_resizes:
+            gross += pos.resize_gross
+            net += pos.resize_cash
         return self._record(
             pos, exit_session, exit_sidx, reason, exit_ref_raw, exit_fill, exit_cost_bps, fees,
             exit_src, gross, net, net_full_loss, delist_class, haircut, rename_basis_mismatch,
@@ -686,6 +809,9 @@ class Portfolio:
                 f"post-split basis (last_raw_close / {r_after!r})"
             )
         short = pos.is_short
+        denom = abs(pos.cost_basis)
+        if pos.n_resizes:
+            denom += pos.resize_outlay
         rec = TradeRecord(
             trade_id=self._next_trade_id,
             sid=pos.sid,
@@ -717,7 +843,7 @@ class Portfolio:
             holding_sessions=exit_sidx - pos.entry_sidx,
             gross_pnl=gross,
             net_pnl=net,
-            net_return_pct=100.0 * net / abs(pos.cost_basis),
+            net_return_pct=100.0 * net / denom,
             identity_uncertain=pos.identity_uncertain,
             delist_class=delist_class,
             net_pnl_unknown_full_loss=net_full_loss,
@@ -735,6 +861,9 @@ class Portfolio:
             side=pos.side,
             borrow_rate=pos.borrow_rate if short else None,
             borrow_fee_cash=pos.borrow_cash,
+            n_resizes=pos.n_resizes,
+            resize_cost=pos.resize_cost,
+            max_shares=pos.max_shares,
         )
         self._next_trade_id += 1
         self.trades.append(rec)

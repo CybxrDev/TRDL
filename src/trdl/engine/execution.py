@@ -15,7 +15,9 @@ Costs (P-M7-6, conservative): a close fill pays the same tier half-spread, slipp
 and commission as an open fill of the same size (no auction discount; we have no auction
 data). Entries at the close are capped at `close_participation · ADV` (default 0.5 %; a
 stand-in for ≤ ~10 % of a closing auction of ~5–10 % of daily volume); the excess is not
-filled (event `close_participation_capped`). Exits are not capped (as at the open).
+filled (event `close_participation_capped`). Exits at the close sell at most
+`max(1, floor(close_participation · ADV))` shares per session (the rest stays pending
+for the next close, unknown ADV → not capped). Exits at the open are not capped.
 
 No lookahead: the decision uses the signal row of t only; the t+1 close is the fill price by
 design and never feeds back into a decision dated ≤ t.
@@ -96,5 +98,6 @@ def assumptions(schedule: Schedule, cfg: EngineConfig) -> list[str]:
         f"commission as an open fill, no auction discount (no auction data), ×{mult!r} cost "
         "multiplier",
         f"ASSUMPTION close-fill participation cap: entries ≤ {cfg.close_participation:g} × "
-        "ADV20 (excess not filled, event close_participation_capped); exits not capped",
+        "ADV20 (excess not filled, event close_participation_capped); exits ≤ the same share "
+        "count per close (at least 1 share; the rest stays pending)",
     ]

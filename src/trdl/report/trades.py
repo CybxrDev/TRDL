@@ -16,6 +16,8 @@ Invariants:
   `results_hash`). The choice depends only on the trades, so it stays deterministic.
 - `SHORT_COLUMNS` (`side, borrow_rate, borrow_fee_cash`) are appended last ONLY when
   some trade is a short; shorts have negative `shares_entry`/`shares_exit`.
+- `RESIZE_COLUMNS` (`n_resizes, resize_cost, max_shares`) are appended last ONLY when
+  some trade tracks resizes (`max_shares` set: weight sizing / reweight runs, or a resize).
 - Markdown rounds floats to 4 dp at render time only; nothing is rounded in the CSV.
 - `stop_level_raw` / `target_level_raw` are in the raw basis of the exit session.
 - Writers go through `atomic_write_bytes`, so nothing is ever written under `raw_root`.
@@ -88,6 +90,8 @@ EXTRA_COLUMNS: tuple[str, ...] = (
 """Columns, written after `TRADE_COLUMNS` only when `uses_extras(trades)`."""
 SHORT_COLUMNS: tuple[str, ...] = ("side", "borrow_rate", "borrow_fee_cash")
 """Columns, written last only when some trade is a short (`uses_shorts`)."""
+RESIZE_COLUMNS: tuple[str, ...] = ("n_resizes", "resize_cost", "max_shares")
+"""Columns, written last only when some trade tracks resizes (`uses_resizes`)."""
 SPEC_COLUMNS: tuple[str, ...] = TRADE_COLUMNS[: TRADE_COLUMNS.index("identity_uncertain") + 1]
 """The §12 columns, in spec order (a prefix of `TRADE_COLUMNS`)."""
 
@@ -217,11 +221,18 @@ def uses_shorts(trades: Iterable[TradeRecord]) -> bool:
     return any(t.side == "short" for t in trades)
 
 
+def uses_resizes(trades: Iterable[TradeRecord]) -> bool:
+    """True iff some trade tracks resizes (M7 §5.3: `max_shares` is set)."""
+    return any(t.max_shares is not None for t in trades)
+
+
 def trade_columns(trades: Sequence[TradeRecord]) -> tuple[str, ...]:
     """`TRADE_COLUMNS`, plus `EXTRA_COLUMNS` when `uses_extras(trades)`, plus `SHORT_COLUMNS`
-    when `uses_shorts(trades)` (long-only runs keep byte-identical `trades.csv`)."""
+    when `uses_shorts(trades)`, plus `RESIZE_COLUMNS` when `uses_resizes(trades)` (long-only
+    M2 runs keep byte-identical `trades.csv`)."""
     cols = TRADE_COLUMNS + EXTRA_COLUMNS if uses_extras(trades) else TRADE_COLUMNS
-    return cols + SHORT_COLUMNS if uses_shorts(trades) else cols
+    cols = cols + SHORT_COLUMNS if uses_shorts(trades) else cols
+    return cols + RESIZE_COLUMNS if uses_resizes(trades) else cols
 
 
 def trade_row(trade: TradeRecord, columns: Sequence[str] = TRADE_COLUMNS) -> list[object]:
