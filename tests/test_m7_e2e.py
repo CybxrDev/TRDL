@@ -68,7 +68,9 @@ def write_edgar(settings: Settings, m: Mkt) -> None:
         pl.lit("CS").alias("type"), pl.lit("test").alias("basis"),
         pl.lit(1, pl.Int32).alias("share_class_count"),
     ).write_parquet(e / "cik_sid.parquet")  # fmt: skip
-    pit_values(xbrl_facts()).write_parquet(e / "xbrl_values.parquet")
+    facts = xbrl_facts()
+    pit_values(facts).write_parquet(e / "xbrl_values.parquet")
+    facts.write_parquet(e / "xbrl_facts.parquet")  # eps() restates from facts (D-079 M-5)
     empty = pl.DataFrame(schema={"cik": pl.String, "available_session": pl.Date})
     for table in ("filing_events", "insider_events"):
         (e / table / "year=2024").mkdir(parents=True, exist_ok=True)
