@@ -23,8 +23,11 @@ Invariants.
   ``4%``): members sorted by id, params sorted by name, numbers in canonical literal form,
   fixed weights as percentages sorted by id. ``ensemble_hash = sha256(canonical text)``.
   The ensemble ``name`` is part of the canonical text (renaming registers a new ensemble).
-* ``ensemble_strategy_hash(cfg) = sha256_json({ensemble_hash, member strategy_hashes in id
-  order, engine_cfg_for_hash(cfg)})``.
+* ``ensemble_strategy_hash(cfg) = sha256_json({ensemble_hash, capital model (D-075), member
+  strategy_hashes in id order, engine_cfg_for_hash(cfg)})``; ``cfg.initial_cash`` is the
+  sleeve capital (every sleeve runs at it, D-075).
+* **Compile refusals** (L2): a member that checks but whose compile is refused is E604;
+  ``ensemble_hash`` is still defined (``load_ensemble(compile_members=False)``).
 
 Member paths are resolved against ``root`` (the project root) unless absolute; the path is kept
 verbatim (as written) in the canonical text.
@@ -53,6 +56,7 @@ from trdl.dsl.errors import (
     E601,
     E602,
     E603,
+    E604,
     NO_SPAN,
     Diagnostic,
     RuleError,
@@ -388,7 +392,7 @@ class LoadedMember:
     member: Member
     path: Path
     source: str
-    strategy: Any  # dsl.strategy.CompiledStrategy
+    strategy: Any  # dsl.strategy.CompiledStrategy; None iff loaded with compile_members=False
 
 
 @dataclass(frozen=True)
@@ -406,7 +410,14 @@ class LoadedEnsemble:
         return ensemble_hash(self.ensemble)
 
 
-def _load_member(m: Member, root: Path) -> tuple[LoadedMember | None, list[Diagnostic]]:
+CAPITAL_MODEL = "per_sleeve_full"
+"""D-075: each sleeve gets the full initial capital; ensemble return = Σ w_k·r_k."""
+
+
+def _load_member(
+    m: Member, root: Path, *, compile_member: bool = True
+) -> tuple[LoadedMember | None, list[Diagnostic]]:
+    from trdl.dsl.compile import CompileError
     from trdl.dsl.strategy import load_rule
 
     p = Path(m.path)
@@ -444,21 +455,32 @@ def _load_member(m: Member, root: Path) -> tuple[LoadedMember | None, list[Diagn
         d = report.errors[0]
         return None, [diag(E602, m.span, f"member '{m.id}': {m.path} fails check "
                            f"({d.code} {d.message})")]  # fmt: skip
-    strat = load_rule(text, overrides=given)
+    if not compile_member:
+        return LoadedMember(m, path, text, None), []
+    try:
+        strat = load_rule(text, overrides=given)
+    except CompileError as e:  # L2: a checked member the compiler refuses (e.g. pending)
+        return None, [diag(E604, m.span, f"member '{m.id}': {m.path} compile refused ({e})")]
     return LoadedMember(m, path, text, strat), []
 
 
-def load_ensemble(source: str | bytes, *, root: Path | str) -> LoadedEnsemble:
-    """Parse an ensemble file and load every member (re-hashed: E602; params: E603/E601).
+def load_ensemble(
+    source: str | bytes, *, root: Path | str, compile_members: bool = True
+) -> LoadedEnsemble:
+    """Parse an ensemble file and load every member (re-hashed: E602; params: E603/E601;
+    a member the compiler refuses: E604).
 
     Raises `RuleErrors` with every diagnostic found. ``root`` resolves relative member paths.
+    ``compile_members=False`` runs every member validation except the final compile (member
+    ``strategy`` is None): enough for ``ensemble_hash``, which never depends on the compile,
+    but not for ``ensemble_strategy_hash`` or a run (L2).
     """
     text = decode_source(source)
     ens = parse_ensemble(text)
     loaded: list[LoadedMember] = []
     errs: list[Diagnostic] = []
     for m in ens.members:
-        lm, es = _load_member(m, Path(root))
+        lm, es = _load_member(m, Path(root), compile_member=compile_members)
         errs.extend(es)
         if lm is not None:
             loaded.append(lm)
@@ -468,12 +490,17 @@ def load_ensemble(source: str | bytes, *, root: Path | str) -> LoadedEnsemble:
 
 
 def ensemble_strategy_hash(loaded: LoadedEnsemble, cfg: Any) -> str:
-    """``sha256_json({ensemble_hash, member strategy_hashes in id order, engine_cfg})``."""
+    """``sha256_json({ensemble_hash, capital model, member strategy_hashes in id order,
+    engine_cfg})``. Capital model (D-075): every sleeve runs at the full ``cfg.initial_cash``
+    (the sleeve capital) and the ensemble return is the weighted sum of sleeve returns."""
     from trdl.strategies.base import engine_cfg_for_hash, strategy_hash
 
+    if any(lm.strategy is None for lm in loaded.members):
+        raise ValueError("ensemble_strategy_hash needs compiled members (compile_members=True)")
     return sha256_json(
         {
             "ensemble_hash": loaded.ensemble_hash,
+            "capital": CAPITAL_MODEL,
             "members": [
                 [lm.member.id, strategy_hash(lm.strategy, cfg)]
                 for lm in sorted(loaded.members, key=lambda lm: lm.member.id)
@@ -489,6 +516,7 @@ def member_params(loaded: LoadedEnsemble) -> Mapping[str, Mapping[str, Any]]:
 
 
 __all__ = [
+    "CAPITAL_MODEL",
     "Ensemble",
     "LoadedEnsemble",
     "LoadedMember",

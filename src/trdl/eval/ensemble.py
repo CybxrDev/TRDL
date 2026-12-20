@@ -19,20 +19,28 @@ Invariants.
   engine's (`HoldoutLock.require` + clean tree at the unlock sha + one `ok` holdout run per
   unlock). Sleeves read data through `engine.simulate_store` with the ensemble's unlock and hash,
   so the store's own read check is bound to the ensemble too.
-* **Sleeves** run the ordinary engine simulation (no logging inside) with initial cash
-  `w_k,0 · E0` and the shared period, data and engine config.
+* **Sleeves** (D-075) run the ordinary engine simulation (no logging inside), EACH with the
+  full sleeve capital `E0 = cfg.initial_cash` (default $100k, `--sleeve-capital`), so every
+  sleeve trades the book its rule assumes (no commission-minimum or volume-cap distortion from
+  a small sleeve), with the shared period, data and engine config. The sleeve capital enters
+  the strategy hash (`initial_cash` + `dsl.ensemble.CAPITAL_MODEL`).
 * **Combination** (`combine`): sleeve capitals compound on their own sleeve's daily returns
   (weights drift). At each sleeve rebalance session t (first session of a new month /
   quarter, `never` = no reset), AFTER t's returns: target weights `w_t`, transfer cost
   `Σ_k |w_k,t·E_t − C_k,t| · c_k,t / 1e4` where `c_k,t` = sleeve k's average realised per-side
   cost (bps) over the sides of its trades exited ≤ t (default 10 bps when none), then
-  `C_k = w_k,t · (E_t − cost)`. Returns are treated as scale-invariant (documented
-  approximation, bounded by the volume caps applied at `w_k,0 · E0`).
+  `C_k = w_k,t · (E_t − cost)`. So the ensemble return is the weighted sum of the sleeve
+  returns, with weights drifting between resets; the ensemble starts at `E0` (its units).
 * **Inverse-vol** weights at t use sleeve daily returns of the last N sessions ≤ t only
   (sample std, ddof 1); fewer than N/2 observations (or a non-positive / non-finite σ) →
   equal weights. The initial allocation (before any return) is equal.
+* **Units** (D-075): the ensemble row, `equity.csv`, `trades.csv`, `EnsembleOutcome.trades`
+  and its metrics are in ENSEMBLE units: sleeve `k` at session i is scaled by
+  `capital[k][i] / sleeve equity[k][i]` (constant between resets); a trade takes the scale of
+  its entry session (`ensemble_unit_trades`; money and share fields scaled). `component` rows
+  and their run dirs keep the sleeve's own units ($E0 book).
 * **Outputs**: `equity.csv` (engine format; cash/positions scaled from the sleeves),
-  `trades.csv` (all sleeve trades, `sleeve` column first, P&L in sleeve units),
+  `trades.csv` (all sleeve trades, `sleeve` column first, ensemble units),
   `sleeves.csv`, `weights.csv`, `rebalance_costs.csv`, `ensemble.trdl-ens` (canonical text).
   `results_hash = results_hash_of(trades.csv, equity.csv)`; deterministic.
 * **Random baselines** (`ensemble_baselines`, D-070): one random portfolio per seed over the
@@ -67,7 +75,13 @@ from typing import Any
 
 from trdl.config import EngineConfig, Settings
 from trdl.data.paths import DataPaths, atomic_write_bytes
-from trdl.dsl.ensemble import LoadedEnsemble, Weights, ensemble_strategy_hash, load_ensemble
+from trdl.dsl.ensemble import (
+    CAPITAL_MODEL,
+    LoadedEnsemble,
+    Weights,
+    ensemble_strategy_hash,
+    load_ensemble,
+)
 from trdl.dsl.errors import E601, E602, NO_SPAN, RuleErrors, diag
 from trdl.engine.portfolio import EquityRow, PortfolioEvent, TradeRecord
 from trdl.eval import metrics as em
@@ -87,9 +101,11 @@ from trdl.safeguards.runlog import CodeVersion, RunInput, RunLog, code_git_sha, 
 ENSEMBLE_SUFFIX = ".trdl-ens"
 DEFAULT_TRANSFER_BPS = 10.0
 APPROXIMATION = (
-    "ensemble combination: sleeve returns applied to reset capital (scale-invariant "
-    "approximation); transfer cost = sum |delta| x realised per-side sleeve cost (default 10 bps)"
+    "ensemble combination: every sleeve runs at the full sleeve capital (D-075); ensemble "
+    "return = weight-drifted sum of sleeve returns, reset at sleeve rebalances; transfer cost = "
+    "sum |delta| x realised per-side sleeve cost (default 10 bps)"
 )
+TRADE_UNITS = "ensemble (sleeve trade x sleeve scale at entry session)"
 
 
 def is_ensemble_file(rule: str | Path) -> bool:
@@ -312,6 +328,7 @@ class EnsembleEvaluator:
         code_version: Callable[[], CodeVersion] | None = None,
         root: Path | None = None,
         source: str | None = None,
+        sleeve_capital: float | None = None,
     ) -> None:
         from trdl.dsl.lexer import decode_source
 
@@ -321,6 +338,8 @@ class EnsembleEvaluator:
         self.source = source if source is not None else decode_source(self.rule_path.read_bytes())
         self.settings = settings
         self.cfg = cfg or EngineConfig()
+        if sleeve_capital is not None:  # D-075: every sleeve's (and the ensemble's) E0
+            self.cfg = dataclasses.replace(self.cfg, initial_cash=float(sleeve_capital))
         self.eval_id = eval_id
         self.runlog = runlog or RunLog.from_settings(settings)
         self.loaded: LoadedEnsemble = load_ensemble(self.source, root=root or settings.project_root)
@@ -432,6 +451,47 @@ def _fin(x: float | None) -> float | None:
     return x if x is not None and math.isfinite(x) else None
 
 
+MONEY_FIELDS = (
+    "gross_pnl", "net_pnl", "net_pnl_unknown_full_loss", "entry_commission",
+    "exit_commission_and_fees", "dividends_cash", "borrow_fee_cash", "resize_cost",
+)  # fmt: skip
+SHARE_FIELDS = ("shares_entry", "shares_exit", "max_shares")
+
+
+def sleeve_scales(comb: Combination, sleeves: Sequence[SleeveRun]) -> list[list[float]]:
+    """`scale[k][i] = capital[k][i] / sleeve equity[k][i]`: ensemble dollars per sleeve
+    dollar during session i (constant between sleeve resets; 0 for a busted sleeve)."""
+    return [
+        [comb.capital[k][i] / r.equity if r.equity > 0 else 0.0 for i, r in enumerate(s.equity)]
+        for k, s in enumerate(sleeves)
+    ]
+
+
+def scale_trade(t: TradeRecord, f: float) -> TradeRecord:
+    """`t` in units `f`× its own: money and share fields × f (shares become fractional);
+    prices, bps, percentages, dates and flags unchanged."""
+    upd: dict[str, Any] = {k: getattr(t, k) * f for k in MONEY_FIELDS}
+    for k in SHARE_FIELDS:
+        v = getattr(t, k)
+        upd[k] = None if v is None else float(v) * f
+    return dataclasses.replace(t, **upd)
+
+
+def ensemble_unit_trades(
+    comb: Combination, sleeves: Sequence[SleeveRun]
+) -> list[list[TradeRecord]]:
+    """Every sleeve's trades in ENSEMBLE units (D-075): each trade scaled by its sleeve's
+    `sleeve_scales` at the trade's entry session (exact for a trade that does not span a sleeve
+    reset; one held across a reset keeps its entry scale). Sleeve-unit trades stay on the
+    `component` rows."""
+    scales = sleeve_scales(comb, sleeves)
+    sidx = {d: i for i, d in enumerate(comb.sessions)}
+    return [
+        [scale_trade(t, scales[k][sidx[t.entry_session]]) for t in s.trades]
+        for k, s in enumerate(sleeves)
+    ]
+
+
 def combined_equity_rows(comb: Combination, sleeves: Sequence[SleeveRun]) -> list[EquityRow]:
     """Engine-format rows: positions scaled by `capital / sleeve equity`; cash = equity −
     positions (absorbs transfer costs)."""
@@ -533,13 +593,13 @@ def run_ensemble(
         ):
             raise refuse(f"unlock {found.unlock_id} already has an ok holdout run (D-022)")
 
-    e0 = float(cfg.initial_cash)
+    e0 = float(cfg.initial_cash)  # D-075: the sleeve capital = the ensemble's E0
     w0 = initial_weights(ens.weights, ev.ids)
     try:
         sleeves: list[SleeveRun] = []
-        for k, mid in enumerate(ev.ids):
+        for mid in ev.ids:
             mev = ev.members[mid]
-            cfg_k = dataclasses.replace(cfg, initial_cash=w0[k] * e0)
+            cfg_k = cfg  # D-075: every sleeve runs at the full sleeve capital
             store = mev._store(cfg_k)
             strat = mev.load(ev.member_params[mid])
             wrapped = strat
@@ -577,8 +637,9 @@ def run_ensemble(
             cost_bps=bps,
         )
         rows = combined_equity_rows(comb, sleeves)
-        all_trades = [t for s in sleeves for t in s.trades]
-        trades_csv = _trades_csv([(s.id, s.trades) for s in sleeves])
+        scaled = ensemble_unit_trades(comb, sleeves)
+        all_trades = [t for ts in scaled for t in ts]
+        trades_csv = _trades_csv([(s.id, ts) for s, ts in zip(sleeves, scaled, strict=True)])
         equity_csv = equity_csv_bytes(rows)
         rh = results_hash_of(trades_csv, equity_csv)
         m = em.compute_metrics(rows, all_trades, e0)
@@ -593,6 +654,9 @@ def run_ensemble(
                 "rebalance": ens.rebalance,
                 "n_rebalances": len(comb.costs),
                 "transfer_cost_total": transfer,
+                "capital_model": CAPITAL_MODEL,
+                "sleeve_capital": e0,
+                "trade_units": TRADE_UNITS,
                 "approximation": APPROXIMATION,
             },
             **admission,
@@ -1101,6 +1165,7 @@ __all__ = [
     "c8_members",
     "combine",
     "ensemble_baselines",
+    "ensemble_unit_trades",
     "ensemble_verdict",
     "equal_weights",
     "find_member_stability",
@@ -1113,7 +1178,9 @@ __all__ = [
     "rebalance_due",
     "replay",
     "run_ensemble",
+    "scale_trade",
     "sleeve_returns",
+    "sleeve_scales",
     "target_weights_fn",
     "union_market",
     "union_rules",

@@ -187,7 +187,7 @@ def test_run_one_trial_components_and_deterministic(settings: Settings, world) -
     assert len(counted_trials(rows)) == 1
     for c in comps:
         assert c.parent_run_id == out.run_id and not c.counts_as_trial and c.eval_id == "ev-x"
-        assert json.loads(c.engine_config_json)["initial_cash"] == pytest.approx(50_000.0)
+        assert json.loads(c.engine_config_json)["initial_cash"] == pytest.approx(100_000.0)  # D-075
     assert out.component_run_ids == tuple(c.run_id for c in comps)
     for f in ("equity.csv", "trades.csv", "sleeves.csv", "weights.csv", "rebalance_costs.csv"):
         assert (out.run_dir / f).is_file()
