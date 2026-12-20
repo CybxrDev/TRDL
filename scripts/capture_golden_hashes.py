@@ -14,6 +14,12 @@ Run ONCE on the pre-M7 tree:
 Re-running ``--capture`` after an M7 change would silently re-baseline the goldens: it refuses
 if the JSON already exists unless ``--force`` is given. Never pass ``--force`` to paper over a
 hash change; a changed hash is a bug (or a recorded decision).
+
+* ``--capture-amendments`` (D-071) copies each STRATEGY_SEARCH §7 amended rule block
+  (``#### Hxx — amended text (D-…)``) verbatim to ``tests/golden/amended/Hxx.trdl``, checks the
+  §7 amendment table (old hash = the golden §2 hash, new hash = the amended text's) and ADDS
+  the amended files to ``rule_hashes.json`` with an ``amendments`` history entry. It never
+  changes an existing entry (it refuses instead): the §2 texts and hashes stay as history.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = ROOT / "tests" / "golden"
 SEARCH_DOC = ROOT / "specs" / "STRATEGY_SEARCH.md"
 OUT = GOLDEN / "rule_hashes.json"
+AMENDED = GOLDEN / "amended"
 
 _HEAD = "name: c{i:02d}\n"
 
@@ -413,6 +420,62 @@ def search_table() -> dict[str, str]:
     return dict(re.findall(r"^\| (H\d\d) \| `([0-9a-f]{64})` \|$", text, flags=re.M))
 
 
+def _section7() -> str:
+    text = SEARCH_DOC.read_text(encoding="utf-8")
+    return text.split("\n## 7. Amendments", 1)[1]
+
+
+def amendment_table() -> dict[str, tuple[str, str, str]]:
+    """`{Hxx: (decision, old hash, new hash)}` from the §7 amendment tables."""
+    out: dict[str, tuple[str, str, str]] = {}
+    sec = _section7()
+    heads = list(re.finditer(r"^### Amendments \((D-\d+)\).*$", sec, flags=re.M))
+    for i, h in enumerate(heads):
+        body = sec[h.end() : heads[i + 1].start() if i + 1 < len(heads) else len(sec)]
+        rows = re.findall(r"^\| (H\d\d) \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \|$", body,
+                          flags=re.M)  # fmt: skip
+        for hid, old, new in rows:
+            out[hid] = (h.group(1), old, new)
+    return out
+
+
+def extract_amendments() -> list[Path]:
+    """Copy each §7 amended rule block verbatim to `tests/golden/amended/Hxx.trdl`."""
+    out: list[Path] = []
+    blocks = re.findall(r"^#### (H\d\d) — amended text \(D-\d+\)\n```\n(.*?)^```$",
+                        _section7(), flags=re.M | re.S)  # fmt: skip
+    for hid, body in blocks:
+        path = AMENDED / f"{hid}.trdl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        out.append(path)
+    return out
+
+
+def capture_amendments() -> None:
+    """Add the amended texts to `rule_hashes.json` (append-only; see the module doc)."""
+    doc = json.loads(OUT.read_text(encoding="utf-8"))
+    rules = doc["rules"]
+    history = doc.setdefault("amendments", {})
+    extract_amendments()
+    for hid, (decision, old, new) in sorted(amendment_table().items()):
+        orig = f"tests/golden/search/{hid}.trdl"
+        if rules[orig]["rule_body_hash"] != old:
+            sys.exit(f"{hid}: §7 old hash {old} != golden {rules[orig]['rule_body_hash']}")
+        path = AMENDED / f"{hid}.trdl"
+        rel = path.relative_to(ROOT).as_posix()
+        got = hashes_of(path)
+        if got["rule_body_hash"] != new:
+            sys.exit(f"{rel}: hash {got['rule_body_hash']} != §7 table {new}")
+        if rel in rules and rules[rel] != got:
+            sys.exit(f"{rel}: refusing to change an existing golden entry")
+        rules[rel] = got
+        history[hid] = {"decision": decision, "original": orig, "amended": rel,
+                        "old_rule_body_hash": old, "new_rule_body_hash": new}  # fmt: skip
+    OUT.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(history)} amendments")
+
+
 def write_corpus() -> list[Path]:
     out = []
     for i, (stem, body) in enumerate(CORPUS, start=1):
@@ -490,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--write-corpus", action="store_true")
     ap.add_argument("--capture", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--capture-amendments", action="store_true")
     a = ap.parse_args(argv)
     if a.extract_search:
         print(f"extracted {len(extract_search())} search rules")
@@ -497,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {len(write_corpus())} corpus rules")
     if a.capture:
         capture(a.force)
+    if a.capture_amendments:
+        capture_amendments()
     return 0
 
 

@@ -39,6 +39,18 @@ Invariants.
   (adjusted space of t, i.e. raw/k(t)).
 * **Nulls.** Arithmetic/function results that are non-finite are null; comparisons with null
   are null; `and/or/not` are Kleene; every section boundary maps null to false / no candidate.
+  Event flags and fundamental values keep the provider's null ("unknown", e.g. after a
+  table's `data_end`, D-069 M-3): missing is not false, so `not insider_buy(...)` is unknown
+  there, never true.
+* **Split restatement (M7 §8).** `shares_outstanding(adjusted=true)` and `eps(...)`
+  read `provider.values_dated` (value + the date its units refer to) and restate it into t's
+  units with `trdl.data.restate` over `PanelContext.splits` / `.suspects` (applied splits and
+  D-044 candidates, none after the chunk's last session; each row uses only `ex_date ≤ t`).
+  Both are `raw`-space nodes (as-of-t units, like `close`). Null-reason counts of own-session
+  rows go to `data_notes`.
+* **Data notes.** Counted per prepared chunk (key: first signal session, last session) and
+  summed over chunks, so preparing the same chunk again (a re-run, a cache refill) replaces
+  its counts instead of adding them; `reset_data_notes` starts a run afresh.
 """
 
 from __future__ import annotations
@@ -53,6 +65,7 @@ from typing import Any
 
 import polars as pl
 
+from trdl.data.restate import restate
 from trdl.dsl import ast as A
 from trdl.dsl import functions as F
 from trdl.dsl.canonical import _bind, desugar, format_expr
@@ -423,14 +436,83 @@ def _text(e: A.Expr) -> str:
     return format_expr(e)
 
 
+@dataclass
+class _NoteSink:
+    """Data-note counts of the `prepare` call in progress (frame ops add to `current`)."""
+
+    current: Counter[str] = field(default_factory=Counter)
+
+
+NOTE_AGO_AMBIGUOUS = "restate_ago_ambiguous_null"
+"""A `years_ago` value whose restatement differs across its fact-date window."""
+_DATED = {"eps": "div"}  # dated kinds → restate mode; `shares_outstanding(adjusted=true)`: mul
+
+
+def _restate_tol(part: pl.DataFrame, ctx: PanelContext, mode: str,
+                 notes: Counter[str] | None) -> pl.Series:  # fmt: skip
+    """`restate` of `part` (`sid, session, value, ref_date, ref_sid, ref_tol_days`). A row
+    whose fact date is only known within ±`ref_tol_days` is restated at both ends of that
+    window; if the two differ (a split inside it) the value is null (`NOTE_AGO_AMBIGUOUS`).
+    Suspects are checked over the wider interval (from the window's start)."""
+    splits, suspects = ctx.splits, ctx.suspects
+    assert splits is not None
+    tol = pl.duration(days=pl.col("ref_tol_days").fill_null(0))
+    if part.select((pl.col("ref_tol_days").fill_null(0) == 0).all()).item():
+        return restate(part, splits, suspects, mode=mode, notes=notes)  # type: ignore[arg-type]
+    lo = part.with_columns((pl.col("ref_date") - tol).alias("ref_date"))
+    hi = part.with_columns((pl.col("ref_date") + tol).alias("ref_date"))
+    v_lo = restate(lo, splits, suspects, mode=mode, notes=notes)  # type: ignore[arg-type]
+    v_hi = restate(hi, splits, suspects, mode=mode)  # type: ignore[arg-type]
+    j = pl.DataFrame({"lo": v_lo, "hi": v_hi})
+    same = (pl.col("lo") - pl.col("hi")).abs() <= 1e-12 * pl.col("lo").abs()
+    amb = pl.col("lo").is_not_null() & pl.col("hi").is_not_null() & ~same
+    if notes is not None:
+        n = int(j.select(amb.sum()).item())
+        if n:
+            notes[NOTE_AGO_AMBIGUOUS] += n
+    return j.select(pl.when(pl.col("hi").is_not_null() & ~amb).then("lo").alias("value"))["value"]
+
+
+def _restated(frame: pl.DataFrame, dated: pl.DataFrame, ctx: PanelContext, mode: str,
+              notes: Counter[str]) -> pl.Series:  # fmt: skip
+    """`dated` (provider `values_dated`, aligned with `frame`) in each row's session units.
+    Null-reason counts come from the own-session rows only (warm-up rows belong to the
+    previous chunk), so chunk counts add up without overlap."""
+    if ctx.splits is None:
+        raise ValueError(
+            "split-adjusted values need PanelContext.splits (engine.prepare_panel fills it)"
+        )
+    need = {"value", "ref_date", "ref_sid"}
+    if dated.height != frame.height or not need <= set(dated.columns):
+        raise ValueError(f"values_dated must return {sorted(need)} for {frame.height} rows")
+    if "ref_tol_days" not in dated.columns:
+        dated = dated.with_columns(pl.lit(0, pl.Int32).alias("ref_tol_days"))
+    df = pl.concat(
+        [frame.select("sid", "session"),
+         dated.select(pl.col("value").cast(pl.Float64), pl.col("ref_date").cast(pl.Date),
+                      pl.col("ref_sid").cast(pl.Utf8), pl.col("ref_tol_days"))],
+        how="horizontal",
+    ).with_row_index("_r")  # fmt: skip
+    own = pl.col("session") >= ctx.first_signal_session
+    parts = []
+    for mask, sink in ((own, notes), (~own, None)):
+        part = df.filter(mask)
+        if part.height:
+            parts.append(part.select("_r").with_columns(_restate_tol(part, ctx, mode, sink)))
+    if not parts:
+        return pl.Series("value", [], dtype=pl.Float64)
+    return pl.concat(parts).sort("_r").get_column("value")
+
+
 class _Builder:
     def __init__(self, dag: _Dag, bench: str, sets: dict[str, Val], of_mode: bool = False,
-                 sic_hindsight: bool = False):  # fmt: skip
+                 sic_hindsight: bool = False, sink: _NoteSink | None = None):  # fmt: skip
         self.dag = dag
         self.bench = bench
         self.sets = sets  # "base" / "u" -> mask Val
         self.of_mode = of_mode
         self.sic_hindsight = sic_hindsight  # `universe: sic_hindsight: yes` (D-069 M-6)
+        self.sink = sink if sink is not None else _NoteSink()
 
     # ------------------------------------------------------------------ helpers
     def _node(self, e: A.Expr, sset: str, kids: list[Val], v: Val, kind: str, *,
@@ -625,7 +707,8 @@ class _Builder:
             group = _OfGroup(ticker, len(self.dag.groups))
             self.dag.groups[ticker] = group
         inner = _Builder(group.dag, self.bench, {}, of_mode=True,
-                         sic_hindsight=self.sic_hindsight).build(bound["expr"], "of")  # fmt: skip
+                         sic_hindsight=self.sic_hindsight,
+                         sink=self.sink).build(bound["expr"], "of")  # fmt: skip
         conv = _Conv()
         root = conv.to(inner, RAW, inner.dim) if inner.dim in SPACED else inner.expr
         group.dag.keep |= inner.deps
@@ -638,8 +721,10 @@ class _Builder:
     def _event(self, e: A.Call | A.Ident, spec: F.FunctionSpec, bound: dict[str, A.Expr], *,
                kind: str | None = None, args: dict[str, Any] | None = None) -> Val:  # fmt: skip
         """Event node: a frame op calling the provider (`flags` for boolean kinds, `values`
-        for numeric ones: dollars / number / sessions, null allowed). Event identifiers
-        (`sic`) pass their provider `kind` and constant `args` directly."""
+        for numeric ones: dollars / number / sessions; null = unknown, kept as null in both).
+        Event identifiers (`sic`) pass their provider `kind` and constant `args` directly.
+        `shares_outstanding(adjusted=true)` and `eps` read `values_dated` and are restated
+        into t's units (`_restated`)."""
         args = dict(args or {})
         windows: dict[str, int] = {}
         for a in spec.args:
@@ -660,17 +745,26 @@ class _Builder:
         kind = kind or e.name
         col = f"{self.dag.prefix}{len(self.dag.nodes)}"
         numeric = spec.result != F.BOOL
+        mode = _DATED.get(kind)
+        if kind == "shares_outstanding" and args.pop("adjusted", False):
+            mode = "mul"
+        sink = self.sink
 
         def op(frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
             provider = ctx.event_provider or NullEventProvider()
             keys = frame.select("sid", "session")
-            if numeric:
+            if mode is not None:
+                dated = getattr(provider, "values_dated", None)
+                if dated is None:
+                    raise EventDataUnavailable(f"{kind}() needs a provider with values_dated()")
+                out = _restated(frame, dated(kind, args, keys), ctx, mode, sink.current)
+            elif numeric:
                 values = getattr(provider, "values", None)
                 if values is None:
                     raise EventDataUnavailable(f"{kind}() needs a provider with values()")
                 out = values(kind, args, keys).cast(pl.Float64)
-            else:
-                out = provider.flags(kind, args, keys).cast(pl.Boolean).fill_null(False)
+            else:  # null = unknown (D-069 M-3): propagated, never read as false
+                out = provider.flags(kind, args, keys).cast(pl.Boolean)
             if out.len() != frame.height:
                 raise ValueError(f"event provider returned {out.len()} values for "
                                  f"{frame.height} rows")  # fmt: skip
@@ -822,9 +916,12 @@ class CompiledPlan:
     #: SIC: column of the `<sic basis>` node when the rule reads `sic`/`sic2`/`sic3`.
     sic_basis_col: str | None = None
     #: Run data notes (restatement hook, copied into `metrics["data_notes"]`): `sic_rows_pit`,
-    #: `sic_rows_hindsight`, `sic_rows_null` over own-session universe rows, accumulated by
-    #: `prepare` (once per chunk). Not part of any hash.
+    #: `sic_rows_hindsight`, `sic_rows_null` over own-session universe rows and the
+    #: `restate_*_null` counts of own-session rows. The sum over prepared chunks
+    #: (`_chunk_notes`), refreshed in place after each `prepare`. Not part of any hash.
     data_notes: Counter[str] = field(default_factory=Counter)
+    note_sink: _NoteSink = field(default_factory=_NoteSink)
+    _chunk_notes: dict[tuple[Any, Any], Counter[str]] = field(default_factory=dict)
     #: Used when the engine's `PanelContext` carries no provider (
     #: `trdl.edgar.provider.attach_provider`). Not part of any hash.
     event_provider: EventProvider | None = None
@@ -882,8 +979,67 @@ class CompiledPlan:
             chunk.with_columns(pl.col("sid").cast(pl.Utf8), pl.col("session").cast(pl.Date)),
             ctx.sessions,
         )
+        self.note_sink.current = Counter()
         frame = self.dag.evaluate(frame, ctx)
-        return self._assemble(frame, ctx, state_inputs)
+        out = self._assemble(frame, ctx, state_inputs)
+        self.record_chunk_notes(ctx, self.note_sink.current)
+        return out
+
+    # ------------------------------------------------------------------ data notes
+    @staticmethod
+    def _chunk_key(ctx: PanelContext) -> tuple[Any, Any]:
+        return (ctx.first_signal_session, ctx.sessions[-1])
+
+    def chunk_notes(self, ctx: PanelContext) -> dict[str, int]:
+        """The data-note counts recorded for `ctx`'s chunk (empty if none)."""
+        return dict(sorted(self._chunk_notes.get(self._chunk_key(ctx), Counter()).items()))
+
+    def record_chunk_notes(self, ctx: PanelContext, notes: Mapping[str, int]) -> None:
+        """Set (not add) the counts of `ctx`'s chunk and refresh `data_notes` (also used by
+        the panel cache to restore the counts of a cached panel)."""
+        self._chunk_notes[self._chunk_key(ctx)] = Counter(
+            {str(k): int(v) for k, v in notes.items() if v}
+        )
+        self._refresh_notes()
+
+    def reset_data_notes(self) -> None:
+        """Forget every chunk's counts (the engine calls it at the start of a run)."""
+        self._chunk_notes.clear()
+        self._refresh_notes()
+
+    def _refresh_notes(self) -> None:
+        total: Counter[str] = Counter()
+        for key in sorted(self._chunk_notes):
+            total.update(self._chunk_notes[key])
+        self.data_notes.clear()
+        self.data_notes.update(total)
+
+    def data_note_lines(self, notes: Mapping[str, int]) -> list[str]:
+        """Labelled assumption lines for the run summary (M7 §2.3, restatement hook). Null-reason
+        counts are "set to null, never guessed"; SIC counts say whether hindsight (current)
+        SIC was used (`sic_hindsight: yes`) or read as null (default, D-069 M-6)."""
+        out: list[str] = []
+        nulls = {k: v for k, v in sorted(notes.items()) if not k.startswith("sic_rows_") and v}
+        if nulls:
+            listed = ", ".join(f"{k} {v}" for k, v in nulls.items())
+            out.append(f"ASSUMPTION data notes (values set to null, never guessed): {listed}")
+        pit, hind, null = (int(notes.get(f"sic_rows_{b}", 0)) for b in ("pit", "hindsight", "null"))
+        total = pit + hind + null
+        if total:
+            pct = f"{100.0 * hind / total:.1f}"
+            if self.rule.universe is not None and self.rule.universe.sic_hindsight is True:
+                out.append(
+                    f"ASSUMPTION SIC: {pct} % of universe rows use hindsight (current) SIC "
+                    f"(sic_hindsight: yes; {hind} of {total} rows; {pit} point-in-time, "
+                    f"{null} unknown → null)"
+                )
+            else:
+                out.append(
+                    f"ASSUMPTION SIC: point-in-time only; {pct} % of universe rows had only "
+                    f"hindsight SIC and read as null ({hind} of {total} rows; {pit} "
+                    f"point-in-time, {null} unknown → null)"
+                )
+        return out
 
     def _assemble(self, frame: pl.DataFrame, ctx: PanelContext, state_inputs: bool):
         o = self.outputs
@@ -954,7 +1110,7 @@ class CompiledPlan:
         vc = frame.filter(u).select(basis.alias("b")).get_column("b").value_counts()
         for b, n in sorted(vc.iter_rows()):
             if b in ("pit", "hindsight", "null"):
-                self.data_notes[f"sic_rows_{b}"] += int(n)
+                self.note_sink.current[f"sic_rows_{b}"] += int(n)
 
     # ------------------------------------------------------------------ state exit
     def state_exit(self, held: pl.DataFrame) -> pl.Series | None:
@@ -1048,7 +1204,8 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         base_expr = base_expr & pl.col("ticker").is_in(list(r.universe.tickers)).fill_null(False)
     base = dag.add("<base set>", "set", Val(base_expr, F.BOOL))
     sets = {"base": base}
-    b = _Builder(dag, bench, sets, sic_hindsight=r.universe.sic_hindsight is True)
+    sink = _NoteSink()
+    b = _Builder(dag, bench, sets, sic_hindsight=r.universe.sic_hindsight is True, sink=sink)
     outputs: dict[str, Val] = {}
 
     where = b.build(r.universe.where or A.Bool(True), "base")
@@ -1170,6 +1327,7 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
         spec_portfolio=spec_portfolio,
         size_amount=amount,
         sic_basis_col=sic_basis_col,
+        note_sink=sink,
     )
 
 

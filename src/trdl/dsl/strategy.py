@@ -129,8 +129,20 @@ class CompiledStrategy:
     @property
     def data_notes(self) -> Counter[str]:
         """The plan's run data notes (SIC `sic_rows_*`), read by the engine's restatement hook
-        into `metrics["data_notes"]`; empty for rules that read no SIC."""
+        into `metrics["data_notes"]`; empty for rules that read no SIC and restate nothing."""
         return self.plan.data_notes
+
+    def chunk_notes(self, ctx: PanelContext) -> dict[str, int]:
+        return self.plan.chunk_notes(ctx)
+
+    def record_chunk_notes(self, ctx: PanelContext, notes: Mapping[str, int]) -> None:
+        self.plan.record_chunk_notes(ctx, notes)
+
+    def reset_data_notes(self) -> None:
+        self.plan.reset_data_notes()
+
+    def data_note_lines(self, notes: Mapping[str, int]) -> list[str]:
+        return self.plan.data_note_lines(notes)
 
     # ------------------------------------------------------------------ engine checks
     @property

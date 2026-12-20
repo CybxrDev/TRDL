@@ -180,7 +180,9 @@ def _wilder_w(n: int) -> int:
 
 FUNDAMENTAL_CONCEPTS = (
     "revenue", "gross_profit", "net_income", "operating_cash_flow", "accruals",
-)  # fmt: skip
+    "cost_of_revenue", "gross_profit_full", "buybacks", "rnd",
+)  # fmt: skip  # mirrors `trdl.edgar.xbrl.FUNDAMENTAL_CONCEPTS` (M4 order, then XBRL concept)
+FLOW_BASES = ("ttm", "q", "fy")
 BALANCE_CONCEPTS = ("total_assets", "total_liabilities", "book_equity")
 
 
@@ -357,15 +359,23 @@ def _spec_list() -> list[FunctionSpec]:
     # `trdl.edgar.xbrl` (FUNDAMENTAL_CONCEPTS / BALANCE_CONCEPTS).
     ago = Arg("years_ago", "window", A.Number(0.0), min=0, max=1, keyword_only=True,
               omit_default=True)  # fmt: skip
+    basis = Arg("basis", "string", A.String("ttm"), choices=FLOW_BASES)
     add(name="fundamental", category="event", result=DOLLARS,
-        args=(Arg("concept", "string", choices=FUNDAMENTAL_CONCEPTS),
-              Arg("basis", "string", A.String("ttm"), choices=("ttm", "q", "fy")), ago),
+        args=(Arg("concept", "string", choices=FUNDAMENTAL_CONCEPTS), basis, ago),
         doc="as-of-t flow value (ttm | q | fy) from XBRL filings available ≤ t")  # fmt: skip
     add(name="balance", category="event", result=DOLLARS,
         args=(Arg("concept", "string", choices=BALANCE_CONCEPTS), ago),
         doc="as-of-t balance-sheet value from XBRL filings available ≤ t")  # fmt: skip
-    add(name="shares_outstanding", category="event", result=SHARES, args=(ago,),
-        doc="as-of-t shares outstanding (all classes), filings available ≤ t")  # fmt: skip
+    # fundamentals (G8, M7 §8.3): `adjusted=true` restates the share count from its fact date into
+    # t's units with the applied split table (`data.restate`); omitted at its default, so
+    # `shares_outstanding()` keeps its M4 hash and raw meaning (W111 warns next to a price).
+    adjusted = Arg("adjusted", "flag", A.Bool(False), keyword_only=True, omit_default=True)
+    add(name="shares_outstanding", category="event", result=SHARES, args=(ago, adjusted),
+        doc="as-of-t shares outstanding (all classes), filings available ≤ t; "
+            "adjusted=true: restated by splits into t's units")  # fmt: skip
+    # G11 diluted EPS: always restated into t's units, a raw-space price (M7 §8.3).
+    add(name="eps", category="event", result=PRICE, args=(basis, ago),
+        doc="as-of-t diluted EPS (ttm | q | fy), split-restated into t's units")  # fmt: skip
     # -- SIC (M7 spec §2.1-§2.2): bare identifiers backed by the event provider
     # (`values("sic", {"level", "hindsight_ok"})`); point-in-time, hindsight → null unless
     # `universe: sic_hindsight: yes` (D-069 M-6).
@@ -419,6 +429,7 @@ __all__ = [
     "CALL_NAMES",
     "DOLLARS",
     "EVENT_NAMES",
+    "FLOW_BASES",
     "FRAC",
     "FUNCTIONS",
     "IDENT_NAMES",

@@ -54,6 +54,7 @@ def test_registry_all_lookback_only_and_documented_names() -> None:
         "month_return",  # month_return
         "coalesce",  # grouped cross-section
         "sic", "sic2", "sic3",  # SIC
+        "eps",  # fundamentals
     }  # fmt: skip
     assert set(F.FUNCTIONS) == spec_names
     assert "vwap" in F.RESERVED

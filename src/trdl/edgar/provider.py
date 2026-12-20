@@ -15,8 +15,12 @@ Invariants
 - `available_session` before the first data session (warm-up filings) lies before every
   window.
 - Coverage (D-069 M-3, `edgar.coverage`): for a key session after its table's `data_end`
-  every flag and value is null (unknown), never 0 / false. (The DSL compiler still reads a
-  null flag as false; values stay null.)
+  every flag and value is null (unknown), never 0 / false. The DSL compiler keeps a null flag
+  null (Kleene logic, so `not insider_buy(...)` is unknown, not true); only a section
+  boundary maps it to false.
+- `values_dated` (M7 §8.2): `shares_outstanding` / `eps` as `value, ref_date, ref_sid,
+  ref_tol_days` — the raw as-reported value, the date its units refer to and the sid that
+  held the CIK then; the compiler restates it into t's units (`trdl.data.restate`).
 - `sic` / `sic_basis`: the §2.1 as-of rule (`edgar.sic.sic_asof`) over
   `sic_history.parquet` and today's `companies.sic`, keyed by the sid's point-in-time CIK at t.
   `hindsight` SIC values are null unless `hindsight_ok` (D-069 M-6).
@@ -150,6 +154,77 @@ class EdgarEventProvider:
         ev = self._core.place(self._scan(kind, args, keys))
         return self._covered(self._core.flags(kind, args, ev, keys), kind, args, keys)
 
+    def values_dated(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.DataFrame:
+        """`value, ref_date, ref_sid, ref_tol_days` per key row (see `xbrl_dated`); every
+        column null when the value is (no CIK at t, nothing known, stale, after `data_end`)."""
+        if kind not in DATED_KINDS:
+            raise ValueError(f"unknown dated kind {kind!r}; expected one of {DATED_KINDS}")
+        key, basis = fundamental_spec(kind, args)
+        years_ago = _years_ago(kind, args)
+        self._xbrl_path(kind)
+        if keys.height == 0:
+            return pl.DataFrame(schema=DATED_SCHEMA)
+        cik_of = self._cik_at(keys)
+        values = self._xbrl_rows(kind, keys, cik_of, key, basis, years_ago)
+        out = xbrl_dated(values, keys, cik_of, key, basis, years_ago)
+        out = out.with_columns(self._ref_sid(keys, cik_of, out))
+        ok = self._covered(out.get_column("value"), kind, args, keys).is_not_null()
+        return out.with_columns(ok.alias("_ok")).select(
+            pl.when(pl.col("_ok")).then(pl.col(c)).alias(c) for c in DATED_SCHEMA
+        )
+
+    def _ref_sid(self, keys: pl.DataFrame, cik_of: pl.DataFrame, out: pl.DataFrame) -> pl.Series:
+        """The sid holding the row's CIK at `ref_date` (event types; several ⇒ the smallest);
+        the key's own sid when the CIK had no mapping then (before the data start)."""
+        k = (
+            keys.select(pl.col("sid").cast(pl.String))
+            .with_row_index("_row")
+            .join(cik_of, on="_row", how="left")
+            .with_columns(out.get_column("ref_date").alias("_ref"))
+        )
+        cikv = k.get_column("cik").drop_nulls().unique().implode()
+        iv = (
+            pl.scan_parquet(self._cik_sid_path)
+            .filter(pl.col("type").is_in(self._types), pl.col("cik").is_in(cikv))
+            .select(pl.col("sid").alias("_rsid"), "cik", "start", "end")
+            .collect()
+        )
+        hit = (
+            k.filter(pl.col("_ref").is_not_null())
+            .join(iv, on="cik", how="inner")
+            .filter(
+                (pl.col("start") <= pl.col("_ref"))
+                & (pl.col("end").is_null() | (pl.col("_ref") <= pl.col("end")))
+            )
+            .group_by("_row")
+            .agg(pl.col("_rsid").min())
+        )
+        j = k.join(hit, on="_row", how="left").sort("_row")
+        return j.select(pl.coalesce("_rsid", "sid").alias("ref_sid")).to_series()
+
+    def _xbrl_path(self, kind: str) -> Path:
+        path = self.edgar_dir / "xbrl_values.parquet"
+        if not path.is_file():
+            raise EventDataUnavailable(
+                f"{kind}() needs edgar/xbrl_values.parquet (run `trdl edgar ingest --what xbrl`)"
+            )
+        return path
+
+    def _xbrl_rows(
+        self, kind: str, keys: pl.DataFrame, cik_of: pl.DataFrame, key: str, basis: str,
+        years_ago: int,
+    ) -> pl.DataFrame:  # fmt: skip
+        hi = keys.get_column("session").max()
+        return (
+            pl.scan_parquet(self._xbrl_path(kind))
+            .filter(
+                pl.col("key") == key, pl.col("basis") == basis,
+                pl.col("years_ago") == years_ago, pl.col("available_session") <= hi,
+                pl.col("cik").is_in(cik_of.get_column("cik").unique().implode()),
+            )
+            .collect()
+        )  # fmt: skip
+
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         if kind in SIC_KINDS:
             return self._sic(kind, args, keys)
@@ -188,27 +263,12 @@ class EdgarEventProvider:
         from trdl.edgar import xbrl
 
         key, basis = fundamental_spec(kind, args)
-        years_ago = int(args.get("years_ago", 0))
-        if years_ago not in xbrl.YEARS_AGO:
-            raise ValueError(f"{kind}(): years_ago must be one of {xbrl.YEARS_AGO}")
-        path = self.edgar_dir / "xbrl_values.parquet"
-        if not path.is_file():
-            raise EventDataUnavailable(
-                f"{kind}() needs edgar/xbrl_values.parquet (run `trdl edgar ingest --what xbrl`)"
-            )
+        years_ago = _years_ago(kind, args)
+        self._xbrl_path(kind)
         if keys.height == 0:
             return pl.Series(kind, [], dtype=pl.Float64)
         cik_of = self._cik_at(keys)
-        hi = keys.get_column("session").max()
-        values = (
-            pl.scan_parquet(path)
-            .filter(
-                pl.col("key") == key, pl.col("basis") == basis,
-                pl.col("years_ago") == years_ago, pl.col("available_session") <= hi,
-                pl.col("cik").is_in(cik_of.get_column("cik").unique().implode()),
-            )
-            .collect()
-        )  # fmt: skip
+        values = self._xbrl_rows(kind, keys, cik_of, key, basis, years_ago)
         out = xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
         return self._covered(out, kind, args, keys)
 
@@ -281,7 +341,73 @@ class EdgarEventProvider:
         )
 
 
-FUNDAMENTAL_KINDS = ("fundamental", "balance", "shares_outstanding")
+FUNDAMENTAL_KINDS = ("fundamental", "balance", "shares_outstanding", "eps")
+DATED_KINDS = ("shares_outstanding", "eps")
+"""Kinds served by `values_dated` (split restatement, M7 §8): a share count (restated ×) and
+diluted EPS (restated ÷)."""
+DATED_SCHEMA: dict[str, pl.DataType] = {
+    "value": pl.Float64(), "ref_date": pl.Date(), "ref_sid": pl.String(),
+    "ref_tol_days": pl.Int32(),
+}  # fmt: skip
+
+
+def _years_ago(kind: str, args: Mapping[str, Any]) -> int:
+    from trdl.edgar import xbrl
+
+    years_ago = int(args.get("years_ago", 0))
+    if years_ago not in xbrl.YEARS_AGO:
+        raise ValueError(f"{kind}(): years_ago must be one of {xbrl.YEARS_AGO}")
+    return years_ago
+
+
+def xbrl_dated(
+    values: pl.DataFrame,
+    keys: pl.DataFrame,
+    cik_of: pl.DataFrame,
+    key: str,
+    basis: str,
+    years_ago: int,
+) -> pl.DataFrame:
+    """`value, ref_date, ref_sid (null here), ref_tol_days` per key row (`sid, session`),
+    aligned to `keys`: the same as-of value as `xbrl.lookup_values` (filings available ≤ t,
+    stale period ends nulled) plus the date the value's units refer to (M7 §8.1).
+
+    `ref_date` is the stored `period_end` (the instant of a share count, the period end of a
+    per-share flow) for `years_ago = 0`. For `years_ago = k` the stored `period_end` is the
+    latest period's end and the value's own fact lies `k` years earlier within
+    ±`xbrl.AGO_TOL_DAYS` (the exact date is not stored): `ref_date` = period_end − k years and
+    `ref_tol_days` = `AGO_TOL_DAYS`, so the caller can refuse a value whose restatement
+    depends on where in that window the fact lies."""
+    from trdl.edgar import xbrl
+
+    value = xbrl.lookup_values(values, keys, cik_of, key, basis, years_ago)
+    k = keys.select("session").with_row_index("_row").join(cik_of, on="_row", how="left")
+    v = values.filter(
+        (pl.col("key") == key) & (pl.col("basis") == basis) & (pl.col("years_ago") == years_ago)
+    ).select("cik", "available_session", "period_end")
+    j = (
+        k.filter(pl.col("cik").is_not_null())
+        .sort("session")
+        .join_asof(
+            v.sort("available_session"),
+            left_on="session",
+            right_on="available_session",
+            by="cik",
+            strategy="backward",
+            check_sortedness=False,
+        )  # fmt: skip
+        .select("_row", "period_end")
+    )
+    pe = k.select("_row").join(j, on="_row", how="left").sort("_row").get_column("period_end")
+    ref = pe.dt.offset_by(f"-{years_ago}y") if years_ago else pe
+    tol = xbrl.AGO_TOL_DAYS if years_ago else 0
+    return pl.DataFrame({"value": value, "ref_date": ref}).select(
+        pl.col("value").cast(pl.Float64),
+        pl.when(pl.col("value").is_not_null()).then(pl.col("ref_date")).cast(pl.Date)
+        .alias("ref_date"),
+        pl.lit(None, pl.String).alias("ref_sid"),
+        pl.when(pl.col("value").is_not_null()).then(pl.lit(tol, pl.Int32)).alias("ref_tol_days"),
+    )  # fmt: skip
 
 
 def fundamental_spec(kind: str, args: Mapping[str, Any]) -> tuple[str, str]:
@@ -290,6 +416,11 @@ def fundamental_spec(kind: str, args: Mapping[str, Any]) -> tuple[str, str]:
 
     if kind == "shares_outstanding":
         return "shares_outstanding", "instant"
+    if kind == "eps":
+        basis = str(args.get("basis", "ttm"))
+        if basis not in xbrl.FLOW_BASES:
+            raise ValueError(f"eps(): unknown basis {basis!r}")
+        return xbrl.PER_SHARE_CONCEPTS[0], basis
     concept = str(args.get("concept"))
     if kind == "balance":
         if concept not in xbrl.BALANCE_CONCEPTS:
@@ -324,9 +455,12 @@ def attach_provider(strategy: Any, settings: Settings) -> bool:
 
 
 __all__ = [
+    "DATED_KINDS",
+    "DATED_SCHEMA",
     "FUNDAMENTAL_KINDS",
     "EdgarEventProvider",
     "attach_provider",
     "edgar_events_available",
     "fundamental_spec",
+    "xbrl_dated",
 ]

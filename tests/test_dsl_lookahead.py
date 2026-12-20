@@ -43,7 +43,7 @@ from trdl.dsl import functions as F
 from trdl.dsl.compile import ADJ
 from trdl.dsl.indicators.events import InMemoryEventProvider
 from trdl.dsl.strategy import CompiledStrategy, load_rule
-from trdl.edgar.provider import FUNDAMENTAL_KINDS, fundamental_spec
+from trdl.edgar.provider import FUNDAMENTAL_KINDS, fundamental_spec, xbrl_dated
 from trdl.edgar.xbrl import lookup_values, pit_values
 from trdl.engine.bars import adjust
 from trdl.engine.engine import SimInputs
@@ -220,7 +220,16 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
         ),
         facts.filter(pl.col("available_session") <= c_hi),  # filings known at the cut
     )
-    ctx = PanelContext(sessions, cal[first], prov)
+    # The applied split table known at the cut (D-034) and the D-044 candidates of
+    # the frame, as `engine.panel_context` passes them (split restatement, T-LA-M7)
+    splits = adj.applied.filter(pl.col("kind") == "split", pl.col("date") <= c_hi).select(
+        pl.col("sid").cast(pl.Utf8), pl.col("date").alias("ex_date"),
+        pl.col("value").alias("ratio"),
+    )  # fmt: skip
+    suspects = frame.filter(pl.col("suspect_ca").fill_null(False)).select(
+        pl.col("sid").cast(pl.Utf8), "session"
+    )
+    ctx = PanelContext(sessions, cal[first], prov, splits=splits, suspects=suspects)
     return Case(frame, ctx)
 
 
@@ -260,6 +269,9 @@ def _fundamental_facts(cal: tuple[dt.date, ...], n_sids: int) -> pl.DataFrame:
                     rows.append(
                         (sid, key, st, e, float(rng.randint(-50, 400)), f"{sid}-{j}", avail)
                     )
+                rows.append(  # fundamentals `eps()`: direct quarters, raw $/share
+                    (sid, "eps_diluted", st, e, rng.randint(-20, 90) / 10, f"{sid}-{j}", avail)
+                )
                 for key in ("total_assets", "total_liabilities", "book_equity"):
                     rows.append(
                         (sid, key, None, e, float(rng.randint(500, 900)), f"{sid}-{j}", avail)
@@ -292,6 +304,15 @@ class _WithFundamentals:
         cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
         vals = pit_values(self.facts)
         return lookup_values(vals, keys, cik_of, key, basis, int(args.get("years_ago", 0)))
+
+    def values_dated(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.DataFrame:
+        """Value + fact date (`edgar.provider.xbrl_dated`), ref_sid = sid."""
+        key, basis = fundamental_spec(kind, args)
+        cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
+        out = xbrl_dated(pit_values(self.facts), keys, cik_of, key, basis,
+                         int(args.get("years_ago", 0)))  # fmt: skip
+        return out.with_columns(pl.when(pl.col("value").is_not_null()).then(keys["sid"])
+                                .alias("ref_sid"))  # fmt: skip
 
 
 # =========================================================================== comparison
@@ -664,3 +685,21 @@ def test_bench_dsl_script_runs(capsys: pytest.CaptureFixture[str]) -> None:
     )
     out = capsys.readouterr().out
     assert "sma_dip" in out and "prepare=" in out and "peak_rss=" in out
+
+
+# fundamentals (T-LA-M7): split-restated XBRL values; the world has splits (and D-044 candidates)
+# before and after the cut, so a restatement that read a split dated after t would differ.
+RESTATED_RANKS = (
+    "close * shares_outstanding(adjusted=true)",
+    "close / eps()",
+    'eps("q")',
+)
+
+
+@pytest.mark.parametrize("score", RESTATED_RANKS)
+def test_restated_values_truncation_invariance(score: str) -> None:
+    src = f"name: la\nuniverse: price > 0\nentry: close > 0\n  rank by {score} desc\n"
+    strat = load_rule(src + "exit: held >= 3d\nsize: 10% of equity\n")
+    errs, info = _check_rule(strat, synth_world(*REG_WORLD), REG_FIRST, REG_CUTS, REG_S0)
+    assert errs == [], f"{score}: lookahead\n" + "\n".join(errs)
+    assert info, f"{score}: vacuous comparison (no signal in the panel)"

@@ -1,4 +1,55 @@
 {
+  "amendments": {
+    "H02": {
+      "amended": "tests/golden/amended/H02.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "98d7f585f4062be63907609701c0406b504d055f295f5aaab5b7ac711043c451",
+      "old_rule_body_hash": "99349f313803d679a5ffeddf91a337805d0950f0787cc7aadf39eb8614b750d9",
+      "original": "tests/golden/search/H02.trdl"
+    },
+    "H05": {
+      "amended": "tests/golden/amended/H05.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "4199869145bb274996f1a0d29c916f8ca4fee188b3884ece1fed555c287286a5",
+      "old_rule_body_hash": "5fff9faa2a1764c3d45e25f3484735031c7d58265fd53d5f89cda5be08c2d937",
+      "original": "tests/golden/search/H05.trdl"
+    },
+    "H06": {
+      "amended": "tests/golden/amended/H06.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "ca095bd45f5740c55d9257ae0dbcfaefddb64f02cdcd6a0af38acb82dc4afe3a",
+      "old_rule_body_hash": "76c07fd4f80959d646ab6f329fc4c45cdd142c92e0ff6ce96736ea828fad0a85",
+      "original": "tests/golden/search/H06.trdl"
+    },
+    "H07": {
+      "amended": "tests/golden/amended/H07.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "7af4311decbaf1c6af8e3f0ad2441c800e998ca41860f165b63fbd5e24048f0c",
+      "old_rule_body_hash": "ecbc6cab0c7ddd9779ab0b65c059845d7165698cce6797015abe385a2c2607f7",
+      "original": "tests/golden/search/H07.trdl"
+    },
+    "H08": {
+      "amended": "tests/golden/amended/H08.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "58e666b7cacf58757997be24e7a4f4e4e2b70f1fe9f4217b191605615313e8da",
+      "old_rule_body_hash": "0dd2abf9f1bc389734f29b4c865d78102bd3c39a100662601a7a4165d662bdcb",
+      "original": "tests/golden/search/H08.trdl"
+    },
+    "H18": {
+      "amended": "tests/golden/amended/H18.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "a123d41b24f4876fa4011cebe595503615250e71a66db3657b8fccc8279fe1f4",
+      "old_rule_body_hash": "a629da62b884b545038f387c6f9168d0770f8179c0b9260ac14003bb2688653c",
+      "original": "tests/golden/search/H18.trdl"
+    },
+    "H19": {
+      "amended": "tests/golden/amended/H19.trdl",
+      "decision": "D-071",
+      "new_rule_body_hash": "7b7bef91bb8a1b01abd5f5565eb6f759460473f68ea84df681965b79af59c425",
+      "old_rule_body_hash": "817e54bddcc3de15735b82ca0a1bd67988cc92e035a0b8d8f75cb6bda33de4ff",
+      "original": "tests/golden/search/H19.trdl"
+    }
+  },
   "builtin_strategies": {
     "sma-dip": "06cad0a6d0009d750691f27a678aff3406cba48968e200e9f4202f2e7b62b376"
   },
@@ -36,6 +87,34 @@
     "rules/examples/sma_dip.trdl": {
       "rule_body_hash": "3c4b7b60707d128f89c19f0694e0a1753fe389086258f2690aeb145ff5071537",
       "strategy_hash": "c43396e0b641683f7a088a8cb936be21e8d0767dbda6fe181a8cf3ee83787114"
+    },
+    "tests/golden/amended/H02.trdl": {
+      "rule_body_hash": "98d7f585f4062be63907609701c0406b504d055f295f5aaab5b7ac711043c451",
+      "strategy_hash": "3e4d22af1bb8ecf667115db2d6d80cf4522ffe213b62c308749f6927802cbcee"
+    },
+    "tests/golden/amended/H05.trdl": {
+      "rule_body_hash": "4199869145bb274996f1a0d29c916f8ca4fee188b3884ece1fed555c287286a5",
+      "strategy_hash": "a5c2845e330daeee7485f88da0420392482ab2b225751d86143e5300696cc202"
+    },
+    "tests/golden/amended/H06.trdl": {
+      "rule_body_hash": "ca095bd45f5740c55d9257ae0dbcfaefddb64f02cdcd6a0af38acb82dc4afe3a",
+      "strategy_hash": "35ebb67b6cf0bd4a490bbcd4e81be0ea093fabc92dca69b91ecb841f2b90e49e"
+    },
+    "tests/golden/amended/H07.trdl": {
+      "rule_body_hash": "7af4311decbaf1c6af8e3f0ad2441c800e998ca41860f165b63fbd5e24048f0c",
+      "strategy_hash": "0c61d10f34727e18f8ffd93a8d7fa6d575a330eeb23887be72ff51bd613c75ba"
+    },
+    "tests/golden/amended/H08.trdl": {
+      "rule_body_hash": "58e666b7cacf58757997be24e7a4f4e4e2b70f1fe9f4217b191605615313e8da",
+      "strategy_hash": "66da17289b5586b44134229ef110f9eca016765b7f0179b0ff9f9fdcae0b3c88"
+    },
+    "tests/golden/amended/H18.trdl": {
+      "rule_body_hash": "a123d41b24f4876fa4011cebe595503615250e71a66db3657b8fccc8279fe1f4",
+      "strategy_hash": "c9ea529de7e5af94297887d4322b256be47f387e7fd6d2601b263aaa8af4a6b9"
+    },
+    "tests/golden/amended/H19.trdl": {
+      "rule_body_hash": "7b7bef91bb8a1b01abd5f5565eb6f759460473f68ea84df681965b79af59c425",
+      "strategy_hash": "d7b3ed695a4b551496d4cca98f9a39a60de9d0ab8e37edda2e1054d02bb88159"
     },
     "tests/golden/corpus/c01_fields_bare.trdl": {
       "rule_body_hash": "69b3b933ff5006893e98c2e350c38c41f9ec2399ceca9127ca1a05e13e6eb3b7",

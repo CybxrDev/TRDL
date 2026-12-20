@@ -596,13 +596,18 @@ class CachedPanelStrategy:
     def _cached(self, chunk: pl.DataFrame, ctx: PanelContext, with_state: bool) -> pl.DataFrame:
         key = self.panel_key(ctx, chunk.height, with_state)
         got = self.cache.get("panel", key)
+        record = getattr(self.inner, "record_chunk_notes", None)
         if got is not None:
             self.stats["panel_hit"] += 1
+            # fundamentals: a hit restores the chunk's data notes (set, not add)
+            if callable(record):
+                record(ctx, (got[1].get("meta") or {}).get("data_notes") or {})
             return got[0]["panel"]
         self.stats["panel_miss"] += 1
         fn = self.inner.prepare_with_state if with_state else self.inner.prepare
         panel = fn(chunk, ctx)
-        self.cache.put("panel", key, {"panel": panel})
+        notes = self.inner.chunk_notes(ctx) if callable(record) else {}
+        self.cache.put("panel", key, {"panel": panel}, {"data_notes": notes})
         return panel
 
     def prepare(self, chunk: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:

@@ -102,7 +102,9 @@ class EventDataUnavailable(Exception):
 @runtime_checkable
 class EventProvider(Protocol):
     def flags(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
-        """Boolean flags aligned to `keys` (columns `sid`, `session`; one per row, never null).
+        """Boolean flags aligned to `keys` (columns `sid`, `session`; one per row). Null means
+        unknown (D-069 M-3: a session after the table's `data_end`), never "no event"; the
+        DSL compiler propagates it.
 
         Contract: the flag at (sid, t) depends only on events whose `available_session` ≤ t.
         """
@@ -457,6 +459,12 @@ class InMemoryEventProvider:
     `sic_now` (`cik, sic`: today's SIC, the hindsight fallback) enable the `sic` kinds;
     `ciks` (`sid, cik, start, end`, inclusive, null = open) maps sids to CIKs, None ⇒ cik = sid.
     Without `sic_history` and `sic_now`, `sic` raises `EventDataUnavailable`.
+
+    XBRL: `xbrl` holds `xbrl_values.parquet`-shaped rows (`cik, key, basis, years_ago,
+    available_session, value, period_end`), mapped through `ciks` like SIC (None ⇒ cik =
+    sid). It serves the fundamental `values` kinds and `values_dated` (`shares_outstanding`,
+    `eps`) with the same reader as `EdgarEventProvider` (`edgar.provider.xbrl_dated`);
+    `ref_sid` is the key's own sid.
     """
 
     def __init__(
@@ -468,7 +476,9 @@ class InMemoryEventProvider:
         sic_history: pl.DataFrame | None = None,
         sic_now: pl.DataFrame | None = None,
         ciks: pl.DataFrame | None = None,
+        xbrl: pl.DataFrame | None = None,
     ) -> None:
+        self._xbrl = xbrl
         self._core = EventCalendar(sessions)
         self._events = self._core.place(events.with_columns(pl.col("sid").cast(pl.String)))
         self._mapped = mapped
@@ -481,7 +491,47 @@ class InMemoryEventProvider:
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         if kind in SIC_KINDS:
             return self._sic_values(kind, args, keys)
+        if kind in ("fundamental", "balance", "shares_outstanding", "eps"):
+            return self.values_dated(kind, args, keys, _kinds=None).get_column("value")
         return self._core.values(kind, args, self._events, keys, self._mapped)
+
+    def values_dated(
+        self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame, *,
+        _kinds: tuple[str, ...] | None = ("shares_outstanding", "eps"),
+    ) -> pl.DataFrame:  # fmt: skip
+        """`value, ref_date, ref_sid, ref_tol_days` per key (see `edgar.provider.xbrl_dated`)."""
+        from trdl.edgar.provider import _years_ago, fundamental_spec, xbrl_dated
+
+        if _kinds is not None and kind not in _kinds:
+            raise ValueError(f"unknown dated kind {kind!r}; expected one of {_kinds}")
+        if self._xbrl is None:
+            raise EventDataUnavailable(f"{kind}() needs XBRL values")
+        key, basis = fundamental_spec(kind, args)
+        cik_of = self._cik_rows(keys).filter(pl.col("cik").is_not_null())
+        out = xbrl_dated(self._xbrl, keys, cik_of, key, basis, _years_ago(kind, args))
+        return out.with_columns(
+            pl.when(pl.col("value").is_not_null()).then(keys.get_column("sid").cast(pl.String))
+            .alias("ref_sid")
+        )  # fmt: skip
+
+    def _cik_rows(self, keys: pl.DataFrame) -> pl.DataFrame:
+        """`_row, cik` per key row (null when unmapped): `ciks` intervals, else cik = sid."""
+        k = keys.select(pl.col("sid").cast(pl.String), pl.col("session").cast(pl.Date))
+        k = k.with_row_index("_row")
+        if self._ciks is None:
+            return k.select("_row", pl.col("sid").alias("cik"))
+        iv = self._ciks.select(pl.col("sid").cast(pl.String), pl.col("cik").cast(pl.String),
+                               "start", "end")  # fmt: skip
+        hit = (
+            k.join(iv, on="sid", how="inner")
+            .filter(
+                (pl.col("start").is_null() | (pl.col("start") <= pl.col("session")))
+                & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
+            )
+            .group_by("_row")
+            .agg(pl.col("cik").min())
+        )
+        return k.select("_row").join(hit, on="_row", how="left").sort("_row")
 
     def _sic_values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         from trdl.edgar.sic import sic_asof  # lazy: dsl does not depend on edgar at import
@@ -493,28 +543,10 @@ class InMemoryEventProvider:
             schema={"cik": pl.String, "sic": pl.Int32, "available_session": pl.Date}
         )
         empty_c = pl.DataFrame(schema={"cik": pl.String, "sic": pl.String})
-        k = keys.select(pl.col("sid").cast(pl.String), pl.col("session").cast(pl.Date))
-        if self._ciks is None:
-            kc = k.with_columns(pl.col("sid").alias("cik"))
-        else:
-            iv = self._ciks.select(pl.col("sid").cast(pl.String), pl.col("cik").cast(pl.String),
-                                   "start", "end")  # fmt: skip
-            hit = (
-                k.with_row_index("_row")
-                .join(iv, on="sid", how="inner")
-                .filter(
-                    (pl.col("start").is_null() | (pl.col("start") <= pl.col("session")))
-                    & (pl.col("end").is_null() | (pl.col("session") <= pl.col("end")))
-                )
-                .group_by("_row")
-                .agg(pl.col("cik").min())
-            )
-            kc = (
-                k.with_row_index("_row")
-                .join(hit, on="_row", how="left")
-                .sort("_row")
-                .select("session", "cik")
-            )
+        kc = pl.DataFrame(
+            {"session": keys.get_column("session").cast(pl.Date),
+             "cik": self._cik_rows(keys).get_column("cik")}
+        )  # fmt: skip
         resolved = sic_asof(
             hist if hist is not None else empty_h, now if now is not None else empty_c, kc
         )

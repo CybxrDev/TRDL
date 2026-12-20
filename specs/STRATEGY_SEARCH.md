@@ -823,4 +823,166 @@ Compared with the §2 priors (0.0–1.0), this means **we expect at most one or 
 - Decide G3 (beta hedge) before Stage 2 only if it is pre-registered as an amendment with its own hashes. Otherwise all Stage-2 runs are unhedged, as written.
 
 ## 7. Amendments (append-only; each dated, written BEFORE its runs)
-_None._
+
+### Amendments (D-071) — split-adjusted share counts, 2026-12-19, before any run of these candidates
+
+- **What.** H02, H05, H06, H07, H08, H18 and H19 computed market cap (or, for H08, the share
+  count ratio) from the unadjusted `shares_outstanding()`: an XBRL share count is in the units
+  of its own fact date, so across a split `close * shares_outstanding()` mixes units (`rule
+  check` warning W111). With split-adjusted counts (G8), every such call reads
+  `shares_outstanding(adjusted=true)` / `shares_outstanding(years_ago=1, adjusted=true)`:
+  the count restated into t's units with the applied split table (splits with ex-date ≤ t
+  only, D-034; D-044 suspects → null).
+- **Unchanged.** Hypotheses, mechanisms, params, grids, universes otherwise, exits, sizing
+  and portfolio keys. The only text change is `adjusted=true` on each `shares_outstanding`
+  call. H08 is no longer blocked by G8.
+- **Which text runs.** The amended hash below is the pre-registered text from now on; the
+  §2 texts and their hashes stay as history (the §2 hash table is not edited). The amended
+  texts are copied verbatim to `tests/golden/amended/` (T-HASH-M7,
+  `scripts/capture_golden_hashes.py --capture-amendments`).
+- **Behaviour note (D-069 M-3).** Event flags after an EDGAR table's `data_end` are
+  now unknown (null), not false; this changes no text or hash. It affects §2 texts that negate
+  a flag (H03, H16 `not filed(...)`): past the filing-table coverage they select nothing
+  instead of treating "no data" as "no news".
+
+| candidate | old rule_body_hash (§2, history) | new rule_body_hash (D-071) |
+|---|---|---|
+| H02 | `99349f313803d679a5ffeddf91a337805d0950f0787cc7aadf39eb8614b750d9` | `98d7f585f4062be63907609701c0406b504d055f295f5aaab5b7ac711043c451` |
+| H05 | `5fff9faa2a1764c3d45e25f3484735031c7d58265fd53d5f89cda5be08c2d937` | `4199869145bb274996f1a0d29c916f8ca4fee188b3884ece1fed555c287286a5` |
+| H06 | `76c07fd4f80959d646ab6f329fc4c45cdd142c92e0ff6ce96736ea828fad0a85` | `ca095bd45f5740c55d9257ae0dbcfaefddb64f02cdcd6a0af38acb82dc4afe3a` |
+| H07 | `ecbc6cab0c7ddd9779ab0b65c059845d7165698cce6797015abe385a2c2607f7` | `7af4311decbaf1c6af8e3f0ad2441c800e998ca41860f165b63fbd5e24048f0c` |
+| H08 | `0dd2abf9f1bc389734f29b4c865d78102bd3c39a100662601a7a4165d662bdcb` | `58e666b7cacf58757997be24e7a4f4e4e2b70f1fe9f4217b191605615313e8da` |
+| H18 | `a629da62b884b545038f387c6f9168d0770f8179c0b9260ac14003bb2688653c` | `a123d41b24f4876fa4011cebe595503615250e71a66db3657b8fccc8279fe1f4` |
+| H19 | `817e54bddcc3de15735b82ca0a1bd67988cc92e035a0b8d8f75cb6bda33de4ff` | `7b7bef91bb8a1b01abd5f5565eb6f759460473f68ea84df681965b79af59c425` |
+
+#### H02 — amended text (D-071)
+```
+name: h02_insider_cluster
+params:
+  win  = 10d range 5d..15d step 5d
+  hold = 60d range 40d..80d step 20d
+universe: price > 3 and avg_dollar_volume(20) > 2M
+entry: insider_buy(within=win, min_value=50k, role="officer_or_director", min_insiders=2, exclude_planned=true)
+  rank by insider_value("buy", within=win, role="officer_or_director") / (close * shares_outstanding(adjusted=true)) desc
+exit:
+  stop: 25%
+  max_hold: hold
+size: 5% of equity
+portfolio:
+  max_positions: 20
+```
+rule_body_hash `98d7f585f4062be63907609701c0406b504d055f295f5aaab5b7ac711043c451`
+
+#### H05 — amended text (D-071)
+```
+name: h05_profit_value
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: balance("book_equity") > 0 and balance("total_assets") > 0
+  rank: percentile(fundamental("gross_profit") / balance("total_assets")) + percentile(balance("book_equity") / (close * shares_outstanding(adjusted=true))) desc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+```
+rule_body_hash `4199869145bb274996f1a0d29c916f8ca4fee188b3884ece1fed555c287286a5`
+
+#### H06 — amended text (D-071)
+```
+name: h06_asset_growth
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: balance("total_assets", years_ago=1) > 0
+  rank: balance("total_assets") / balance("total_assets", years_ago=1) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+```
+rule_body_hash `ca095bd45f5740c55d9257ae0dbcfaefddb64f02cdcd6a0af38acb82dc4afe3a`
+
+#### H07 — amended text (D-071)
+```
+name: h07_accruals
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: balance("total_assets") > 0
+  rank: fundamental("accruals") / balance("total_assets") asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+```
+rule_body_hash `7af4311decbaf1c6af8e3f0ad2441c800e998ca41860f165b63fbd5e24048f0c`
+
+#### H08 — amended text (D-071)
+```
+name: h08_net_issuance
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: shares_outstanding(years_ago=1, adjusted=true) > 0
+  rank: shares_outstanding(adjusted=true) / shares_outstanding(years_ago=1, adjusted=true) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+```
+rule_body_hash `58e666b7cacf58757997be24e7a4f4e4e2b70f1fe9f4217b191605615313e8da`
+
+#### H18 — amended text (D-071)
+```
+name: h18_value_bm
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: balance("book_equity") > 0
+  rank: balance("book_equity") / (close * shares_outstanding(adjusted=true)) desc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+```
+rule_body_hash `a123d41b24f4876fa4011cebe595503615250e71a66db3657b8fccc8279fe1f4`
+
+#### H19 — amended text (D-071)
+```
+name: h19_sue_xbrl
+params:
+  thr  = 1%  range 0.5%..1.5% step 0.5%
+  hold = 50d range 30d..70d step 20d
+universe: price > 5 and avg_dollar_volume(20) > 5M
+entry: (filed("10-Q", within=1d) or filed("10-K", within=1d)) and (fundamental("net_income", "q") - fundamental("net_income", "q", years_ago=1)) / (close * shares_outstanding(adjusted=true)) > thr
+  rank by (fundamental("net_income", "q") - fundamental("net_income", "q", years_ago=1)) / (close * shares_outstanding(adjusted=true)) desc
+exit:
+  stop: 20%
+  max_hold: hold
+size: 5% of equity
+portfolio:
+  max_positions: 20
+```
+rule_body_hash `7b7bef91bb8a1b01abd5f5565eb6f759460473f68ea84df681965b79af59c425`
+

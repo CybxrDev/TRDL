@@ -1,0 +1,14 @@
+name: h05_profit_value
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and avg_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: balance("book_equity") > 0 and balance("total_assets") > 0
+  rank: percentile(fundamental("gross_profit") / balance("total_assets")) + percentile(balance("book_equity") / (close * shares_outstanding(adjusted=true))) desc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
