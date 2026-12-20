@@ -21,6 +21,12 @@ Outputs
 - D-042: on every session at most one ticker maps to a sid (`_enforce_one_ticker_per_sid`;
   checked again by `validate_ticker_map`, which fails the build).
 - `splits_sid` / `dividends_sid`: reference rows + `sid` + `map_note`.
+- `cik_check` (D-076): with EDGAR data present (`edgar/companies`, `edgar/filings`), every
+  vendor CIK of an event-type sid is validated against SEC names + filing activity
+  (`data.cikcheck`); `securities.cik` / `security_attrs.cik` then hold the validated CIK
+  (replaced by name, or null when no unique match) and `successors` uses it. This table keeps
+  each changed-or-checked row's vendor CIK (`refresh_identity_ciks` re-runs from it). Sid
+  strings and D-038 merges still use vendor CIKs (identity resolution is unchanged).
 - D-045 (narrow `identity_uncertain`): with bar closes (`build_identity` always passes them),
   a key switch inside one ticker's bars that snapshots date only to the month is judged on
   split-adjusted prices (`_refine_boundaries`): placed at a ≥ 1.4x break (`boundary_by_price`,

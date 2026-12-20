@@ -20,6 +20,9 @@ Invariants
   CIK on every day of the row (rows are split at every boundary of a same-CIK interval so the
   count is constant within a row); null for rows whose type is not in `event_types`.
 - `companies.tickers_current` (hindsight) is never an input.
+- CIKs are the validated ones (D-076): `build_identity` / `refresh_identity_ciks` replace a
+  wrong vendor CIK in `securities` / `security_attrs` (or null it when ambiguous; a null row
+  ends the interval, so the sid gets no events from it). Vendor values: `identity/cik_check`.
 
 `map_events(events, cik_sid, event_types)` attaches each event `(cik, available_session)` to
 every sid whose interval contains `available_session` and whose type is in `event_types`;

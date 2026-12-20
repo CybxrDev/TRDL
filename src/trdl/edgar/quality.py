@@ -282,6 +282,16 @@ def edgar_section(paths: DataPaths) -> tuple[dict[str, Any] | None, dict[str, pl
     c["timing"] = fe.get("timing")
     c["unverified_delay_h"] = fe.get("unverified_delay_h")
 
+    idr = _json(paths.parquet / "identity" / "identity_report.json") or {}
+    c["cik_check"] = idr.get("cik_check")
+    ap = paths.identity("cik_check")
+    if ap.is_file():
+        aud = pl.read_parquet(ap)
+        ch = aud.filter(pl.col("cik").ne_missing(pl.col("cik_vendor"))).unique(
+            ["sid", "cik_vendor"]
+        )
+        frames["edgar_cik_check_changed"] = ch.drop("table", "as_of").sort("sid", "cik_vendor")
+
     mp = fe.get("map") or {}
     listings, mapped = fe.get("listings") or {}, fe.get("accessions_mapped") or {}
     forms = sorted(set(listings) | set(mapped))
@@ -465,6 +475,21 @@ def render_edgar(c: dict[str, Any] | None) -> str:
         f"Subject-company rule drops (non-subject listings): "
         f"{_inline((c.get('subject_rule_dropped') or {}).get('non_subject_listing'))}.\n"
     )
+    ck = c.get("cik_check")
+    if ck:
+        w(
+            f"\n**Vendor CIK check (D-076).** Every vendor CIK of an event-type sid is checked "
+            f"against SEC registrant names (current + dated former names) and the CIK's filing "
+            f"activity over the sid's lifetime; a wrong CIK is replaced by the unique active "
+            f"CIK with the sid's exact name, else set to null (no events; never guessed). "
+            f"(sid, vendor CIK) pairs {_n(ck.get('pairs'))} by check "
+            f"{_inline(ck.get('by_check'))}; sids whose CIK changed "
+            f"**{_n(ck.get('sids_cik_changed'))}** (of {_n(ck.get('sids_checked'))}; nulled "
+            f"{_n(ck.get('sids_cik_nulled'))}). Rename links (D-032) on validated CIKs: "
+            f"{_n(ck.get('rename_links'))} ({_n(ck.get('rename_links_unambiguous'))} "
+            f"unambiguous). Sids keep their names (a `CIK:` sid may carry the vendor CIK). "
+            f"Detail: `edgar_cik_check_changed.csv`; audit `identity/cik_check.parquet`.\n"
+        )
 
     w("\n### Insider transactions\n")
     ins = c.get("insider") or {}

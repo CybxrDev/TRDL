@@ -56,7 +56,9 @@ former, `companies.parquet`) and the CIK's filing activity:
   (unknown `cik_mismatch` — a wrong CIK's filings are never used as evidence);
 - `unchecked`: no sid name or no SEC names for the CIK: kept as before.
 Names are hindsight reference data; they only pick whose filings value a payout (D-064).
-`cik_sid` (used by signals) is not changed here.
+Since D-076 the same name/activity check runs upstream over each sid's whole lifetime
+(`data.identity.check_ciks`, shared helpers in `data.cikcheck`), so `cik_sid` already carries
+validated CIKs; this window check only narrows them to the registrant active at the last bar.
 
 Invariants
 - The class is used only for the exit price of a position already held when its bars stop

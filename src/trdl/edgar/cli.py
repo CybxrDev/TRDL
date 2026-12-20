@@ -34,9 +34,12 @@ EXIT_DATA = 3
 SYNC_WHAT = ("submissions", "full-index", "insider", "headers", "companyfacts", "fsds")
 SYNC_DEFAULT = ("submissions", "full-index", "insider")
 INGEST_STEPS = (
-    "filings", "cik-sid", "fullindex", "filing-events", "insider", "delist", "xbrl", "sic",
+    "filings", "identity-cik", "cik-sid", "fullindex", "filing-events", "insider", "delist",
+    "xbrl", "sic",
 )  # fmt: skip
-INGEST_DEFAULT = ("filings", "cik-sid", "fullindex", "filing-events", "insider", "delist")
+INGEST_DEFAULT = (
+    "filings", "identity-cik", "cik-sid", "fullindex", "filing-events", "insider", "delist",
+)  # fmt: skip
 EST_MASTER_BYTES = 3_400_000  # observed mean of master.gz 2015Q1..2026Q4
 EST_INSIDER_BYTES = 10_000_000  # spec §2
 EST_FSDS_BYTES = 80_000_000  # SIC history: FSDS quarterly zip (deleted after sub.txt is kept)
@@ -334,6 +337,14 @@ def _ingest_insider(settings: Any) -> dict[str, Any]:
     return {"quarters": len(res.quarters), "events": rep.get("events")}
 
 
+def _identity_cik(settings: Any) -> dict[str, Any]:
+    """D-076: validate the identity tables' vendor CIKs against SEC names + filing activity."""
+    from trdl.data.identity import refresh_identity_ciks
+
+    rep = refresh_identity_ciks(settings)
+    return {k: rep[k] for k in ("sids_cik_changed", "sids_cik_nulled", "rename_links")}
+
+
 def run_ingest(settings: Any, steps: tuple[str, ...], say: Callable[[str], None] = print) -> None:
     """Run the requested builders in dependency order (INGEST_STEPS order)."""
     from trdl.edgar.cikmap import write_cik_sid
@@ -364,6 +375,7 @@ def run_ingest(settings: Any, steps: tuple[str, ...], say: Callable[[str], None]
         "sic": sic,
         "xbrl": xbrl,
         "filings": lambda: {"rows": ingest_submissions(settings).get("rows")},
+        "identity-cik": lambda: _identity_cik(settings),
         "cik-sid": lambda: {"rows": write_cik_sid(settings).get("rows")},
         "fullindex": fullindex,
         "filing-events": lambda: {"events": write_filing_events(settings).get("events")},
