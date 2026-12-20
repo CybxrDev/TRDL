@@ -302,6 +302,8 @@ class EngineConfig:
     short_cover_mult_unknown: float = 1.30  # unknown short delisting: cover at last close x 1.30
     short_cover_mult_unknown_sensitivity: float = 2.0  # reported sensitivity line for shorts
     short_margin_max_ratio: float = 2.0  # short value > this x equity at a close -> margin call
+    # Next-close execution (M7 §7, P-M7-6): close-fill entries <= this x ADV20 (assumption).
+    close_participation: float = 0.005
 
     def delist_haircut(self, delist_class: str) -> float:
         """Haircut for a delisting class (`cash_buyout|stock_merger|failure|unknown`)."""
@@ -351,9 +353,9 @@ PRE_M7_FIELDS: frozenset[str] = frozenset(
     }
 )  # fmt: skip
 #: Every field M7 adds to `EngineConfig` (register here when adding one).
-M7_FIELDS: frozenset[str] = frozenset()
+M7_FIELDS: frozenset[str] = frozenset({"close_participation"})
 #: Fields omitted from the strategy hash while they equal their default. Must cover M7_FIELDS.
-HASH_OMIT_IF_DEFAULT: frozenset[str] = frozenset()
+HASH_OMIT_IF_DEFAULT: frozenset[str] = frozenset({"close_participation"})
 
 
 def check_hash_omit(

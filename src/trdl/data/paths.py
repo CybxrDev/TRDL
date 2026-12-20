@@ -26,6 +26,7 @@ IDENTITY_TABLES = (
     "security_attrs",  # point-in-time attributes (D-031)
     "successors",  # rename continuation links (D-032)
     "sid_merges",  # same-ticker FIGI re-assignments merged into one sid (D-038)
+    "cik_check",  # D-076 vendor CIK -> validated CIK audit
 )
 
 

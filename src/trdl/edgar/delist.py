@@ -75,19 +75,26 @@ Invariants
 
 from __future__ import annotations
 
-import bisect
 import datetime as dt
-import difflib
 import json
 import logging
-import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from trdl.config import Settings
+from trdl.data.cikcheck import (
+    NameSpan,
+    compact,
+    filed_in,
+    name_index,
+    names_match,
+    normalize_name,
+    resolve_by_name,
+    sec_names,
+)
 from trdl.data.ingest import parquet_bytes
 from trdl.data.paths import DataPaths, atomic_write_bytes, update_manifest
 from trdl.edgar.cikmap import DEFAULT_EVENT_TYPES
@@ -289,185 +296,6 @@ def attach_last_close(cands: pl.DataFrame, closes: pl.DataFrame) -> pl.DataFrame
 
 # ---- CIK check (names + activity) -------------------------------------------------------------
 
-_LEGAL = frozenset({
-    "inc", "incorporated", "corp", "corporation", "co", "company", "cos", "companies", "ltd",
-    "limited", "plc", "lp", "llc", "lc", "sa", "nv", "ag", "se", "the", "new", "de", "md",
-    "del", "and", "of", "sab", "cv",
-})  # fmt: skip
-_DESCRIPTOR = frozenset({
-    "common", "class", "ordinary", "depositary", "depository", "shares", "share", "stock",
-    "units", "unit", "ads", "adr", "sponsored", "series", "cl", "com", "sub", "voting",
-    "pred", "ex", "when", "issued",
-})  # fmt: skip
-_CANON = {
-    "hldgs": "holdings", "hldg": "holdings", "hld": "holdings", "holding": "holdings",
-    "intl": "international", "internatl": "international", "int": "international",
-    "mgmt": "management", "mgt": "management", "natl": "national", "bncp": "bancorp",
-    "ptr": "partners", "ptrs": "partners", "partrs": "partners", "ptnrs": "partners",
-    "parters": "partners", "engy": "energy", "ins": "insurance", "grp": "group",
-    "tr": "trust", "trst": "trust", "fd": "fund", "fnd": "fund", "svcs": "services",
-    "bros": "brothers", "tech": "technologies", "technology": "technologies",
-    "acquisiton": "acquisition", "acquistion": "acquisition", "aquisition": "acquisition",
-    "fin": "financial", "finl": "financial", "pharma": "pharmaceuticals",
-}  # fmt: skip
-_GENERIC = frozenset({
-    "american", "first", "china", "global", "united", "national", "international", "general",
-    "new", "great", "north", "south", "east", "west", "western", "eastern", "southern",
-    "northern", "pacific", "atlantic", "us", "usa", "community", "capital", "bank", "energy",
-    "acquisition", "health", "royal", "financial", "investment", "trust", "fund", "group",
-})  # fmt: skip
-_STATE_TAG = re.compile(r"[/\\][a-z.]{1,6}(?:/|$)")  # SEC "/DE/", "INC/DE", "\\NEW"
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
-MIN_PREFIX_CHARS = 6
-MIN_FUZZY_RATIO = 0.8
-MIN_FUZZY_FIRST = 0.7
-MIN_TOKEN_JACCARD = 0.6
-
-
-def normalize_name(name: str | None) -> str:
-    """Comparable form of a company name (space-separated tokens): lower case, SEC `/DE/`
-    tags removed, share-class descriptors (from the first descriptor word on) cut, common
-    abbreviations expanded (`_CANON`), legal-form words (`_LEGAL`) dropped after the first
-    token. `""` if nothing is left."""
-    if not name:
-        return ""
-    s = _STATE_TAG.sub(" ", name.lower().replace("&", " and ").replace("'", ""))
-    s = s.replace("l.p.", "lp").replace("n.v.", "nv").replace("s.a.", "sa")
-    toks = [t for t in _NON_ALNUM.split(s) if t]
-    for i, t in enumerate(toks):
-        if i > 0 and (t in _DESCRIPTOR or (t == "american" and i + 1 < len(toks)
-                                           and toks[i + 1] in _DESCRIPTOR)):  # fmt: skip
-            toks = toks[:i]
-            break
-    while toks and toks[0] == "the":
-        toks.pop(0)
-    toks = [_CANON.get(t, t) for t in toks]
-    return " ".join(t for i, t in enumerate(toks) if i == 0 or t not in _LEGAL)
-
-
-def _compact(n: str) -> str:
-    return n.replace(" ", "")
-
-
-def names_match(a: str, b: str, *, loose: bool) -> bool:
-    """Same company name? Strict: equal compact normalised names or the same words in another
-    order (used to *find* a CIK by name). `loose` (used to *validate* a vendor CIK, where a
-    wrong pairing is an unrelated company), on the distinctive words only (`_GENERIC`
-    dropped; none left => no match): also one compact name a prefix of the other
-    (shorter ≥ `MIN_PREFIX_CHARS`), each word of the shorter list a prefix of the other's
-    word at the same place (first word ≥ 3 letters), word-set Jaccard ≥ `MIN_TOKEN_JACCARD`,
-    a `difflib` ratio ≥ `MIN_FUZZY_RATIO` with similar first words (≥ `MIN_FUZZY_FIRST`;
-    typos, abbreviations; "Alexion Pharmaceuticals" ≠ "Vanda Pharmaceuticals"), or the same
-    first word (≥ 4 letters: renames such as "Michaels Stores" → "Michaels
-    Companies")."""
-    if not a or not b:
-        return False
-    ca, cb = _compact(a), _compact(b)
-    ta, tb = a.split(), b.split()
-    if ca == cb or sorted(ta) == sorted(tb):  # word order: "L S Starrett" / "Starrett L S"
-        return True
-    if not loose:
-        return False
-    # the loose rules compare only distinctive (non-generic) words: "First National Bank
-    # Alaska" vs "… Omaha" or "American Capital" vs "American Capital Agency" must not match
-    ta = [t for t in ta if t not in _GENERIC]
-    tb = [t for t in tb if t not in _GENERIC]
-    if not ta or not tb:
-        return False
-    ca, cb = "".join(ta), "".join(tb)
-    short, long_ = sorted((ca, cb), key=len)
-    if len(short) >= MIN_PREFIX_CHARS and long_.startswith(short):
-        return True
-    st, lt = sorted((ta, tb), key=len)
-    if len(st[0]) >= 3 and all(y.startswith(x) for x, y in zip(st, lt, strict=False)):
-        return True  # word-wise prefix / abbreviation: "PHI" ~ "PHI Group", "Alum" ~ "Aluminum"
-    sa, sb = set(ta), set(tb)
-    if min(len(sa), len(sb)) >= 2 and len(sa & sb) / len(sa | sb) >= MIN_TOKEN_JACCARD:
-        return True
-    fa, fb = ta[0], tb[0]
-    if difflib.SequenceMatcher(None, ca, cb).ratio() >= MIN_FUZZY_RATIO and (
-        difflib.SequenceMatcher(None, fa, fb).ratio() >= MIN_FUZZY_FIRST
-        or (min(len(fa), len(fb)) >= 3 and (fa.startswith(fb) or fb.startswith(fa)))
-    ):  # a shared tail ("… pharmaceuticals") alone is not enough
-        return True
-    return fa == fb and len(fa) >= 4
-
-
-NameSpan = tuple[str, dt.date | None, dt.date | None]
-"""(normalised name, valid from, valid to); `None` = open / unknown."""
-
-
-def _day(x: str | None) -> dt.date | None:
-    return dt.date.fromisoformat(x[:10]) if x else None
-
-
-def sec_names(companies: pl.DataFrame) -> dict[str, list[NameSpan]]:
-    """`{cik: [(name, from, to), …]}`: former names with their SEC dates; the current name
-    from the last former name's end (open if none). Empty names dropped."""
-    out: dict[str, list[NameSpan]] = {}
-    for cik, name, former in companies.select("cik", "name", "former_names").iter_rows():
-        spans: list[NameSpan] = []
-        ends = []
-        for f in former or ():
-            n, lo, hi = normalize_name(f["name"]), _day(f["from"]), _day(f["to"])
-            if hi is not None:
-                ends.append(hi)
-            if n:
-                spans.append((n, lo, hi))
-        n = normalize_name(name)
-        if n:
-            spans.append((n, max(ends) if ends else None, None))
-        if spans:
-            out[cik] = sorted(set(spans), key=lambda t: (t[0], t[1] or dt.date.min))
-    return out
-
-
-def name_index(
-    names: Mapping[str, Iterable[NameSpan]], wanted: Iterable[str]
-) -> dict[str, list[tuple[str, dt.date | None, dt.date | None]]]:
-    """`{compact normalised name: [(cik, from, to), …]}` restricted to `wanted` (compact)
-    names."""
-    want = set(wanted)
-    idx: dict[str, set[tuple[str, dt.date | None, dt.date | None]]] = {}
-    for cik, spans in names.items():
-        for n, lo, hi in spans:
-            if _compact(n) in want:
-                idx.setdefault(_compact(n), set()).add((cik, lo, hi))
-    return {k: sorted(v, key=lambda t: (t[0], t[1] or dt.date.min)) for k, v in idx.items()}
-
-
-def resolve_by_name(
-    hits: Iterable[tuple[str, dt.date | None, dt.date | None]],
-    last: dt.date,
-    active: Callable[[str], bool],
-) -> str | None:
-    """The unique active CIK whose exactly-matching name was in use at `last`: first among
-    names with a dated SEC interval covering `last` (± `NEAR_DAYS`), then among names in use
-    since a date ≤ `last` (an open current name). `None` if neither tier has exactly one."""
-    slack = dt.timedelta(days=NEAR_DAYS)
-    dated: set[str] = set()
-    open_: set[str] = set()
-    for cik, lo, hi in hits:
-        if not active(cik):
-            continue
-        if hi is not None and (lo is None or lo - slack <= last) and last <= hi + slack:
-            dated.add(cik)
-        elif hi is None and (lo is None or lo - slack <= last):
-            open_.add(cik)
-    for tier in (dated, open_ | dated):
-        if len(tier) == 1:
-            return next(iter(tier))
-        if tier:
-            return None
-    return None
-
-
-def _filed_in(dates: list[dt.date] | None, lo: dt.date, hi: dt.date) -> bool:
-    if not dates:
-        return False
-    i = bisect.bisect_left(dates, lo)
-    return i < len(dates) and dates[i] <= hi
-
 
 def check_ciks(
     cands: pl.DataFrame,
@@ -502,11 +330,11 @@ def check_ciks(
         verdict = {k: matches(k, n) for k in vendor}
         if n and any(v is not None for v in verdict.values()) or (n and not vendor):
             matched = [k for k in vendor if verdict[k]]
-            active = [k for k in matched if _filed_in(activity.get(k), lo, hi)]
+            active = [k for k in matched if filed_in(activity.get(k), lo, hi)]
             alt = resolve_by_name(
-                index.get(_compact(n), ()),
+                index.get(compact(n), ()),
                 last,
-                lambda k, lo=lo, hi=hi: _filed_in(activity.get(k), lo, hi),
+                lambda k, lo=lo, hi=hi: filed_in(activity.get(k), lo, hi),
             )
             if active:
                 ciks, check = active, "ok"
@@ -781,7 +609,7 @@ def decide_all(
     if companies is not None and "name" in sec.columns:
         sid_names = dict(sec.select("sid", "name").iter_rows())
         names = sec_names(companies)
-        want = {_compact(normalize_name(sid_names.get(s))) for s in cands["sid"].to_list()}
+        want = {compact(normalize_name(sid_names.get(s))) for s in cands["sid"].to_list()}
         want.discard("")
         index = name_index(names, want)
         look = {c for cs in cands["ciks"].to_list() for c in cs} | {

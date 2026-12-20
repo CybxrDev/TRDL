@@ -1370,7 +1370,8 @@ def _hedge_decide(
     the entries pending for d+1 (target notional); β = panel `beta_h` at d (bars ≤ d), null →
     1.0 (`hedge_beta_default`), or the constant ratio. D-075: continuing positions count at
     their value after a pending resize (the vol-scaled stock legs).
-    If `|H* − H| > band·equity` an order for the difference (whole shares at the instrument's close of d) replaces any unfilled
+    If `|H* − H| > band·equity` an order for the difference (whole shares at the instrument's
+    close of d) replaces any unfilled
     one; otherwise the pending order is dropped (the decision at d supersedes it)."""
     pf = state.portfolio
     hs = _hedge_sid(state, spec, day)

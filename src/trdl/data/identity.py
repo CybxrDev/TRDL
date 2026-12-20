@@ -1843,6 +1843,253 @@ def validate_ticker_map(
 # --------------------------------------------------------------------------- build
 
 
+# --------------------------------------------------------------------------- CIK check (D-076)
+
+CIK_EVENT_TYPES: tuple[str, ...] = ("CS", "ADRC", "OS")  # = edgar.cikmap.DEFAULT_EVENT_TYPES
+LIVE_SLACK_DAYS = 7  # a sid whose last bar is this close to the data end still trades
+CIK_AUDIT_SCHEMA: dict[str, pl.DataType] = {
+    "table": pl.String(),  # securities | security_attrs
+    "sid": pl.String(),
+    "as_of": pl.Date(),  # security_attrs row date; null for the securities row
+    "cik_vendor": pl.String(),
+    "cik": pl.String(),
+    "check": pl.String(),
+    "basis": pl.String(),
+}
+
+
+@dataclass
+class CikInputs:
+    """EDGAR reference data for the D-076 CIK check: `names = cikcheck.sec_names(companies)`
+    and `activity[cik]` = sorted filing dates (any form)."""
+
+    names: dict[str, list[Any]]
+    activity: dict[str, list[dt.date]]
+    tickers: dict[str, list[str]] = field(default_factory=dict)  # companies.tickers_current
+
+
+def _cik_pairs(
+    securities: pl.DataFrame, attrs: pl.DataFrame, event_types: Sequence[str]
+) -> tuple[pl.DataFrame, dict[str, list[tuple[str | None, dt.date]]]]:
+    """`(sid, cik_vendor, first_bar, last_bar)` for every vendor CIK of an event-type sid (type
+    in `event_types` on the securities row or on any attrs row), and the sid's names with the
+    date each was seen."""
+    types = sorted(set(event_types))
+    ev = set(securities.filter(pl.col("type").is_in(types))["sid"].to_list()) | set(
+        attrs.filter(pl.col("type").is_in(types))["sid"].to_list()
+    )
+    sec = securities.filter(pl.col("sid").is_in(sorted(ev)) & pl.col("first_bar").is_not_null())
+    end = securities["last_bar"].max()
+    live = pl.col("last_bar") >= pl.lit(end) - pl.duration(days=LIVE_SLACK_DAYS)
+    life = sec.select(
+        "sid",
+        "first_bar",
+        "last_bar",
+        live_ticker=pl.when(live).then(pl.col("last_ticker")).otherwise(pl.lit(None)),
+    )
+    pairs = (
+        pl.concat(
+            [
+                sec.select("sid", pl.col("cik").alias("cik_vendor")),
+                attrs.filter(pl.col("sid").is_in(sorted(ev))).select(
+                    "sid", pl.col("cik").alias("cik_vendor")
+                ),
+            ]
+        )  # fmt: skip
+        .drop_nulls()
+        .unique()
+        .join(life, on="sid")
+        .sort("sid", "cik_vendor")
+    )
+    names: dict[str, list[tuple[str | None, dt.date]]] = defaultdict(list)
+    for sid, name, d in (
+        attrs.filter(pl.col("sid").is_in(sorted(ev)))
+        .select("sid", "name", "as_of")
+        .sort("sid", "as_of")
+        .iter_rows()
+    ):
+        names[sid].append((name, d))
+    for sid, name, d in sec.select("sid", "name", "last_bar").iter_rows():
+        names[sid].append((name, d))
+    return pairs, dict(names)
+
+
+def load_cik_inputs(paths: DataPaths) -> CikInputs | None:
+    """SEC names + filing activity from `edgar/` (None when EDGAR data is not ingested yet:
+    the vendor CIKs are then kept unchecked)."""
+    from trdl.data.cikcheck import sec_names
+
+    cp = paths.edgar / "companies.parquet"
+    if not cp.is_file() or not any((paths.edgar / "filings").glob("year=*/data.parquet")):
+        return None
+    from trdl.edgar.filing_events import load_filings
+
+    comp = pl.read_parquet(cp, columns=["cik", "name", "former_names", "tickers_current"])
+    names = sec_names(comp)
+    tickers = {k: list(v) for k, v in comp.select("cik", "tickers_current").iter_rows() if v}
+    act = (
+        load_filings(paths)
+        .select("cik", "filing_date")
+        .unique()
+        .sort("cik", "filing_date")
+        .collect()
+    )
+    activity = {
+        k: g["filing_date"].to_list() for (k,), g in act.group_by("cik", maintain_order=True)
+    }
+    return CikInputs(names, activity, tickers)
+
+
+def check_ciks(
+    securities: pl.DataFrame,
+    attrs: pl.DataFrame,
+    inputs: CikInputs,
+    event_types: Sequence[str] = CIK_EVENT_TYPES,
+) -> pl.DataFrame:
+    """D-076 verdict per `(sid, cik_vendor)` of event-type sids (`cikcheck.validate_sid_ciks`;
+    schema `cikcheck.CIK_CHECK_SCHEMA`). Other types (ETFs, warrants, preferreds…) are not
+    checked: their vendor CIK is the issuer/trust's and they carry no EDGAR events."""
+    from trdl.data.cikcheck import validate_sid_ciks
+
+    pairs, names = _cik_pairs(securities, attrs, event_types)
+    return validate_sid_ciks(pairs, names, inputs.names, inputs.activity, inputs.tickers)
+
+
+def apply_cik_check(
+    securities: pl.DataFrame, attrs: pl.DataFrame, decisions: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Replace `cik` in `securities` / `security_attrs` by the validated CIK of its
+    `(sid, cik_vendor)` decision (rows without a decision keep the vendor CIK). Returns
+    `(securities, security_attrs, audit)`; `audit` (`CIK_AUDIT_SCHEMA`) keeps every checked row's
+    vendor CIK so `refresh_identity_ciks` can re-run from vendor values (idempotent). Sids are
+    never renamed: a `CIK:<cik>:<ticker>` sid keeps the vendor CIK in its name."""
+    d = decisions.select(
+        "sid", pl.col("cik_vendor").alias("cik"), pl.col("cik").alias("_new"), "check", "basis"
+    )
+
+    def fix(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+        j = df.with_row_index("_r").join(d, on=["sid", "cik"], how="left").sort("_r")
+        out = j.with_columns(
+            pl.when(pl.col("check").is_not_null()).then(pl.col("_new")).otherwise(pl.col("cik"))
+            .alias("cik")
+        ).select(df.columns)  # fmt: skip
+        return out, j.filter(pl.col("check").is_not_null()).select(
+            pl.col("sid"), pl.col("cik").alias("cik_vendor"), pl.col("_new").alias("cik"),
+            "check", "basis", *(["as_of"] if "as_of" in df.columns else []),
+        )  # fmt: skip
+
+    sec, a1 = fix(securities)
+    att, a2 = fix(attrs)
+    audit = pl.concat([
+        a1.with_columns(table=pl.lit("securities"), as_of=pl.lit(None, dtype=pl.Date())),
+        a2.with_columns(table=pl.lit("security_attrs")),
+    ], how="diagonal")  # fmt: skip
+    audit = audit.select([pl.col(c).cast(t) for c, t in CIK_AUDIT_SCHEMA.items()]).sort(
+        "table", "sid", "as_of", nulls_last=False
+    )
+    return sec, att, audit
+
+
+def restore_vendor_ciks(
+    securities: pl.DataFrame, attrs: pl.DataFrame, audit: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Undo `apply_cik_check` with its audit (vendor CIK back on every audited row)."""
+    s = audit.filter(pl.col("table") == "securities").select("sid", pl.col("cik_vendor"))
+    a = audit.filter(pl.col("table") == "security_attrs").select("sid", "as_of", "cik_vendor")
+    sec = (
+        securities.join(s, on="sid", how="left", maintain_order="left")
+        .with_columns(
+            pl.when(pl.col("sid").is_in(s["sid"].implode()))
+            .then(pl.col("cik_vendor"))
+            .otherwise(pl.col("cik"))
+            .alias("cik")
+        )  # fmt: skip
+        .select(securities.columns)
+    )
+    keys = a.select("sid", "as_of").with_columns(_hit=pl.lit(True))
+    att = (
+        attrs.join(a, on=["sid", "as_of"], how="left", maintain_order="left")
+        .join(keys, on=["sid", "as_of"], how="left", maintain_order="left")
+        .with_columns(
+            pl.when(pl.col("_hit").fill_null(False))
+            .then(pl.col("cik_vendor"))
+            .otherwise(pl.col("cik"))
+            .alias("cik")
+        )  # fmt: skip
+        .select(attrs.columns)
+    )
+    return sec, att
+
+
+def cik_check_report(decisions: pl.DataFrame, successors: pl.DataFrame) -> dict[str, Any]:
+    changed = decisions.filter(pl.col("cik").ne_missing(pl.col("cik_vendor")))
+    return {
+        "pairs": decisions.height,
+        "by_check": dict(sorted(decisions.group_by("check").len().rows())),
+        "sids_checked": decisions["sid"].n_unique(),
+        "sids_cik_changed": changed["sid"].n_unique(),
+        "sids_cik_nulled": changed.filter(pl.col("cik").is_null())["sid"].n_unique(),
+        "rename_links": successors.height,
+        "rename_links_unambiguous": successors.filter(~pl.col("ambiguous")).height,
+    }
+
+
+def cik_audit_path(paths: DataPaths) -> Path:
+    return paths.identity("cik_check")
+
+
+def refresh_identity_ciks(
+    settings: Settings, event_types: Sequence[str] = CIK_EVENT_TYPES
+) -> dict[str, Any]:
+    """D-076 post-pass on the built identity tables (no re-resolution from the raw reference
+    data, so sids and ticker_map are unchanged): restore vendor CIKs from the previous audit,
+    re-check them against SEC names + filing activity, rewrite `securities.cik` /
+    `security_attrs.cik`, recompute `successors` (D-032/D-050 rules unchanged, now on validated
+    CIKs) and write `identity/cik_check.parquet`. Idempotent (byte-identical outputs)."""
+    paths = DataPaths.from_settings(settings)
+    inputs = load_cik_inputs(paths)
+    if inputs is None:
+        raise FileNotFoundError("edgar/companies.parquet or edgar/filings missing")
+    sec = pl.read_parquet(paths.identity("securities"))
+    attrs = pl.read_parquet(paths.identity("security_attrs"))
+    ap = cik_audit_path(paths)
+    if ap.is_file():
+        sec, attrs = restore_vendor_ciks(sec, attrs, pl.read_parquet(ap))
+    decisions = check_ciks(sec, attrs, inputs, event_types)
+    sec, attrs, audit = apply_cik_check(sec, attrs, decisions)
+    sessions = pl.read_parquet(paths.calendar, columns=["session"])["session"].to_list()
+    ev_path = paths.reference("ticker_events")
+    events = pl.read_parquet(ev_path) if ev_path.is_file() else None
+    ref_splits = pl.read_parquet(
+        paths.reference("splits"), columns=["ticker", "execution_date", "ratio"]
+    )
+    tm = pl.read_parquet(paths.identity("ticker_map"))
+    succ = _successors(sec, tm, events, sessions, _Prices(stream_closes(paths), ref_splits))
+    rep = cik_check_report(decisions, succ)
+    updates: dict[str, str | None] = {}
+    for name, df in (
+        ("securities", sec), ("security_attrs", attrs), ("successors", succ), ("cik_check", audit)
+    ):  # fmt: skip
+        p = paths.identity(name)
+        data = parquet_bytes(df)
+        if not (p.is_file() and p.read_bytes() == data):
+            atomic_write_bytes(p, data, settings)
+        updates[p.relative_to(paths.parquet).as_posix()] = sha256_bytes(data)
+    rp = report_path(paths)
+    if rp.is_file():
+        doc = json.loads(rp.read_text())
+        doc["cik_check"] = rep
+        doc["rename_links"] = succ.height
+        doc["rename_links_unambiguous"] = succ.filter(~pl.col("ambiguous")).height
+        doc["rename_links_same_ticker_figi_change"] = succ.filter(pl.col("same_ticker")).height
+        doc["rename_links_by_basis"] = dict(sorted(succ.group_by("basis").len().rows()))
+        b = (json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n").encode()
+        if rp.read_bytes() != b:
+            atomic_write_bytes(rp, b, settings)
+    update_manifest(paths, settings, updates, builder="identity_cik_check", build_info=rep)
+    return rep
+
+
 @dataclass
 class IdentityResult:
     rows: dict[str, int]
@@ -1869,6 +2116,23 @@ def build_identity(settings: Settings) -> IdentityResult:
     )
     res = resolve(bp, snaps, events, stream_closes(paths), ref_splits)
     del bp, snaps
+    tables_extra: dict[str, pl.DataFrame] = {}
+    inputs = load_cik_inputs(paths)
+    if inputs is not None:  # D-076: validated CIKs (vendor kept in identity/cik_check)
+        decisions = check_ciks(res.securities, res.security_attrs, inputs)
+        sec, attrs, audit = apply_cik_check(res.securities, res.security_attrs, decisions)
+        succ = _successors(
+            sec, res.ticker_map, events, sessions, _Prices(stream_closes(paths), ref_splits)
+        )
+        res.securities, res.security_attrs, res.successors = sec, attrs, succ
+        res.report["cik_check"] = cik_check_report(decisions, succ)
+        for k in ("rename_links", "rename_links_unambiguous"):
+            res.report[k] = res.report["cik_check"][k]
+        res.report["rename_links_same_ticker_figi_change"] = succ.filter(
+            pl.col("same_ticker")
+        ).height
+        res.report["rename_links_by_basis"] = dict(sorted(succ.group_by("basis").len().rows()))
+        tables_extra["cik_check"] = audit
     year_files = sorted(paths.bars_raw.glob("year=*/data.parquet"))
     validation = validate_ticker_map(res.ticker_map, [pl.scan_parquet(f) for f in year_files])
     splits = map_actions(
@@ -1885,6 +2149,7 @@ def build_identity(settings: Settings) -> IdentityResult:
         "sid_merges": res.sid_merges,
         "splits_sid": splits,
         "dividends_sid": divs,
+        **tables_extra,
     }
     report = {
         **res.report,
