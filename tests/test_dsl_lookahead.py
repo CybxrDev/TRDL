@@ -44,7 +44,7 @@ from trdl.dsl.compile import ADJ
 from trdl.dsl.indicators.events import InMemoryEventProvider
 from trdl.dsl.strategy import CompiledStrategy, load_rule
 from trdl.edgar.provider import FUNDAMENTAL_KINDS, fundamental_spec, xbrl_dated
-from trdl.edgar.xbrl import lookup_values, pit_values
+from trdl.edgar.xbrl import lookup_values, pit_parts, pit_values
 from trdl.engine.bars import adjust
 from trdl.engine.engine import SimInputs
 from trdl.strategies.panel import PanelContext
@@ -311,6 +311,11 @@ class _WithFundamentals:
         """`pit_values` of the known facts, folded once per provider (speed)."""
         return pit_values(self.facts)
 
+    @cached_property
+    def parts(self) -> pl.DataFrame:
+        """`pit_parts` of the known facts (D-079: per-share facts dated per filing)."""
+        return pit_parts(self.facts)
+
     def flags(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.Series:
         return self.inner.flags(kind, args, keys)
 
@@ -326,8 +331,8 @@ class _WithFundamentals:
         """Value + fact date (`edgar.provider.xbrl_dated`), ref_sid = sid."""
         key, basis = fundamental_spec(kind, args)
         cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
-        out = xbrl_dated(self.pit, keys, cik_of, key, basis,
-                         int(args.get("years_ago", 0)))  # fmt: skip
+        out = xbrl_dated(self.pit, keys, cik_of, key, basis, int(args.get("years_ago", 0)),
+                         parts=self.parts)  # fmt: skip
         return out.with_columns(pl.when(pl.col("value").is_not_null()).then(keys["sid"])
                                 .alias("ref_sid"))  # fmt: skip
 

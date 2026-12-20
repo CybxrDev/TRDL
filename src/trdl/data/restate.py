@@ -97,13 +97,16 @@ def restate(
     mode: Mode = "mul",
     *,
     notes: Counter[str] | None = None,
+    count_by: str | None = None,
 ) -> pl.Series:
     """Restate `values` (`sid, session, ref_date, value`; optional `ref_sid`; extra columns
     ignored) into each row's `session` units. `splits`: `sid, ex_date, ratio` (the applied
     table); `suspects`: `sid, session` (D-044 candidates) or None. Returns a Float64 Series
     named `value`, aligned with `values`. Null value/session/ref_date → null (not counted);
     nulls for a reason are added to `notes` (`restate_suspect_null`, `restate_unlinked_null`,
-    `restate_future_ref_null` for a fact dated after its session)."""
+    `restate_future_ref_null` for a fact dated after its session). `count_by`: a column of
+    `values` grouping several rows into one counted item (the parts of one summed value,
+    D-079): a reason then counts the distinct groups with that reason, not rows."""
     if mode not in ("mul", "div"):
         raise ValueError(f"mode must be 'mul' or 'div', got {mode!r}")
     succ = dict(successors or {})
@@ -116,6 +119,7 @@ def restate(
         pl.col("ref_date").cast(pl.Date),
         pl.col("value").cast(pl.Float64),
         (pl.col("ref_sid") if has_ref_sid else pl.col("sid")).cast(pl.Utf8).alias("ref_sid"),
+        (pl.col(count_by) if count_by else pl.int_range(0, n, dtype=pl.Int64)).alias("_grp"),
     )
     if n == 0:
         return pl.Series("value", [], dtype=pl.Float64)
@@ -169,7 +173,7 @@ def restate(
     )
     sign = 1.0 if mode == "mul" else -1.0
     out = (
-        base.select("_i", "value")
+        base.select("_i", "_grp", "value")
         .join(per_row, on="_i", how="left")
         .join(flags, on="_i", how="left")
         .sort("_i")
@@ -182,10 +186,10 @@ def restate(
     )
     if notes is not None:
         counts = out.select(
-            pl.col("_sus").fill_null(False).sum().alias(NOTE_SUSPECT),
-            pl.col("_unl").fill_null(False).sum().alias(NOTE_UNLINKED),
-            pl.col("_fut").fill_null(False).sum().alias(NOTE_FUTURE_REF),
-        ).row(0, named=True)
+            pl.col("_grp").filter(pl.col(f).fill_null(False)).n_unique().alias(name)
+            for f, name in (("_sus", NOTE_SUSPECT), ("_unl", NOTE_UNLINKED),
+                            ("_fut", NOTE_FUTURE_REF))
+        ).row(0, named=True)  # fmt: skip
         for k, v in counts.items():
             if v:
                 notes[k] += int(v)

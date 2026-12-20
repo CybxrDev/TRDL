@@ -443,6 +443,19 @@ class NullEventProvider:
         raise EventDataUnavailable(f"{kind}() needs SEC EDGAR data (milestone M4)")
 
 
+def _own_parts(parts: pl.Series, own: pl.Series) -> pl.Series:
+    """`parts` (list of `value, ref_date, ref_sid` structs) with `ref_sid` = the row's sid."""
+    df = pl.DataFrame({"parts": parts, "_own": own}).with_row_index("_i")
+    x = df.filter(pl.col("parts").is_not_null()).explode("parts").unnest("parts")
+    packed = x.group_by("_i", maintain_order=True).agg(
+        pl.struct("value", "ref_date", pl.col("_own").alias("ref_sid")).alias("parts")
+    )
+    return (
+        df.select("_i").join(packed, on="_i", how="left", maintain_order="left")
+        .get_column("parts").cast(parts.dtype)
+    )  # fmt: skip
+
+
 class InMemoryEventProvider:
     """Events held in a DataFrame; used by tests and to pin down the semantics.
 
@@ -464,7 +477,9 @@ class InMemoryEventProvider:
     available_session, value, period_end`), mapped through `ciks` like SIC (None ⇒ cik =
     sid). It serves the fundamental `values` kinds and `values_dated` (`shares_outstanding`,
     `eps`) with the same reader as `EdgarEventProvider` (`edgar.provider.xbrl_dated`);
-    `ref_sid` is the key's own sid.
+    `ref_sid` is the key's own sid. `xbrl_facts` (`xbrl_facts.parquet`-shaped rows) gives
+    per-share values their summed facts with each fact's filing session (`xbrl.pit_parts`,
+    D-079); without it a per-share value is one fact dated at its `xbrl` row.
     """
 
     def __init__(
@@ -477,8 +492,10 @@ class InMemoryEventProvider:
         sic_now: pl.DataFrame | None = None,
         ciks: pl.DataFrame | None = None,
         xbrl: pl.DataFrame | None = None,
+        xbrl_facts: pl.DataFrame | None = None,
     ) -> None:
         self._xbrl = xbrl
+        self._facts = xbrl_facts
         self._core = EventCalendar(sessions)
         self._events = self._core.place(events.with_columns(pl.col("sid").cast(pl.String)))
         self._mapped = mapped
@@ -500,7 +517,8 @@ class InMemoryEventProvider:
         _kinds: tuple[str, ...] | None = ("shares_outstanding", "eps"),
     ) -> pl.DataFrame:  # fmt: skip
         """`value, ref_date, ref_sid, ref_tol_days` per key (see `edgar.provider.xbrl_dated`)."""
-        from trdl.edgar.provider import _years_ago, fundamental_spec, xbrl_dated
+        from trdl.edgar.provider import _per_share, _years_ago, fundamental_spec, xbrl_dated
+        from trdl.edgar.xbrl import pit_parts
 
         if _kinds is not None and kind not in _kinds:
             raise ValueError(f"unknown dated kind {kind!r}; expected one of {_kinds}")
@@ -508,11 +526,13 @@ class InMemoryEventProvider:
             raise EventDataUnavailable(f"{kind}() needs XBRL values")
         key, basis = fundamental_spec(kind, args)
         cik_of = self._cik_rows(keys).filter(pl.col("cik").is_not_null())
-        out = xbrl_dated(self._xbrl, keys, cik_of, key, basis, _years_ago(kind, args))
+        parts = pit_parts(self._facts) if self._facts is not None and _per_share(key) else None
+        out = xbrl_dated(self._xbrl, keys, cik_of, key, basis, _years_ago(kind, args), parts=parts)
+        own = keys.get_column("sid").cast(pl.String)
         return out.with_columns(
-            pl.when(pl.col("value").is_not_null()).then(keys.get_column("sid").cast(pl.String))
-            .alias("ref_sid")
-        )  # fmt: skip
+            pl.when(pl.col("value").is_not_null()).then(own).alias("ref_sid"),
+            _own_parts(out.get_column("parts"), own),
+        )
 
     def _cik_rows(self, keys: pl.DataFrame) -> pl.DataFrame:
         """`_row, cik` per key row (null when unmapped): `ciks` intervals, else cik = sid."""

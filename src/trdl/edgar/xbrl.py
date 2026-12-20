@@ -45,6 +45,9 @@ M7 additions (M7 spec §10; P-M7-8):
   facts (never derived by subtraction); `ttm` = FY value at a fiscal-year end, else the sum of
   4 contiguous direct quarters (ignores share-count changes within the year). Stored raw
   (unrestated, split restatement happens at read time, M7 §8) with `period_end`.
+  `pit_parts` (read side, from `xbrl_facts`) lists the facts summed into each per-share value
+  with the session of the filing each came from, so a TTM summed over filings on both sides
+  of a split is restated quarter by quarter (D-079).
 - The M4 (`LEGACY_KEYS`) and M7 keys are folded by `pit_values` in two independent passes, so
   every M4 row of `xbrl_values` (including its informational `accn`) is unchanged.
 
@@ -428,20 +431,56 @@ def quarters_and_years(
     return q, fy
 
 
-def _ttm_at(e: dt.date, q: Mapping[dt.date, tuple[dt.date, float]], fy: Mapping[dt.date, float]):
+def _ttm_chain(
+    e: dt.date, q: Mapping[dt.date, tuple[dt.date, float]], fy: Mapping[dt.date, float]
+) -> list[dt.date] | None:
+    """Quarter ends whose sum is the TTM ending at `e` (newest first), `[]` when `e` is a
+    fiscal-year end (the FY value is used), None when the chain is incomplete."""
     if e in fy:
-        return fy[e]
-    total, end = 0.0, e
+        return []
+    out: list[dt.date] = []
+    end = e
     for _ in range(4):
         if end not in q:
             return None
-        s, v = q[end]
-        total += v
+        out.append(end)
+        s, _v = q[end]
         prev = _near(q.keys(), s - dt.timedelta(days=1), CHAIN_TOL_DAYS)
         if prev is None and _ < 3:
             return None
         end = prev  # type: ignore[assignment]
+    return out
+
+
+def _ttm_at(e: dt.date, q: Mapping[dt.date, tuple[dt.date, float]], fy: Mapping[dt.date, float]):
+    chain = _ttm_chain(e, q, fy)
+    if chain is None:
+        return None
+    if not chain:
+        return fy[e]
+    total = 0.0
+    for end in chain:
+        total += q[end][1]
     return total
+
+
+def _basis_end(
+    q: Mapping[dt.date, Any], fy: Mapping[dt.date, Any], basis: str, k: int
+) -> tuple[dt.date | None, dt.date | None]:
+    """(period end used for `basis`/`years_ago = k`, anchor = latest end of the basis)."""
+    latest_q = max(q) if q else None
+    latest_fy = max(fy) if fy else None
+    if basis == "q":
+        ends, anchor = q.keys(), latest_q
+    elif basis == "fy":
+        ends, anchor = fy.keys(), latest_fy
+    else:
+        ends = set(q) | set(fy)
+        anchor = max((d for d in (latest_q, latest_fy) if d is not None), default=None)
+    if anchor is None:
+        return None, None
+    e = anchor if k == 0 else _near(ends, _years_back(anchor, k), AGO_TOL_DAYS)
+    return e, anchor
 
 
 def flow_values(periods: Mapping[Period, float], derive: bool = True) -> Valued:
@@ -449,21 +488,55 @@ def flow_values(periods: Mapping[Period, float], derive: bool = True) -> Valued:
     (`derive=False`: per-share rules, direct quarters only)."""
     q, fy = quarters_and_years(periods, derive)
     out: Valued = {}
-    latest_q = max(q) if q else None
-    latest_fy = max(fy) if fy else None
-    latest = max((d for d in (latest_q, latest_fy) if d is not None), default=None)
     for k in YEARS_AGO:
-        for basis, ends, anchor in (("q", q.keys(), latest_q), ("fy", fy.keys(), latest_fy),
-                                    ("ttm", set(q) | set(fy), latest)):  # fmt: skip
-            if anchor is None:
-                out[(basis, k)] = (None, None)
-                continue
-            e = anchor if k == 0 else _near(ends, _years_back(anchor, k), AGO_TOL_DAYS)
+        for basis in ("q", "fy", "ttm"):
+            e, anchor = _basis_end(q, fy, basis, k)
             if e is None:
                 out[(basis, k)] = (None, anchor)
                 continue
             v = q[e][1] if basis == "q" else fy[e] if basis == "fy" else _ttm_at(e, q, fy)
             out[(basis, k)] = (v, anchor)
+    return out
+
+
+Parts = dict[tuple[str, int], tuple[tuple[float, dt.date], ...] | None]
+
+
+def per_share_parts(periods: Mapping[Period, float], src: Mapping[Period, dt.date]) -> Parts:
+    """`{(basis, years_ago): ((value, source_session), …) | None}` of one per-share concept:
+    the facts whose sum is `flow_values(periods, derive=False)[(basis, years_ago)]` (same
+    order, so the sum is bit-identical), each with the `available_session` of the filing that
+    supplied it (`src`). `q`/`fy` and a fiscal-year `ttm` have one part; a quarter-sum `ttm`
+    has four, possibly from different filings (D-079)."""
+    q: dict[dt.date, tuple[dt.date, float]] = {}
+    fy: dict[dt.date, float] = {}
+    qs: dict[dt.date, dt.date] = {}
+    fys: dict[dt.date, dt.date] = {}
+    for (s, e), v in periods.items():  # mirrors `quarters_and_years(derive=False)`
+        if s is None:
+            continue
+        n = (e - s).days + 1
+        if Q_DAYS[0] <= n <= Q_DAYS[1]:
+            q[e], qs[e] = (s, v), src[(s, e)]
+        elif FY_DAYS[0] <= n <= FY_DAYS[1]:
+            fy[e], fys[e] = v, src[(s, e)]
+    out: Parts = {}
+    for k in YEARS_AGO:
+        for basis in ("q", "fy", "ttm"):
+            e, _anchor = _basis_end(q, fy, basis, k)
+            if e is None:
+                out[(basis, k)] = None
+            elif basis == "q":
+                out[(basis, k)] = ((q[e][1], qs[e]),)
+            elif basis == "fy":
+                out[(basis, k)] = ((fy[e], fys[e]),)
+            else:
+                chain = _ttm_chain(e, q, fy)
+                out[(basis, k)] = (
+                    None if chain is None
+                    else ((fy[e], fys[e]),) if not chain
+                    else tuple((q[x][1], qs[x]) for x in chain)
+                )  # fmt: skip
     return out
 
 
@@ -541,6 +614,52 @@ def _pit_pass(facts: pl.DataFrame, derived: Mapping[str, tuple[str, str]]) -> pl
                                     ("accn", accn)):  # fmt: skip
                         cols[name].append(x)
     return pl.DataFrame(cols, schema=VALUES_SCHEMA)
+
+
+PARTS_SCHEMA: dict[str, pl.DataType] = {
+    "cik": pl.String(), "key": pl.String(), "basis": pl.String(), "years_ago": pl.Int8(),
+    "available_session": pl.Date(), "part_values": pl.List(pl.Float64()),
+    "part_sessions": pl.List(pl.Date()),
+}  # fmt: skip
+
+
+def pit_parts(facts: pl.DataFrame) -> pl.DataFrame:
+    """Per-share (`kind == "per_share"`) companion of `pit_values` (D-079):
+    for every (cik, key, basis, years_ago) a row at each `available_session` where the
+    supplying facts of the as-of value change, `part_values` / `part_sessions` = the facts
+    summed into the value (`per_share_parts`) and the session of the filing each came from
+    (null lists when the value is null). Same replay order as `pit_values`, so at every t the
+    parts sum to the `xbrl_values` value. Built from `xbrl_facts` rows (`attach_availability`
+    output); only facts with `available_session ≤` a row's session enter it."""
+    cols: dict[str, list[Any]] = {k: [] for k in PARTS_SCHEMA}
+    keys = sorted(k for k, c in BY_KEY.items() if c.kind == "per_share")
+    f = (
+        facts.filter(pl.col("key").is_in(keys))
+        .select("cik", "available_session", "key", "start", "end", "value")
+        .sort("cik", "available_session", maintain_order=True)
+    )
+    for cik, by_cik in itertools.groupby(f.iter_rows(), key=lambda r: r[0]):
+        state: dict[str, dict[Period, float]] = {}
+        src: dict[str, dict[Period, dt.date]] = {}
+        last: dict[tuple[str, str, int], Any] = {}
+        for sess, day in itertools.groupby(by_cik, key=lambda r: r[1]):
+            touched: set[str] = set()
+            for _, _, key, s, e, v in day:
+                state.setdefault(key, {})[(s, e)] = v
+                src.setdefault(key, {})[(s, e)] = sess
+                touched.add(key)
+            for key in sorted(touched):
+                for (basis, k), parts in sorted(per_share_parts(state[key], src[key]).items()):
+                    if last.get((key, basis, k), ()) == parts:
+                        continue
+                    last[(key, basis, k)] = parts
+                    pv = None if parts is None else [x for x, _ in parts]
+                    ps = None if parts is None else [d for _, d in parts]
+                    for name, x in (("cik", cik), ("key", key), ("basis", basis),
+                                    ("years_ago", k), ("available_session", sess),
+                                    ("part_values", pv), ("part_sessions", ps)):  # fmt: skip
+                        cols[name].append(x)
+    return pl.DataFrame(cols, schema=PARTS_SCHEMA)
 
 
 # ---- 4. reader (provider side) ----------------------------------------------------------------
@@ -666,6 +785,8 @@ __all__ = [
     "instant_values",
     "lookup_values",
     "parse_member",
+    "per_share_parts",
+    "pit_parts",
     "pit_values",
     "quarters_and_years",
     "read_companyfacts",

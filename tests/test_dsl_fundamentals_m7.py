@@ -361,7 +361,8 @@ def test_edgar_values_dated_matches_in_memory_and_ref_sid(tmp_path: Path) -> Non
     p = EdgarEventProvider(e, CAL)
     keys = pl.DataFrame({"sid": ["A", "B", "R2", "A"], "session": [CAL[5], CAL[5], CAL[5], CAL[1]]})
     mem = prov()
-    for kind, args in (("shares_outstanding", {}), ("eps", {"basis": "q", "years_ago": 1})):
+    # eps (per-share, D-079) needs xbrl_facts: compared in test_m5_edgar_matches_in_memory
+    for kind, args in (("shares_outstanding", {}),):
         got = p.values_dated(kind, args, keys)
         want = mem.values_dated(kind, args, keys)
         assert got.head(2).equals(want.head(2)), kind

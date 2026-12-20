@@ -456,34 +456,60 @@ _DATED = {"eps": "div"}  # dated kinds → restate mode; `shares_outstanding(adj
 
 def _restate_tol(part: pl.DataFrame, ctx: PanelContext, mode: str,
                  notes: Counter[str] | None) -> pl.Series:  # fmt: skip
-    """`restate` of `part` (`sid, session, value, ref_date, ref_sid, ref_tol_days`). A row
+    """`restate` of `part` (`sid, session, value, ref_date, ref_sid, ref_tol_days, _r`). A row
     whose fact date is only known within ±`ref_tol_days` is restated at both ends of that
     window; if the two differ (a split inside it) the value is null (`NOTE_AGO_AMBIGUOUS`).
-    Suspects are checked over the wider interval (from the window's start)."""
+    Suspects are checked over the wider interval (from the window's start). Null reasons
+    count distinct `_r` (the parts of one summed value are one item). The successor map of
+    the provider (D-032, `successors` attribute) links a `ref_sid` to the row's sid (D-079)."""
     splits, suspects = ctx.splits, ctx.suspects
     assert splits is not None
+    succ = getattr(ctx.event_provider, "successors", None)
+    kw: dict[str, Any] = {"mode": mode, "successors": succ, "count_by": "_r"}
     tol = pl.duration(days=pl.col("ref_tol_days").fill_null(0))
     if part.select((pl.col("ref_tol_days").fill_null(0) == 0).all()).item():
-        return restate(part, splits, suspects, mode=mode, notes=notes)  # type: ignore[arg-type]
+        return restate(part, splits, suspects, notes=notes, **kw)
     lo = part.with_columns((pl.col("ref_date") - tol).alias("ref_date"))
     hi = part.with_columns((pl.col("ref_date") + tol).alias("ref_date"))
-    v_lo = restate(lo, splits, suspects, mode=mode, notes=notes)  # type: ignore[arg-type]
-    v_hi = restate(hi, splits, suspects, mode=mode)  # type: ignore[arg-type]
-    j = pl.DataFrame({"lo": v_lo, "hi": v_hi})
+    v_lo = restate(lo, splits, suspects, notes=notes, **kw)
+    v_hi = restate(hi, splits, suspects, **kw)
+    j = pl.DataFrame({"lo": v_lo, "hi": v_hi, "_r": part["_r"]})
     same = (pl.col("lo") - pl.col("hi")).abs() <= 1e-12 * pl.col("lo").abs()
     amb = pl.col("lo").is_not_null() & pl.col("hi").is_not_null() & ~same
     if notes is not None:
-        n = int(j.select(amb.sum()).item())
+        n = int(j.select(pl.col("_r").filter(amb).n_unique()).item())
         if n:
             notes[NOTE_AGO_AMBIGUOUS] += n
     return j.select(pl.when(pl.col("hi").is_not_null() & ~amb).then("lo").alias("value"))["value"]
 
 
+def _explode_parts(df: pl.DataFrame) -> pl.DataFrame:
+    """One row per summed part (D-079): a row whose `parts` list is set (a
+    per-share value summed from facts of several filings) becomes one row per part with that
+    part's `value, ref_date, ref_sid`; other rows stay one row. Keyed by `_r`."""
+    cols = ["_r", "sid", "session", "value", "ref_date", "ref_sid", "ref_tol_days"]
+    if "parts" not in df.columns:
+        return df.select(cols)
+    has = pl.col("parts").is_not_null()
+    single = df.filter(~has).select(cols)
+    multi = (
+        df.filter(has)
+        .select("_r", "sid", "session", "ref_tol_days", pl.col("ref_sid").alias("_rs"), "parts")
+        .explode("parts")
+        .unnest("parts")
+        .with_columns(pl.coalesce("ref_sid", "_rs").alias("ref_sid"))  # unset → the row's
+        .select(cols)
+    )
+    return pl.concat([single, multi.cast(single.schema)])  # type: ignore[arg-type]
+
+
 def _restated(frame: pl.DataFrame, dated: pl.DataFrame, ctx: PanelContext, mode: str,
               notes: Counter[str]) -> pl.Series:  # fmt: skip
     """`dated` (provider `values_dated`, aligned with `frame`) in each row's session units.
-    Null-reason counts come from the own-session rows only (warm-up rows belong to the
-    previous chunk), so chunk counts add up without overlap."""
+    A value with `parts` (facts from several filings, D-079) is the sum of its parts, each
+    restated from its own filing; null if any part is. Null-reason counts come from the
+    own-session rows only (warm-up rows belong to the previous chunk), so chunk counts add
+    up without overlap."""
     if ctx.splits is None:
         raise ValueError(
             "split-adjusted values need PanelContext.splits (engine.prepare_panel fills it)"
@@ -493,21 +519,29 @@ def _restated(frame: pl.DataFrame, dated: pl.DataFrame, ctx: PanelContext, mode:
         raise ValueError(f"values_dated must return {sorted(need)} for {frame.height} rows")
     if "ref_tol_days" not in dated.columns:
         dated = dated.with_columns(pl.lit(0, pl.Int32).alias("ref_tol_days"))
+    extra = [pl.col("parts")] if "parts" in dated.columns else []
     df = pl.concat(
         [frame.select("sid", "session"),
          dated.select(pl.col("value").cast(pl.Float64), pl.col("ref_date").cast(pl.Date),
-                      pl.col("ref_sid").cast(pl.Utf8), pl.col("ref_tol_days"))],
+                      pl.col("ref_sid").cast(pl.Utf8), pl.col("ref_tol_days"), *extra)],
         how="horizontal",
     ).with_row_index("_r")  # fmt: skip
+    long = _explode_parts(df)
     own = pl.col("session") >= ctx.first_signal_session
     parts = []
     for mask, sink in ((own, notes), (~own, None)):
-        part = df.filter(mask)
+        part = long.filter(mask)
         if part.height:
             parts.append(part.select("_r").with_columns(_restate_tol(part, ctx, mode, sink)))
     if not parts:
         return pl.Series("value", [], dtype=pl.Float64)
-    return pl.concat(parts).sort("_r").get_column("value")
+    summed = (
+        pl.concat(parts)
+        .group_by("_r")
+        .agg(pl.when(pl.col("value").null_count() == 0).then(pl.col("value").sum()).alias("v"))
+    )
+    out = df.select("_r").join(summed, on="_r", how="left", maintain_order="left")
+    return out.get_column("v").rename("value")
 
 
 class _Builder:
