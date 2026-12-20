@@ -16,6 +16,10 @@ Invariants:
   (per-trade P&L summed by leg — the two legs sum to the book's `net_pnl` — and the per-session
   leg value as a fraction of equity), average gross/net exposure, total borrow paid and
   `min_cash` (negative cash is allowed there, P-M7-3). Absent for single-sided runs.
+- hedged runs (M7 §4.2): a `hedge` block with the hedge's P&L, costs, borrow and dividends,
+  and the hedged book (trial result) beside the unhedged attribution (equity − cumulative
+  hedge P&L), labelled "attribution, not a separate run". `final_cash − initial_cash` is then
+  `Σ net_pnl + hedge pnl_usd` (hedge trades are not in the trade list).
 """
 
 from __future__ import annotations
@@ -100,6 +104,50 @@ def long_short_metrics(state: SimState) -> dict[str, Any]:
         "borrow_fees_usd": math.fsum(t.borrow_fee_cash for t in shorts),
         "min_cash": state.portfolio.min_cash,
         "side_conflict": state.counters.get("side_conflict", 0),
+    }
+
+
+HEDGE_EVENTS = ("hedge_no_bar", "hedge_capped", "hedge_cash_limited", "hedge_not_shortable",
+                "hedge_instrument_excluded")  # fmt: skip
+ATTRIBUTION_LABEL = "attribution, not a separate run"
+
+
+def hedge_metrics(state: SimState, init: float) -> dict[str, Any]:
+    """M7 §4.2 report block of a hedged run: the hedged book (the trial's result) next to the
+    unhedged attribution `equity − hedge_pnl_cum` (hedge P&L incl. its costs, borrow and
+    dividends), labelled "attribution, not a separate run"."""
+    pf = state.portfolio
+    rows = state.equity
+    eq = [r.equity for r in rows]
+    un = [r.equity - (r.hedge_pnl_cum or 0.0) for r in rows]
+
+    def block(series: list[float], final: float) -> dict[str, Any]:
+        rets = em.daily_returns(series, init) if series else []
+        mdd, _ = em.drawdown(series, init) if series else (None, 0)
+        years = len(series) / em.ANN if series else 0.0
+        cagr = (
+            (final / init) ** (1.0 / years) - 1.0 if init > 0 and years > 0 and final > 0 else None
+        )
+        return {
+            "final_equity": final,
+            "total_return": _f(final / init - 1.0) if init > 0 else None,
+            "cagr": _f(cagr),
+            "max_drawdown": _f(mdd),
+            "sharpe_daily_ann": _f(em.sharpe(rets)) if rets else None,
+        }
+
+    ev = Counter(e.event for e in state.events)
+    fills = pf.hedge_fills
+    return {
+        "n_fills": len(fills),
+        "pnl_usd": pf.hedge_cash,
+        "costs_usd": math.fsum(f.cost for f in fills),
+        "borrow_usd": pf.hedge_borrow,
+        "dividends_usd": pf.hedge_dividends,
+        "beta_default": state.counters.get("hedge_beta_default", 0),
+        "events": {k: ev.get(k, 0) for k in HEDGE_EVENTS},
+        "hedged": {"label": "trial result", **block(eq, pf.cash)},
+        "unhedged_attribution": {"label": ATTRIBUTION_LABEL, **block(un, pf.cash - pf.hedge_cash)},
     }
 
 
@@ -242,5 +290,10 @@ def compute_metrics(
         **short_block,
         **(
             {"long_short": long_short_metrics(state)} if state.portfolio.allow_negative_cash else {}
+        ),
+        **(
+            {"hedge": hedge_metrics(state, init)}
+            if any(r.hedge_value is not None for r in rows)
+            else {}
         ),
     }

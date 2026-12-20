@@ -1,10 +1,10 @@
 """The compiler emits the M7 specs and the protocol v3 extension columns (M7 spec §1.3,
 §2.2, §3, §4.2, §5.1, §6.1, §7.1): `entry_short` → `c_s/e_s/score_s`, `weight by` → `weight`,
 `max_per_sector` → `grp`, `hedge` → `beta_h`, and the `PortfolioSpec` / `SizingSpec` /
-`HedgeSpec` / `VolTargetSpec` fields. Engine features not yet built (long_short long-short,
-vol_target vol-target, hedge beta-hedge) are refused at compile time; the panel-level tests lift
-that
-guard with `monkeypatch` to test the compiled output. Synthetic data only."""
+`HedgeSpec` / `VolTargetSpec` fields. The engine-pending guard is empty since long-short and
+vol-target and beta-hedge
+landed (the `no_guard` fixture is kept as a no-op safety); compiled long_short, vol_target
+and hedge rules run end to end in the engine tests. Synthetic data only."""
 
 from __future__ import annotations
 
@@ -167,15 +167,15 @@ def test_m2_specs_unchanged() -> None:
 # ----------------------------------------------------------------------- guards
 
 
-@pytest.mark.parametrize(
-    ("src", "feature"), [(LS, "long-short"), (VOL, "vol-target"), (HEDGE, "beta-hedge")]
-)
-def test_pending_engine_features_are_refused(src: str, feature: str) -> None:
-    with pytest.raises(CompileError, match=feature):
-        load_rule(src)
+def test_pending_guard_is_empty_and_still_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Landed: nothing is pending; the guard itself still works."""
+    assert C.ENGINE_PENDING == {}
+    monkeypatch.setattr(C, "ENGINE_PENDING", {"hedge": "M7-XX"})
+    with pytest.raises(CompileError, match="M7-XX"):
+        load_rule(HEDGE)
 
 
-@pytest.mark.parametrize("src", [WEIGHT, SECTOR, CLOSE])
+@pytest.mark.parametrize("src", [WEIGHT, SECTOR, CLOSE, LS, VOL, HEDGE])
 def test_engine_supported_features_compile(src: str) -> None:
     load_rule(src)
 
@@ -392,3 +392,51 @@ def test_compiled_weight_reweight_next_close_end_to_end(settings: Settings) -> N
     assert results_hash(again) == results_hash(yearly)
     for e in events(yearly, "entry"):
         assert "venue=close" in e.detail
+
+
+LS_E2E = """name: m718_e2e
+direction: long_short
+universe:
+  where: close > 5
+entry:
+  when: return(10) > 0
+  rank: return(10) desc top 2
+entry_short:
+  when: return(10) < 0
+  rank: return(10) asc top 4
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: 2
+  max_short_positions: 4
+  rebalance: weekly
+"""
+
+
+def test_compiled_long_short_end_to_end(settings: Settings) -> None:
+    """A DSL long_short rule compiles and runs both legs in one book (no guard)."""
+    strat = load_rule(LS_E2E)
+    pf = strat.portfolio_spec()
+    assert (pf.direction, pf.max_short_positions, pf.top_n_short, pf.max_gross) == (
+        "long_short", 4, 4, pytest.approx(2.0)
+    )  # fmt: skip
+    assert strat.sizing_spec().fraction is None  # per leg: 1/2 long, 1/4 short
+    m = random_mkt(LA_SESS, seed=9)
+    yearly, single = one_chunk(settings, m, strat)
+    assert results_hash(yearly) == results_hash(single)
+    longs = [t for t in yearly.trades if t.side == "long"]
+    shorts = [t for t in yearly.trades if t.side == "short"]
+    assert longs and shorts
+    assert not {(t.sid, t.entry_session) for t in longs} & {
+        (t.sid, t.entry_session) for t in shorts
+    }
+    # equal weight per leg: 1/2 of equity long, 1/4 short (at the signal close)
+    first = min(t.signal_session for t in yearly.trades)
+    eq0 = next(r.equity for r in yearly.equity if r.session == first)
+    day1 = [t for t in yearly.trades if t.signal_session == first]
+    assert {t.side for t in day1} == {"long", "short"}
+    for t in day1:
+        frac = 1 / 2 if t.side == "long" else 1 / 4
+        assert abs(t.shares_entry * t.entry_fill) == pytest.approx(frac * eq0, rel=0.05)
+    assert any(r.short_value and r.long_value for r in yearly.equity)

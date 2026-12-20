@@ -703,7 +703,10 @@ class _Builder:
             x = self.build(bound["x"], sset)
             kids.append(x)
             ex = conv.to(x, RAW, x.dim) if x.dim in SPACED else x.expr
-            expr = spec.impl(ex, mask.expr, by)  # type: ignore[misc]
+            consts = {a.name: _const(bound[a.name]) for a in spec.args if a.kind == "const"}
+            if any(c is None for c in consts.values()):  # `winsorize(x, p)` (L4)
+                raise CompileError(f"{e.name}(): constant argument expected")
+            expr = spec.impl(ex, mask.expr, by, **consts)  # type: ignore[misc]
             dim = x.dim if spec.result == "=x" else spec.result
         else:
             expr = spec.impl(mask.expr, by)  # type: ignore[misc]
@@ -1376,7 +1379,9 @@ def compile_rule(rule: A.Rule, report: CheckReport) -> CompiledPlan:
     elif size.kind == "fixed":
         spec_sizing = SizingSpec("fixed", fraction=amount)
     elif size.kind == "equal":
-        spec_sizing = SizingSpec("equal", fraction=1.0 / max_positions)
+        # long_short: per-leg 1/max_positions | 1/max_short_positions, resolved by the engine
+        two = spec_portfolio.direction == "long_short"
+        spec_sizing = SizingSpec("equal", fraction=None if two else 1.0 / max_positions)
     elif size.kind == "risk":
         spec_sizing = SizingSpec("risk", risk=amount)
     else:
@@ -1462,13 +1467,9 @@ def _select_leg(
 
 
 #: Engine features the compiler still refuses: a rule using one fails at compile time
-#: instead of running one-sided, unscaled or unhedged. Each engine feature deletes its entry
-#: when it lands (long-short long/short legs, vol-target vol targeting, beta-hedge beta hedge).
-ENGINE_PENDING: dict[str, str] = {
-    "long_short": "long-short",
-    "vol_target": "vol-target",
-    "hedge": "beta-hedge",
-}
+#: instead of running one-sided, unscaled or unhedged. Empty since long-short (long/short legs),
+#: vol-target (vol targeting) and beta-hedge (beta hedge) landed; kept for future engine features.
+ENGINE_PENDING: dict[str, str] = {}
 
 _VOL_WINDOW = 63  # VolTargetSpec default (`vol_target: x` without `using N`)
 

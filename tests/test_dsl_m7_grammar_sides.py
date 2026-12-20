@@ -10,7 +10,7 @@ import pytest
 from trdl.dsl import ast as A
 from trdl.dsl.canonical import canonical_body, canonical_full, desugar, fmt, rule_body_hash
 from trdl.dsl.check import check_source
-from trdl.dsl.compile import CompileError, compile_rule
+from trdl.dsl.compile import compile_rule
 from trdl.dsl.errors import render
 from trdl.dsl.parser import parse, parse_partial
 
@@ -357,10 +357,9 @@ def test_render_e311_missing_entry_short_has_hint() -> None:
 # ----------------------------------------------------------------------------- compile guard
 
 
-def test_compile_refuses_long_short_until_m7_18() -> None:
+def test_compile_accepts_long_short_since_m7_18() -> None:
     src = ls()
-    with pytest.raises(CompileError, match="long-short"):
-        compile_rule(parse(src), check_source(src))
+    compile_rule(parse(src), check_source(src))
 
 
 @pytest.mark.parametrize(

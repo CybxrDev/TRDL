@@ -272,6 +272,46 @@ class ResizeRecord:
     reason: str
 
 
+@dataclass
+class HedgePosition:
+    """M7 §4.2: the engine-internal hedge (`is_hedge`), one position in the hedge instrument
+    held outside `Portfolio.positions` (never a candidate, never counted in `max_positions` or
+    the `max_gross` entry check; included in reported gross/net, margin, borrow). `shares` is
+    signed (< 0 short) in the current raw basis."""
+
+    sid: str
+    ticker: str
+    shares: float
+    last_close: float
+    last_bar_session: dt.date
+    last_mdv20_usd: float | None = None
+    last_adv_sh_raw: float | None = None
+    borrow_rate: float = 0.0  # annual, instrument's tier at the last order's signal (shorts)
+    is_hedge: bool = True
+
+    @property
+    def value(self) -> float:
+        return self.shares * self.last_close
+
+
+@dataclass(frozen=True)
+class HedgeFill:
+    """One row of `hedge_trades.csv` (M7 §4.2): a filled hedge order. `shares` is the signed
+    change (> 0 buy), `position` the hedge shares after the fill, `cost` the $ cost
+    (|shares|·|fill − price| + commission/fees), `cash_flow` the signed cash of the fill."""
+
+    session: dt.date
+    sid: str
+    ticker: str
+    shares: float
+    price: float
+    fill: float
+    cost: float
+    cash_flow: float
+    position: float
+    reason: str
+
+
 @dataclass(frozen=True)
 class PortfolioEvent:
     """One row of `events.csv`."""
@@ -301,6 +341,11 @@ class EquityRow:
     net_value: float | None = None
     long_value: float | None = None  # long_short books only (leg attribution, not in the CSV)
     short_value: float | None = None  # Σ |value| of the short leg (long_short books only)
+    vol_scale: float | None = None  # M7 §6: scale in force after the close (vol_target only)
+    realised_vol: float | None = None  # M7 §6: annualised σ of unit-gross returns ≤ session
+    hedge_value: float | None = None  # M7 §4.2: signed hedge value at the close (hedged runs)
+    hedge_pnl_cum: float | None = None  # hedge cash flows (trades, costs, borrow, dividends)
+    # + hedge value: equity − this = the unhedged attribution
 
 
 @dataclass
@@ -316,6 +361,11 @@ class Portfolio:
     resizes: list[ResizeRecord] = field(default_factory=list, init=False)
     allow_negative_cash: bool = field(default=False, init=False)  # long_short (P-M7-3)
     min_cash: float = field(init=False)  # lowest cash after any booking (long_short report)
+    hedge: HedgePosition | None = field(default=None, init=False)  # M7 §4.2 overlay
+    hedge_cash: float = field(default=0.0, init=False)  # Σ signed hedge cash flows
+    hedge_fills: list[HedgeFill] = field(default_factory=list, init=False)
+    hedge_borrow: float = field(default=0.0, init=False)  # Σ borrow paid on the hedge
+    hedge_dividends: float = field(default=0.0, init=False)  # Σ dividends (paid < 0)
     _next_trade_id: int = field(default=1, init=False)
 
     def __post_init__(self) -> None:
@@ -550,29 +600,45 @@ class Portfolio:
             pos.borrow_cash += fee
             self._debit_short(session, pos, fee, f"borrow {s}")
             total += fee
+        h = self.hedge
+        if h is not None and h.shares < 0 and h.borrow_rate > 0:
+            fee = -h.shares * h.last_close * h.borrow_rate / 252.0 * multiplier
+            self.hedge_borrow += fee
+            self._hedge_flow(session, -fee, f"borrow hedge {h.sid}")
+            total += fee
         return total
 
-    def short_value(self) -> float:
-        """Σ |shares|·last_close over open shorts (margin rule, M2 §9.4)."""
-        return math.fsum(
+    def short_value(self, *, hedge: bool = True) -> float:
+        """Σ |shares|·last_close over open shorts (margin rule, M2 §9.4), incl. a short hedge
+        (M7 §4.2) unless `hedge=False`."""
+        out = math.fsum(
             -self.positions[s].shares * self.positions[s].last_close
             for s in self.held_sids()
             if self.positions[s].is_short
         )
+        if hedge and self.hedge is not None and self.hedge.shares < 0:
+            out += -self.hedge.value
+        return out
 
     def positions_value(self) -> float:
-        return sum(
-            self.positions[s].shares * self.positions[s].last_close for s in self.held_sids()
-        )
+        """Σ shares·last_close of the positions, plus the signed hedge value (if any)."""
+        v = sum(self.positions[s].shares * self.positions[s].last_close for s in self.held_sids())
+        if self.hedge is not None:
+            v += self.hedge.value
+        return v
 
     def equity(self) -> float:
         return self.cash + self.positions_value()
 
     def gross_value(self) -> float:
-        """Σ |shares·last_close| in the same order as `positions_value` (equal for longs)."""
-        return sum(
+        """Σ |shares·last_close| in the same order as `positions_value` (equal for longs),
+        plus |hedge value| (M7 §4.2: the hedge counts in reported gross)."""
+        g = sum(
             abs(self.positions[s].shares * self.positions[s].last_close) for s in self.held_sids()
         )
+        if self.hedge is not None:
+            g += abs(self.hedge.value)
+        return g
 
     def mark_equity(self, session: dt.date) -> EquityRow:
         pv = self.positions_value()
@@ -586,7 +652,143 @@ class Portfolio:
             p.shares * p.last_close for _, p in sorted(self.positions.items()) if not p.is_short
         )
         return EquityRow(row.session, row.cash, pv, row.equity, row.n_positions, row.gross_value,
-                         pv, lv, self.short_value())  # fmt: skip
+                         pv, lv, self.short_value(hedge=False))  # fmt: skip
+
+    # --- hedge overlay (M7 §4.2) -------------------------------------------------------------
+
+    def _hedge_flow(self, session: dt.date, amount: float, what: str) -> None:
+        """Signed hedge cash flow (credit > 0). Debits may take cash below zero (mandatory,
+        like a short cover; event `negative_cash` once per crossing unless long_short)."""
+        self.hedge_cash += amount
+        if amount >= 0:
+            self.cash += amount
+            return
+        was = self.cash
+        self.cash += amount
+        if self.allow_negative_cash:
+            self.min_cash = min(self.min_cash, self.cash)
+        elif self.cash < 0 <= was:
+            h = self.hedge
+            self.events.append(
+                PortfolioEvent(
+                    session,
+                    h.sid if h else "",
+                    h.ticker if h else "",
+                    "negative_cash",
+                    f"{what}: cash={self.cash!r}",
+                )
+            )
+
+    def trade_hedge(
+        self,
+        sid: str,
+        ticker: str,
+        delta_shares: float,
+        *,
+        price_raw: float,
+        fill: float,
+        commission: float,
+        session: dt.date,
+        reason: str,
+        borrow_rate: float = 0.0,
+        mdv20_usd: float | None = None,
+        adv_sh_raw: float | None = None,
+    ) -> HedgeFill:
+        """Fill a hedge order of `delta_shares` (signed, > 0 buy) at `fill`: opens, changes,
+        flips or closes the hedge position. Cash: `−delta·fill − commission`. A resulting short
+        takes `borrow_rate` (the instrument's tier at the order's signal). Orders are whole
+        shares; a full close passes `−shares` (fractional after a split)."""
+        if isinstance(delta_shares, bool) or not (math.isfinite(delta_shares) and delta_shares):
+            raise ValueError(f"hedge order must be a non-zero number, got {delta_shares!r}")
+        if not (math.isfinite(fill) and fill > 0 and math.isfinite(price_raw) and price_raw > 0):
+            raise ValueError(f"hedge order prices must be > 0, got {price_raw!r}/{fill!r}")
+        h = self.hedge
+        if h is not None and h.sid != sid:
+            raise ValueError(f"hedge held in {h.sid!r}, order for {sid!r}")
+        flow = -delta_shares * fill - commission
+        if h is None:
+            h = HedgePosition(sid, ticker, 0.0, price_raw, session)
+            self.hedge = h
+        new = h.shares + delta_shares
+        h.ticker = ticker
+        if mdv20_usd is not None:
+            h.last_mdv20_usd = mdv20_usd
+        if adv_sh_raw is not None:
+            h.last_adv_sh_raw = adv_sh_raw
+        h.shares = 0.0 if abs(new) < 1e-9 else float(new)
+        if h.shares < 0:
+            h.borrow_rate = borrow_rate
+        self._hedge_flow(session, flow, f"hedge {sid}")
+        cost = abs(delta_shares) * abs(fill - price_raw) + commission
+        rec = HedgeFill(session, sid, ticker, delta_shares, price_raw, fill, cost, flow, h.shares,
+                        reason)  # fmt: skip
+        self.hedge_fills.append(rec)
+        self.events.append(PortfolioEvent(
+            session, sid, ticker, "hedge_fill",
+            f"reason={reason} shares={delta_shares!r} price={price_raw!r} fill={fill!r} "
+            f"cost={cost!r} position={h.shares!r}",
+        ))  # fmt: skip
+        if h.shares == 0.0:
+            self.hedge = None
+        return rec
+
+    def hedge_split(self, ratio: float, session: dt.date) -> None:
+        h = self.hedge
+        if h is None:
+            return
+        if not ratio > 0:
+            raise ValueError(f"split ratio must be > 0, got {ratio!r}")
+        h.shares *= ratio
+        h.last_close /= ratio
+        if h.last_adv_sh_raw is not None:
+            h.last_adv_sh_raw *= ratio
+        self.events.append(
+            PortfolioEvent(session, h.sid, h.ticker, "split", f"ratio={ratio!r} hedge")
+        )
+
+    def hedge_dividend(self, cash_per_share: float, session: dt.date) -> float:
+        """Ex-date dividend on the hedge: a long hedge receives, a short hedge pays."""
+        h = self.hedge
+        if h is None:
+            return 0.0
+        if not cash_per_share >= 0:
+            raise ValueError(f"dividend must be >= 0, got {cash_per_share!r}")
+        amount = h.shares * cash_per_share
+        self.hedge_dividends += amount
+        self._hedge_flow(session, amount, f"dividend hedge {h.sid}")
+        self.events.append(
+            PortfolioEvent(
+                session,
+                h.sid,
+                h.ticker,
+                "dividend",
+                f"per_share={cash_per_share!r} amount={amount!r} hedge",
+            )
+        )
+        return amount
+
+    def hedge_mark(
+        self,
+        session: dt.date,
+        close_raw: float,
+        *,
+        ticker: str | None = None,
+        mdv20_usd: float | None = None,
+        adv_sh_raw: float | None = None,
+    ) -> None:
+        h = self.hedge
+        if h is None:
+            return
+        if not close_raw > 0:
+            raise ValueError(f"close_raw must be > 0, got {close_raw!r}")
+        h.last_close = close_raw
+        h.last_bar_session = session
+        if ticker is not None:
+            h.ticker = ticker
+        if mdv20_usd is not None:
+            h.last_mdv20_usd = mdv20_usd
+        if adv_sh_raw is not None:
+            h.last_adv_sh_raw = adv_sh_raw
 
     def rename(self, old_sid: str, new_sid: str, session: dt.date, detail: str) -> Position:
         """D-032: continue the position of `old_sid` under its successor `new_sid` (a rename,

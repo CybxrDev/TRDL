@@ -130,7 +130,7 @@ from trdl.config import EngineConfig, Settings
 from trdl.data.identity import SUCCESSOR_MAX_GAP, securities_asof
 from trdl.data.paths import DataPaths, atomic_write_bytes, utc_stamp
 from trdl.data.store import Chunk, Store
-from trdl.engine import costs, execution, fills, targets
+from trdl.engine import costs, execution, fills, overlay, targets
 from trdl.engine.bars import FEATURE_COLUMNS
 from trdl.engine.delist_window import DelistClasses
 from trdl.engine.metrics import compute_metrics
@@ -138,6 +138,7 @@ from trdl.engine.minute_fills import Fallback, open_fill, resolve_exit, stop_ext
 from trdl.engine.minute_mode import MinuteMode
 from trdl.engine.portfolio import (
     EquityRow,
+    HedgeFill,
     Portfolio,
     PortfolioEvent,
     ResizeRecord,
@@ -169,9 +170,11 @@ from trdl.strategies.panel import (
     PANEL_COLUMNS,
     SPLITS_SCHEMA,
     SUSPECTS_SCHEMA,
+    HedgeSpec,
     LegacyPanelAdapter,
     PanelContext,
     PanelStrategy,
+    VolTargetSpec,
     panel_schema,
     quiet_rows,
     required_extensions,
@@ -420,6 +423,9 @@ class SimState:
     exit_reasons: dict[str, str] = field(default_factory=dict)  # pending non-time exits
     last_session: dt.date | None = None
     finished: bool = False
+    vol: overlay.VolScaler | None = None  # M7 §6: unit-gross return deque (vol_target)
+    vol_scale: float = 1.0  # scale decided at the last rebalance (M7 §6.2)
+    hedge_order: overlay.HedgeOrder | None = None  # M7 §4.2: pending hedge order
 
     @property
     def trades(self) -> list[TradeRecord]:
@@ -566,6 +572,8 @@ class Plan:
     hold_rank_short: int | None = None
     fraction_short: float | None = None  # equal/fixed fraction of the short leg (capped)
     raw_fraction_short: float | None = None
+    vol_target: VolTargetSpec | None = None  # M7 §6 portfolio volatility targeting
+    hedge: HedgeSpec | None = None  # M7 §4 beta-hedge overlay
 
     @property
     def has_shorts(self) -> bool:
@@ -595,6 +603,27 @@ class Plan:
             ]
         side = "short" if self.short else "long"
         return targets.leg_budgets(side, self.max_gross)[1 if self.short else 0]
+
+    def vol_cap_ratio(self) -> float:
+        """M7 §6.2 cap of the vol scale: `max_gross / base_gross`. `base_gross` = the unscaled
+        leg-budget sum: Σ leg budgets for `weight` sizing, Σ `fraction·slots` per leg for
+        equal/fixed (equal: 1 per leg). `max_gross=None` resolves as in `targets.leg_budgets`."""
+        legs = (self.leg(False), self.leg(True)) if self.long_short else (self,)
+        cap = math.fsum(lg.leg_budget() for lg in legs)
+        if self.size_kind == "weight":
+            base = cap
+        else:
+            base = math.fsum(min(lg.raw_fraction or 0.0, self.max_position) * lg.max_positions
+                             for lg in legs)  # fmt: skip
+        return cap / base if base > 0 else 1.0
+
+    def scaled(self, s: float) -> Plan:
+        """Leg view with the equal/fixed fraction scaled by the vol scale `s` (capped by
+        `max_position`); identity at s = 1 or for `weight` sizing (scaled via the budget)."""
+        if s == 1.0 or self.raw_fraction is None:
+            return self
+        raw = s * self.raw_fraction
+        return dataclasses.replace(self, raw_fraction=raw, fraction=min(raw, self.max_position))
 
     @property
     def tracks_resizes(self) -> bool:
@@ -709,6 +738,8 @@ class Plan:
             if frac_s is None or not long_short
             else min(frac_s, pf.max_position),
             raw_fraction_short=frac_s if long_short else None,
+            vol_target=pf.vol_target,
+            hedge=pf.hedge,
         )
 
 
@@ -760,7 +791,8 @@ def prepare_panel(
 
     Rows kept: `c | e | x` — or, when the plan has a stateful exit, every row (held sids need
     their row on every session) together with the strategy's `_st_*` state-input columns,
-    obtained from `prepare_with_state` when the strategy has it."""
+    obtained from `prepare_with_state` when the strategy has it. A hedged
+    rule (M7 §4.2) also keeps every row with a non-null `beta_h` (β of held sids)."""
     if not inputs.sessions:
         return {}, Counter()
     frame = inputs.strategy_frame()
@@ -790,12 +822,15 @@ def prepare_panel(
         vc = own.get_column("u_excl").drop_nulls().value_counts()
         excluded = Counter({str(k): int(v) for k, v in vc.iter_rows()})
     legs = [c for c in want if c in LEG_COLUMNS]
+    beta = [c for c in want if c == "beta_h"]  # M7 §4.2: β of every row (held sids too)
     if not stateful:
         keep = pl.col("c") | pl.col("e") | pl.col("x")
         if legs:
             keep = keep | pl.col("c_s") | pl.col("e_s")
+        if beta:
+            keep = keep | pl.col("beta_h").is_not_null()
         own = own.filter(keep)
-    ext = [c for c in want if c in SIGNAL_EXTENSIONS] + legs
+    ext = [c for c in want if c in SIGNAL_EXTENSIONS] + legs + beta
     rows = own.select(*SIGNAL_COLUMNS, *ext, *st_cols)
     parts = {
         k[0]: v for k, v in rows.partition_by("session", as_dict=True, maintain_order=True).items()
@@ -996,6 +1031,10 @@ def simulate(
     pstrat = engine_strategy(strategy)
     plan = Plan.of(pstrat)
     pf.allow_negative_cash = plan.long_short  # P-M7-3
+    vt = plan.vol_target
+    if vt is not None and state.vol is None:
+        assert vt.min_obs is not None
+        state.vol = overlay.VolScaler(vt.window, vt.min_obs)
     sig_parts, excluded = prepare_panel(pstrat, inputs, plan)
     state.exclusions.update(excluded)
     prev = state.last_session or (inputs.warmup[-1] if inputs.warmup else None)
@@ -1072,6 +1111,12 @@ def simulate(
                     pf.apply_split(sid, value, d)
                 else:
                     pf.apply_dividend(sid, value, d)
+        if pf.hedge is not None:  # M7 §4.2: the hedge's splits and dividends
+            for kind, value in sorted(acts_d.get(pf.hedge.sid, ()), key=lambda e: e[0] != "split"):
+                if kind == "split":
+                    pf.hedge_split(value, d)
+                else:
+                    pf.hedge_dividend(value, d)
 
         # M5 §6.3 candidate-day loading: one minute read for the sids that need it on d
         mins: dict[str, pl.DataFrame] = {}
@@ -1124,6 +1169,8 @@ def simulate(
             for pe in pending:
                 _fill_entry(state, pe, rows.get(pe.sid), acts_d.get(pe.sid, ()), d, i, plan,
                             cfg, minute, mins.get(pe.sid))  # fmt: skip
+            if state.hedge_order is not None:
+                _fill_hedge(state, day, acts_d, d, "open", cfg)
 
         # 4. stop / target (incl. positions entered at today's open)
         for sid in pf.held_sids():
@@ -1172,6 +1219,8 @@ def simulate(
         # 4b. close fills (M7 §7): exits, then entries, of the `next_close` legs. Positions
         # entered here had no intrabar exposure on d (step 4 ran before).
         entered_at_close = _close_fills(state, rows, acts_d, d, i, plan, cfg)
+        if plan.schedule.entry == "close" and state.hedge_order is not None:
+            _fill_hedge(state, day, acts_d, d, "close", cfg)
 
         # 5. missing bars: delisting / stale (§10), deferred for a pending rename (D-032)
         for sid in pf.held_sids():
@@ -1201,10 +1250,28 @@ def simulate(
                 )
                 if sid not in entered_at_close:  # the high of d preceded a close entry
                     pf.raise_trail(sid, float(r["high"]), float(r["low"]))
-        if plan.has_shorts:
+        if pf.hedge is not None:
+            hr = _rows(day, [pf.hedge.sid]).get(pf.hedge.sid)
+            if hr is not None:
+                pf.hedge_mark(d, float(hr["close"]), ticker=hr["ticker"],
+                              mdv20_usd=_num(hr["mdv20_usd"]), adv_sh_raw=_adv_raw(hr))  # fmt: skip
+        if plan.has_shorts or pf.hedge is not None:
             pf.accrue_borrow(d, getattr(cfg, "cost_multiplier", 1.0))
         state.equity.append(pf.mark_equity(d))
-        margin = plan.has_shorts and _margin_call(state, d, cfg)
+        if plan.hedge is not None:  # equity.csv: hedge value and cumulative hedge P&L
+            hv = 0.0 if pf.hedge is None else pf.hedge.value
+            state.equity[-1] = dataclasses.replace(
+                state.equity[-1], hedge_value=hv, hedge_pnl_cum=pf.hedge_cash + hv
+            )
+        if state.vol is not None and len(state.equity) > 1:  # u_d = PnL_d / G_{d−1}
+            prev_row = state.equity[-2]
+            g_prev = prev_row.gross_value
+            if g_prev is not None and prev_row.hedge_value is not None:  # D-075: stock legs
+                g_prev -= abs(prev_row.hedge_value)
+                if g_prev <= 1e-9 * max(1.0, abs(prev_row.hedge_value)):  # hedge only
+                    g_prev = 0.0
+            state.vol.update(state.equity[-1].equity - prev_row.equity, g_prev)
+        margin = (plan.has_shorts or pf.hedge is not None) and _margin_call(state, d, cfg)
         for sid in pf.held_sids():
             pos = pf.positions[sid]
             if (
@@ -1219,6 +1286,10 @@ def simulate(
             del state.exit_reasons[sid]  # closed otherwise (stop, delisting, …)
         if day.height and not margin and is_rebalance_session(prev, d, plan.rebalance):
             sig_d = sig_parts.get(d)
+            if plan.hedge is not None:
+                sig_d = _exclude_hedge_instrument(state, plan.hedge, sig_d, day, d)
+            if state.vol is not None:
+                _vol_decide(state, plan, d)
             if plan.long_short:
                 _long_short(state, inputs, sig_d, day, d, plan)
             elif plan.rebalance == "daily":
@@ -1226,10 +1297,206 @@ def simulate(
             else:
                 state.counters["rebalance_sessions"] += 1
                 _rebalance(state, inputs, sig_d, day, d, plan)
+        if plan.hedge is not None and not margin:
+            _hedge_decide(state, plan, plan.hedge, sig_parts.get(d), day, d)
+        if state.vol is not None:  # equity.csv: scale in force after the close of d, σ_d
+            state.equity[-1] = dataclasses.replace(
+                state.equity[-1], vol_scale=state.vol_scale,
+                realised_vol=state.vol.realised_vol(),
+            )  # fmt: skip
         prev = d
     if finalize:
         finish(state)
     return state
+
+
+def _vol_decide(state: SimState, plan: Plan, d: dt.date) -> None:
+    """M7 §6.2 at the close of rebalance session d: `state.vol_scale` from the unit-gross
+    returns through d (nothing later); warm-up → 1.0 (event + counter `vol_scale_warmup`)."""
+    assert state.vol is not None and plan.vol_target is not None
+    s, sigma = state.vol.scale(plan.vol_target.target, plan.vol_cap_ratio())
+    state.vol_scale = s
+    if sigma is None:
+        state.counters["vol_scale_warmup"] += 1
+        _engine_event(state.portfolio, d, "", "", "vol_scale_warmup",
+                      f"valid_sessions={len(state.vol.returns)} "
+                      f"min_obs={state.vol.min_obs}")  # fmt: skip
+    else:
+        _engine_event(
+            state.portfolio,
+            d,
+            "",
+            "",
+            "vol_scale",
+            f"scale={s!r} realised_vol={sigma!r} target={plan.vol_target.target!r}",
+        )
+
+
+def _hedge_sid(state: SimState, spec: HedgeSpec, day: pl.DataFrame) -> str | None:
+    """The hedge instrument's sid on d: the held hedge's sid, else the sid printing under the
+    PIT ticker `spec.ticker` on d (first by sid if several; None if none prints)."""
+    if state.portfolio.hedge is not None:
+        return state.portfolio.hedge.sid
+    hit = day.filter(pl.col("ticker") == spec.ticker)["sid"].sort()
+    return hit[0] if hit.len() else None
+
+
+def _exclude_hedge_instrument(
+    state: SimState, spec: HedgeSpec, sig_d: pl.DataFrame | None, day: pl.DataFrame, d: dt.date
+) -> pl.DataFrame | None:
+    """M7 §4.2: the hedge sid is never one of the strategy's own candidates (event + counter
+    `hedge_instrument_excluded` when it was one at d)."""
+    hs = _hedge_sid(state, spec, day)
+    if sig_d is None or hs is None:
+        return sig_d
+    cols = [c for c in ("c", "e", "c_s", "e_s") if c in sig_d.columns]
+    me = pl.col("sid") == hs
+    if sig_d.filter(me & pl.any_horizontal(cols)).height:
+        _engine_event(state.portfolio, d, hs, spec.ticker, "hedge_instrument_excluded", "")
+        state.counters["hedge_instrument_excluded"] += 1
+    return sig_d.with_columns(pl.when(me).then(False).otherwise(pl.col(c)).alias(c) for c in cols)
+
+
+def _hedge_decide(
+    state: SimState,
+    plan: Plan,
+    spec: HedgeSpec,
+    sig_d: pl.DataFrame | None,
+    day: pl.DataFrame,
+    d: dt.date,
+) -> None:
+    """M7 §4.2 at the close of d (after exits and new entries were decided): target
+    `H* = −Σ sign·|value|·β` over open positions not exiting (value at the close of d) and
+    the entries pending for d+1 (target notional); β = panel `beta_h` at d (bars ≤ d), null →
+    1.0 (`hedge_beta_default`), or the constant ratio. D-075: continuing positions count at
+    their value after a pending resize (the vol-scaled stock legs). If `|H* − H| > band·equity` an order
+    for the difference (whole shares at the instrument's close of d) replaces any unfilled
+    one; otherwise the pending order is dropped (the decision at d supersedes it)."""
+    pf = state.portfolio
+    hs = _hedge_sid(state, spec, day)
+    h = pf.hedge
+    hr = _rows(day, [hs]).get(hs) if hs is not None else None
+    close = float(hr["close"]) if hr is not None else (h.last_close if h is not None else None)
+    if hs is None or close is None:
+        _engine_event(pf, d, hs or "", spec.ticker, "hedge_no_bar", "no instrument bar to size")
+        state.counters["hedge_no_bar"] += 1
+        return
+    betas: dict[str, Any] = {}
+    if spec.ratio == "beta" and sig_d is not None:
+        betas = dict(sig_d.select("sid", "beta_h").iter_rows())
+    lines: list[overlay.Exposure] = []
+    resized = {pr.sid: pr.shares for pr in state.pending_resizes}
+    for sid in pf.held_sids():
+        pos = pf.positions[sid]
+        if pos.exit_signal_session is not None:
+            continue
+        b = _num(betas.get(sid)) if spec.ratio == "beta" else float(spec.ratio)
+        # D-075: value after the pending resize (re-weighting / vol scale of the stock legs)
+        value = abs(pos.shares * pos.last_close) + resized.get(sid, 0) * pos.last_close
+        lines.append(overlay.Exposure(sid, pos.is_short, value, b))
+    for pe in state.pending:
+        b = _num(betas.get(pe.sid)) if spec.ratio == "beta" else float(spec.ratio)
+        lines.append(overlay.Exposure(pe.sid, pe.short or plan.short, pe.target_notional, b))
+    target, n_default = overlay.hedge_target(lines)
+    if n_default:
+        state.counters["hedge_beta_default"] += n_default
+    cur = h.value if h is not None else 0.0
+    eq = pf.equity()
+    n = overlay.hedge_order_shares(target, cur, eq, spec.band, close)
+    state.hedge_order = None
+    if n == 0:
+        return
+    ticker = hr["ticker"] if hr is not None else spec.ticker
+    mdv = _num(hr["mdv20_usd"]) if hr is not None else (h.last_mdv20_usd if h else None)
+    adv = _adv_raw(hr) if hr is not None else (h.last_adv_sh_raw if h else None)
+    rate = 0.0
+    if (h.shares if h is not None else 0.0) + n < 0:
+        got, why = shortable(close, mdv, pf.cfg)
+        if got is None:
+            _engine_event(pf, d, hs, ticker, "hedge_not_shortable", why)
+            state.counters["hedge_not_shortable"] += 1
+            return
+        rate = got
+    state.hedge_order = overlay.HedgeOrder(hs, ticker, n, d, mdv, adv, rate)
+    state.counters["hedge_orders"] += 1
+    _engine_event(pf, d, hs, ticker, "hedge_order",
+                  f"target={target!r} current={cur!r} equity={eq!r} shares={n:+d} "
+                  f"close={close!r}")  # fmt: skip
+
+
+def _fill_hedge(
+    state: SimState,
+    day: pl.DataFrame,
+    acts_d: Mapping[str, Sequence[tuple[str, float]]],
+    d: dt.date,
+    venue: execution.Venue,
+    cfg: EngineConfig,
+) -> None:
+    """M7 §4.2: fill the pending hedge order at the rule's entry fill point on d (after the
+    strategy's own fills). No instrument bar → stays pending (`hedge_no_bar`). Shares are
+    converted by a split effective on d. The participation cap applies (`hedge_capped`, the
+    rest is dropped: the next close re-sizes); a long hedge increase in a single-sided book is
+    cash-capped (`hedge_cash_limited`). A `margin_call` order covers the whole hedge,
+    uncapped. Costs: the instrument's own tier cost and commission at `venue`."""
+    pf = state.portfolio
+    o = state.hedge_order
+    assert o is not None
+    r = _rows(day, [o.sid]).get(o.sid)
+    if r is None:
+        _engine_event(pf, d, o.sid, o.ticker, "hedge_no_bar", f"signal={o.signal_session}")
+        state.counters["hedge_no_bar"] += 1
+        return
+    state.hedge_order = None
+    h = pf.hedge
+    cur = h.shares if h is not None else 0.0
+    ratio = math.prod(v for k, v in acts_d.get(o.sid, ()) if k == "split")
+    adv = None if o.adv_sh_raw is None else o.adv_sh_raw * ratio
+    ref = float(r["close"] if venue == "close" else r["open"])
+    n: float
+    if o.reason == "margin_call":
+        if h is None or cur >= 0:
+            return
+        n = -cur
+    else:
+        n = int(o.shares * ratio)
+        part = cfg.close_participation if venue == "close" else cfg.max_participation
+        if adv is not None and math.isfinite(adv) and adv > 0:
+            cap = max(1, math.floor(part * adv))
+            if abs(n) > cap:
+                _engine_event(pf, d, o.sid, r["ticker"], "hedge_capped",
+                              f"wanted={n} cap={cap} adv_sh_raw={adv!r}")  # fmt: skip
+                state.counters["hedge_capped"] += 1
+                n = cap if n > 0 else -cap
+    if not n:
+        return
+    side: costs.Side = "buy" if n > 0 else "sell"
+    k = abs(n)
+    cb = costs.cost_bps(ref, o.mdv20_usd, k, adv, cfg, venue)
+    fill = costs.fill_price(ref, side, cb.total)
+    if not fill > 0:
+        _engine_event(pf, d, o.sid, r["ticker"], "hedge_too_small", f"fill={fill!r}")
+        return
+    long_add = max(0.0, cur + n) - max(0.0, cur)
+    if n > 0 and long_add > 0 and not pf.allow_negative_cash:
+        comm = costs.commission(k, k * fill, side, cfg).total  # type: ignore[arg-type]
+        if k * fill + comm > pf.cash:
+            cover = n - long_add
+            room = pf.cash - cover * fill - comm
+            m = cover + max(0, math.floor(room / fill))
+            _engine_event(pf, d, o.sid, r["ticker"], "hedge_cash_limited",
+                          f"wanted={n} shares={m} cash={pf.cash!r}")  # fmt: skip
+            state.counters["hedge_cash_limited"] += 1
+            n = int(m)
+            if n < 1:
+                return
+            k = n
+            cb = costs.cost_bps(ref, o.mdv20_usd, k, adv, cfg, venue)
+            fill = costs.fill_price(ref, side, cb.total)
+    commission = costs.commission(k, k * fill, side, cfg).total  # type: ignore[arg-type]
+    pf.trade_hedge(o.sid, r["ticker"], n, price_raw=ref, fill=fill, commission=commission,
+                   session=d, reason=o.reason, borrow_rate=o.borrow_rate,
+                   mdv20_usd=o.mdv20_usd, adv_sh_raw=adv)  # fmt: skip
+    state.counters["hedge_fills"] += 1
 
 
 def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
@@ -1238,7 +1505,9 @@ def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
     next open (event `margin_call`). Returns True when triggered (no new entries at d)."""
     pf = state.portfolio
     shorts = [s for s in pf.held_sids() if pf.positions[s].is_short]
-    if not shorts:
+    h = pf.hedge
+    hedge_short = h is not None and h.shares < 0
+    if not shorts and not hedge_short:
         return False
     eq, sv = pf.equity(), pf.short_value()
     if eq > 0 and sv <= cfg.short_margin_max_ratio * eq:
@@ -1251,6 +1520,14 @@ def _margin_call(state: SimState, d: dt.date, cfg: EngineConfig) -> bool:
         if pos.exit_signal_session is None:
             pf.set_exit_pending(s, d)
         state.exit_reasons[s] = "margin_call"
+    if hedge_short:  # M7 §4.2: the margin call covers the short hedge like any short
+        assert h is not None
+        _engine_event(pf, d, h.sid, h.ticker, "margin_call",
+                      f"equity={eq!r} short_value={sv!r} hedge")  # fmt: skip
+        state.hedge_order = overlay.HedgeOrder(
+            h.sid, h.ticker, math.ceil(-h.shares), d, h.last_mdv20_usd, h.last_adv_sh_raw,
+            0.0, "margin_call",
+        )  # fmt: skip
     return True
 
 
@@ -1990,6 +2267,8 @@ def _rebalance_targets(
     positions and (weights) trims the last entry to the remaining room."""
     pf = state.portfolio
     eq = pf.equity()
+    vs = state.vol_scale if plan.vol_target is not None else 1.0  # M7 §6.2 scale s_t
+    plan = plan.scaled(vs)
     if not eq > 0:
         _engine_event(pf, d, "", "", "rebalance_skipped", f"equity={eq!r}")
         state.counters["rebalance_skipped"] += 1
@@ -2041,7 +2320,7 @@ def _rebalance_targets(
     chosen = chosen.filter(pl.col("sid").is_in(ok))
     entry_targets: dict[str, float] | None = None
     if weighted:
-        budget = max(0.0, plan.leg_budget() - kept / eq)
+        budget = max(0.0, vs * plan.leg_budget() - kept / eq)
         fr, unallocated = targets.target_fractions(w, w, budget, plan.max_position)
         if w and unallocated > 1e-12:
             _engine_event(pf, d, "", "", "budget_unallocated",
@@ -2060,7 +2339,8 @@ def _rebalance_targets(
             n = fills.resize_shares(dv, pos.last_close, pos.shares)
             if n == 0:
                 continue
-            state.pending_resizes.append(PendingResize(s, pos.ticker_last, n, d))
+            why = "vol_scale" if plan.vol_target is not None and vs != 1.0 else "reweight"
+            state.pending_resizes.append(PendingResize(s, pos.ticker_last, n, d, why))
             state.counters["resize_orders"] += 1
             projected[s] = values[s] + n * pos.last_close
             _engine_event(pf, d, s, pos.ticker_last, "resize_order",
@@ -2330,6 +2610,19 @@ def finish(state: SimState) -> SimState:
                 mdv20_usd=pos.last_mdv20_usd,
                 adv_sh_raw=pos.last_adv_sh_raw,
             )
+        h = pf.hedge
+        if h is not None:  # M7 §4.2: closed at the last close like other positions
+            n = -h.shares
+            side: costs.Side = "buy" if n > 0 else "sell"
+            cb = costs.cost_bps(h.last_close, h.last_mdv20_usd, abs(n), h.last_adv_sh_raw,
+                                pf.cfg)  # type: ignore[arg-type]  # fmt: skip
+            fill = costs.fill_price(h.last_close, side, cb.total)
+            fee = costs.commission(abs(n), abs(n) * fill, side, pf.cfg).total  # type: ignore[arg-type]
+            pf.trade_hedge(h.sid, h.ticker, n, price_raw=h.last_close, fill=fill,
+                           commission=fee, session=d, reason="end_of_period")  # fmt: skip
+        if state.hedge_order is not None:
+            o = state.hedge_order
+            _engine_event(pf, d, o.sid, o.ticker, "hedge_order_dropped_end_of_period", "")
         for pe in state.pending:
             _engine_event(pf, d, pe.sid, pe.ticker, "pending_dropped_end_of_period", "")
         for pr in state.pending_resizes:
@@ -2339,6 +2632,7 @@ def finish(state: SimState) -> SimState:
         state.counters["resize_dropped_end_of_period"] += len(state.pending_resizes)
     state.pending = []
     state.pending_resizes = []
+    state.hedge_order = None
     state.finished = True
     return state
 
@@ -2368,14 +2662,24 @@ def equity_csv_bytes(rows: Sequence[EquityRow]) -> bytes:
     """Canonical `equity.csv` (`session, cash, positions_value, equity, n_positions`; repr
     floats) — input to `results_hash_of`. When a short was held (`has_short_exposure`), the
     columns `gross_value, net_value` (M3 §4) are appended; a long-only book has gross == net
-    == positions_value, so its bytes (and `results_hash`) are unchanged."""
+    == positions_value, so its bytes (and `results_hash`) are unchanged. `vol_scale,
+    realised_vol` (M7 §6) are appended only for a vol_target run, `hedge_value,
+    hedge_pnl_cum` (M7 §4.2) only for a hedged run."""
     extra = has_short_exposure(rows)
+    vol = any(r.vol_scale is not None for r in rows)
+    hedge = any(r.hedge_value is not None for r in rows)
     head = "session,cash,positions_value,equity,n_positions"
-    out = [head + (",gross_value,net_value" if extra else "")]
+    out = [head + (",gross_value,net_value" if extra else "")
+           + (",vol_scale,realised_vol" if vol else "")
+           + (",hedge_value,hedge_pnl_cum" if hedge else "")]  # fmt: skip
     for r in rows:
         vals: tuple[object, ...] = (r.session, r.cash, r.positions_value, r.equity, r.n_positions)
         if extra:
             vals += (r.gross_value, r.net_value)
+        if vol:
+            vals += (r.vol_scale, r.realised_vol)
+        if hedge:
+            vals += (r.hedge_value, r.hedge_pnl_cum)
         out.append(",".join(_cell(v) for v in vals))
     return ("\n".join(out) + "\n").encode("utf-8")
 
@@ -2392,6 +2696,20 @@ RESIZE_CSV_COLUMNS: tuple[str, ...] = (
     "session", "sid", "ticker", "shares", "price", "fill", "cost", "realised_pnl", "reason",
 )  # fmt: skip
 """`resizes.csv` (M7 §5.3): one row per resize / capped partial exit, in booking order."""
+
+
+HEDGE_CSV_COLUMNS: tuple[str, ...] = (
+    "session", "sid", "ticker", "shares", "price", "fill", "cost", "cash_flow", "position",
+    "reason",
+)  # fmt: skip
+"""`hedge_trades.csv` (M7 §4.2): one row per filled hedge order, in booking order; hedge
+trades never appear in `trades.csv`."""
+
+
+def hedge_trades_csv_bytes(rows: Sequence[HedgeFill]) -> bytes:
+    out = [",".join(HEDGE_CSV_COLUMNS)]
+    out += [",".join(_cell(getattr(r, c)) for c in HEDGE_CSV_COLUMNS) for r in rows]
+    return ("\n".join(out) + "\n").encode("utf-8")
 
 
 def resizes_csv_bytes(rows: Sequence[ResizeRecord]) -> bytes:
@@ -2720,6 +3038,9 @@ def run_backtest(
             atomic_write_bytes(
                 staging / "resizes.csv", resizes_csv_bytes(state.portfolio.resizes), settings
             )
+        if plan.hedge is not None:
+            hedge_csv = hedge_trades_csv_bytes(state.portfolio.hedge_fills)
+            atomic_write_bytes(staging / "hedge_trades.csv", hedge_csv, settings)
         if (staging / "trades.csv").read_bytes() != trades_csv:  # pragma: no cover
             raise EngineError("trades.csv bytes differ from the hashed bytes")
         rec = log.append_run(
@@ -2760,6 +3081,7 @@ def run_backtest(
             else (),
             general_assumptions=[
                 *execution.assumptions(plan.schedule, cfg),
+                *hedge_assumptions(plan.hedge),
                 *_data_note_assumptions(notes, strategy),
             ],
         )
@@ -2870,6 +3192,21 @@ def short_assumptions(cfg: EngineConfig, *, long_short: bool = False) -> list[st
         "(gross_limited otherwise); cash may go negative (financed at 0 %, reported as "
         "min_cash); margin calls cover the shorts only",
     ] if long_short else [])  # fmt: skip
+
+
+def hedge_assumptions(spec: HedgeSpec | None) -> list[str]:
+    """M7 §4.2 assumption lines of a hedged run (none without a hedge)."""
+    if spec is None:
+        return []
+    ratio = f"beta({spec.beta_window})" if spec.ratio == "beta" else f"constant {spec.ratio!r}"
+    return [
+        f"ASSUMPTION beta hedge: {spec.ticker} sized at each close to −Σ sign·|value|·β "
+        f"(β = {ratio} vs {spec.ticker} from bars ≤ t; null β → 1.0, counted as "
+        f"hedge_beta_default), band {spec.band * 100:g} % of equity, filled at the rule's next "
+        "fill point with the instrument's own tier costs, borrow and dividends",
+        "ASSUMPTION unhedged attribution = equity − cumulative hedge P&L (incl. hedge costs): "
+        "attribution, not a separate run",
+    ]
 
 
 def _warnings(cfg: EngineConfig, data_stats: Mapping[str, int]) -> list[str]:

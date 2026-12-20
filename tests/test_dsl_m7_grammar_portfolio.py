@@ -10,7 +10,7 @@ import pytest
 from trdl.dsl import ast as A
 from trdl.dsl.canonical import canonical_body, canonical_full, desugar, fmt, rule_body_hash
 from trdl.dsl.check import check_source
-from trdl.dsl.compile import CompileError, compile_rule
+from trdl.dsl.compile import compile_rule
 from trdl.dsl.errors import render
 from trdl.dsl.parser import parse, parse_partial
 
@@ -323,12 +323,6 @@ def test_render_max_hold_zero_golden() -> None:
 # ----------------------------------------------------------------------------- compile guard
 
 
-@pytest.mark.parametrize("src", SETS[2:6])  # hedge, vol_target
-def test_compile_refuses_until_engine_ticket(src: str) -> None:
-    with pytest.raises(CompileError, match="vol-target|beta-hedge"):
-        compile_rule(parse(src), check_source(src))
-
-
-@pytest.mark.parametrize("src", [SETS[1], *SETS[6:]])  # sector cap, next_close
+@pytest.mark.parametrize("src", SETS[1:])  # sector cap, hedge, vol_target, next_close
 def test_compile_accepts_engine_supported_overlays(src: str) -> None:
     compile_rule(parse(src), check_source(src))
