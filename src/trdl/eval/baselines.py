@@ -56,14 +56,20 @@ from trdl.engine import costs, fills
 from trdl.engine.engine import Plan, engine_strategy, is_rebalance_session, shortable
 from trdl.eval import metrics as em
 from trdl.eval.baseline_sim import (
+    BasePanels,
     Comparison,
     FastResult,
     Market,
     Picks,
     RandomPicksStrategy,
+    RandomRankStrategy,
     SimRules,
     compare,
+    compare_engine,
+    engine_result,
+    fast_expressible,
     load_market,
+    simulate_batch,
     simulate_picks,
 )
 from trdl.eval.stats import derive_seed, make_rng
@@ -86,11 +92,13 @@ close: impact = impact_coeff·sqrt(n/1e15) ≈ 0, volume cap never binds."""
 @dataclass(frozen=True)
 class TradeTemplate:
     """One filled strategy trade to match: signal session, realised holding sessions, size
-    fraction of equity at the signal close."""
+    fraction of equity at the signal close, and its leg (`short`, baseline: two-sided rules
+    draw each template's random sid from that leg's candidates)."""
 
     signal_session: dt.date
     hold: int
     frac: float
+    short: bool = False
 
     @property
     def max_hold(self) -> int:
@@ -108,7 +116,10 @@ def trade_templates(trades: Sequence[Any], daily: pl.DataFrame) -> list[TradeTem
             raise ValueError(f"no positive equity at signal session {t.signal_session}")
         out.append(
             TradeTemplate(
-                t.signal_session, int(t.holding_sessions), abs(t.shares_entry * t.entry_fill) / e
+                t.signal_session,
+                int(t.holding_sessions),
+                abs(t.shares_entry * t.entry_fill) / e,
+                t.shares_entry < 0,
             )
         )
     return out
@@ -127,18 +138,27 @@ def seed_of(strategy_hash: str, period: str, kind: str, i: int) -> int:
 
 
 class _Candidates:
-    """Universe members per session (shorts: only shortable ones), memoised."""
+    """Universe members per session (shorts: only shortable ones), memoised. `pool` (
+    two-sided rules): the per-session sid sets to draw from instead of the universe (the
+    rule's long candidates `c` / short candidates `c_s`)."""
 
-    def __init__(self, m: Market, cfg: EngineConfig, short: bool) -> None:
+    def __init__(
+        self,
+        m: Market,
+        cfg: EngineConfig,
+        short: bool,
+        pool: Sequence[np.ndarray] | None = None,
+    ) -> None:
         self.m, self.cfg, self.short = m, cfg, short
+        self.pool = m.universe if pool is None else pool
         self._memo: dict[int, np.ndarray] = {}
 
     def __call__(self, i: int) -> np.ndarray:
         if not self.short:
-            return self.m.universe[i]
+            return self.pool[i]
         got = self._memo.get(i)
         if got is None:
-            u = self.m.universe[i]
+            u = self.pool[i]
             rows = self.m.grid[i, u]
             ok = [
                 shortable(float(self.m.close[r]), _num(self.m.mdv[r]), self.cfg)[0] is not None
@@ -155,16 +175,23 @@ def _num(x: float) -> float | None:
 
 
 def _draw_sids(
-    sess: np.ndarray, holds: np.ndarray, cands: _Candidates, rng: np.random.Generator
+    sess: np.ndarray,
+    holds: np.ndarray,
+    cands: _Candidates,
+    rng: np.random.Generator,
+    short: np.ndarray | None = None,
+    cands_short: _Candidates | None = None,
 ) -> np.ndarray:
     """For each (sorted) signal session, a uniformly random candidate not held/planned at
     that close: busy iff an earlier pick of this seed has planned exit fill session > s
     (planned exit fill = s_k + 1 + max(h_k, 1)); same-session picks are distinct. −1 when every
-    candidate is busy."""
+    candidate is busy. Two-sided (`short` per row): a short row draws from
+    `cands_short`; busy is shared across legs (a sid is never on both legs at once)."""
     planned: dict[int, int] = {}
     out = np.full(sess.shape[0], -1, dtype=np.int32)
+    sides = [False] * sess.shape[0] if short is None else short.tolist()
     for j, (s, h) in enumerate(zip(sess.tolist(), holds.tolist(), strict=True)):
-        u = cands(s)
+        u = cands_short(s) if sides[j] and cands_short is not None else cands(s)
         n = len(u)
         if n == 0:
             continue
@@ -192,6 +219,7 @@ def _picks(
     sid: np.ndarray,
     frac: np.ndarray,
     mh: np.ndarray,
+    short: np.ndarray | None = None,
 ) -> Picks:
     keep = sid >= 0
     return Picks(
@@ -202,6 +230,7 @@ def _picks(
         sid[keep].astype(np.int32),
         frac[keep].astype(np.float64),
         mh[keep].astype(np.int32),
+        None if short is None else short[keep].astype(bool),
     )
 
 
@@ -213,12 +242,18 @@ def random_select_picks(
     *,
     index: int = 0,
     seed: int = 0,
+    cands_short: _Candidates | None = None,
 ) -> Picks:
-    """Matched signal sessions, holds and fractions; random sids (§8.1 random_select)."""
+    """Matched signal sessions, holds and fractions; random sids (§8.1 random_select).
+    `cands_short` (two-sided rules): each template keeps its leg, longs drawn from
+    `cands`, shorts from `cands_short` (picks carry `Picks.short`)."""
     sidx = {d: i for i, d in enumerate(m.sessions)}
     sess = np.array([sidx[t.signal_session] for t in templates], dtype=np.int64)
     holds = np.array([t.hold for t in templates], dtype=np.int64)
-    sid = _draw_sids(sess, holds, cands, rng)
+    short = None
+    if cands_short is not None:
+        short = np.array([t.short for t in templates], dtype=bool)
+    sid = _draw_sids(sess, holds, cands, rng, short, cands_short)
     return _picks(
         "random_select",
         index,
@@ -227,6 +262,7 @@ def random_select_picks(
         sid,
         np.array([t.frac for t in templates]),
         np.array([t.max_hold for t in templates]),
+        short,
     )
 
 
@@ -238,9 +274,14 @@ def random_timing_picks(
     *,
     index: int = 0,
     seed: int = 0,
+    cands_short: _Candidates | None = None,
 ) -> Picks:
     """Same trade count; random signal sessions (uniform over sessions with candidates, not
-    the last); h_j, f_j by trade order; random sids (§8.1 random_timing)."""
+    the last); h_j, f_j by trade order; random sids (§8.1 random_timing). `cands_short`
+    (two-sided rules): per leg — each leg's templates get sessions drawn from the
+    sessions with candidates of that leg, h_j / f_j by trade order within the leg."""
+    if cands_short is not None:
+        return _random_timing_legs(m, templates, cands, cands_short, rng, index, seed)
     eligible = np.array([i for i in range(m.n_sessions - 1) if len(cands(i))], dtype=np.int64)
     n = len(templates)
     if n == 0 or len(eligible) == 0:
@@ -258,6 +299,51 @@ def random_timing_picks(
         sid,
         np.array([t.frac for t in templates]),
         np.array([t.max_hold for t in templates]),
+    )
+
+
+def _random_timing_legs(
+    m: Market,
+    templates: Sequence[TradeTemplate],
+    cands: _Candidates,
+    cands_short: _Candidates,
+    rng: np.random.Generator,
+    index: int,
+    seed: int,
+) -> Picks:
+    sess_l: list[np.ndarray] = []
+    side_l: list[np.ndarray] = []
+    tpl_l: list[list[TradeTemplate]] = []
+    for short, cc in ((False, cands), (True, cands_short)):
+        leg = [t for t in templates if t.short == short]
+        eligible = np.array([i for i in range(m.n_sessions - 1) if len(cc(i))], dtype=np.int64)
+        if not leg or len(eligible) == 0:
+            continue
+        idx = rng.choice(len(eligible), size=len(leg), replace=len(leg) > len(eligible))
+        sess_l.append(np.sort(eligible[idx], kind="stable"))
+        side_l.append(np.full(len(leg), short))
+        tpl_l.append(leg)
+    if not sess_l:
+        e = np.zeros(0, dtype=np.int64)
+        return _picks("random_timing", index, seed, e, e.astype(np.int32), e * 1.0, e,
+                      e.astype(bool))  # fmt: skip
+    sess = np.concatenate(sess_l)
+    short = np.concatenate(side_l)
+    tpl = [t for leg in tpl_l for t in leg]
+    order = np.argsort(sess, kind="stable")  # by session; longs before shorts within one
+    sess, short = sess[order], short[order]
+    tpl = [tpl[k] for k in order.tolist()]
+    holds = np.array([t.hold for t in tpl], dtype=np.int64)
+    sid = _draw_sids(sess, holds, cands, rng, short, cands_short)
+    return _picks(
+        "random_timing",
+        index,
+        seed,
+        sess,
+        sid,
+        np.array([t.frac for t in tpl]),
+        np.array([t.max_hold for t in tpl]),
+        short,
     )
 
 
@@ -475,6 +561,8 @@ class Distribution:
     counters: Mapping[str, int]
     seconds: float
     mode: str = "signal"  # signal | rebalance
+    engine: str = "fast"  # fast (simulate_picks) | full (engine)
+    notes: tuple[str, ...] = ()
 
     @property
     def sufficient(self) -> bool:
@@ -500,8 +588,16 @@ class Distribution:
             ),
             "counters": dict(sorted(self.counters.items())),
             "seconds": self.seconds,
-            "simulator": "eval.baseline_sim.simulate_picks",
+            "simulator": SIMULATORS[self.engine],
+            "baseline_engine": self.engine,
+            **({"notes": list(self.notes)} if self.notes else {}),
         }
+
+
+SIMULATORS = {
+    "fast": "eval.baseline_sim.simulate_picks",
+    "full": "engine.simulate (eval.baseline_sim.simulate_batch)",
+}
 
 
 def _sr0(x: float | None) -> float:
@@ -517,6 +613,8 @@ def distribution(
     strategy_n_trades: int,
     seconds: float,
     mode: str = "signal",
+    engine: str = "fast",
+    notes: Sequence[str] = (),
 ) -> Distribution:
     sh = [_sr0(em.sharpe(em.daily_returns(r.equity, initial))) for r in results]
     tr = [_sr0(em.total_return(r.equity, initial)) for r in results]
@@ -540,6 +638,8 @@ def distribution(
         counters=dict(cnt),
         seconds=seconds,
         mode=mode,
+        engine=engine,
+        notes=tuple(notes),
     )
 
 
@@ -598,6 +698,13 @@ class BaselineReport:
     seconds: float = 0.0
     run_ids: tuple[str, ...] = field(default=())
     band: SeedBand | None = None  # random_select seed equity band (dashboard chart)
+    notes: tuple[str, ...] = ()  # baseline: e.g. the long_short "zero-beta" note
+
+    @property
+    def baseline_engine(self) -> str:
+        """`full` if any random kind ran through the full engine, else `fast`."""
+        full = any(d.engine == "full" for d in self.distributions.values())
+        return "full" if full else "fast"
 
     def band_csv_bytes(self) -> bytes | None:
         return self.band.csv_bytes() if self.band is not None else None
@@ -605,10 +712,12 @@ class BaselineReport:
     def rows(self) -> list[dict[str, Any]]:
         """`baselines.csv` rows: one per baseline."""
         out: list[dict[str, Any]] = []
+        full = self.baseline_engine == "full"  # the column only then: fast CSVs unchanged
         for d in self.distributions.values():
             out.append(
                 {
                     "baseline": d.kind,
+                    **({"baseline_engine": d.engine} if full else {}),
                     "k": d.k,
                     "sufficient": d.sufficient,
                     "strategy_sharpe": d.strategy_sharpe,
@@ -651,6 +760,8 @@ class BaselineReport:
             "validations": [v.to_dict() for v in self.validations],
             "market_seconds": self.market_seconds,
             "seconds": self.seconds,
+            "baseline_engine": self.baseline_engine,
+            **({"notes": list(self.notes)} if self.notes else {}),
         }
 
 
@@ -730,7 +841,11 @@ def run_baselines(
     of each kind also run through the full engine (logged, `run_kind`) and are compared with
     the fast simulator (`BaselineReport.validations`). `unlock`: the holdout unlock of the
     strategy (holdout flow only) — the market data read is gated by it like the
-    strategy's own run."""
+    strategy's own run.
+
+    A rule the fast simulator cannot express (`fast_expressible`) runs its random
+    kinds through the full engine (`_full_engine_kinds`, `baseline_engine = "full"`); the
+    validation seeds then compare the batched engine pass with a standalone engine run."""
     from collections import Counter as _C
 
     from trdl.eval.cache import PANEL_DATA_PREFIXES, FeatureKnobs, cached_panel_strategy
@@ -757,12 +872,26 @@ def run_baselines(
             stats=_C(),
         )
     pf = strategy.portfolio_spec()
+    fast_ok, why = fast_expressible(pf, strategy.sizing_spec())
     m = load_market(
-        store, wrapped, cfg, spec.start, spec.end, unlock=unlock, benchmark=pf.benchmark
+        store,
+        wrapped,
+        cfg,
+        spec.start,
+        spec.end,
+        unlock=unlock,
+        benchmark=pf.benchmark,
+        legs=pf.direction == "long_short",
     )
     t_market = time.perf_counter() - t0
     templates = trade_templates(main.trades, main.daily)
     init = float(cfg.initial_cash)
+    if not fast_ok:
+        return _full_engine_baselines(
+            ev, spec, main, strategy, wrapped, store, m, templates, why, t0, t_market,
+            seeds=seeds, kinds=kinds, validate=validate, run_kind=run_kind, log=log,
+            unlock=unlock,
+        )  # fmt: skip
     dists: dict[str, Distribution] = {}
     seeds_used: dict[str, list[tuple[Picks, FastResult]]] = {}
     frac = _rebalance_fraction(strategy) if pf.rebalance != "daily" else None
@@ -838,6 +967,190 @@ def run_baselines(
         run_ids += _log(ev, spec, report, strategy, run_kind, m.sessions)
         report = dataclasses.replace(report, run_ids=tuple(run_ids))
     return report
+
+
+ZERO_BETA_NOTE = (
+    "zero-beta: a long_short rule's alpha vs SPY is judged by C6 as usual; SPY buy-and-hold "
+    "stays the market baseline"
+)
+
+
+def _full_engine_baselines(
+    ev: Any,
+    spec: Any,
+    main: Any,
+    strategy: Any,
+    wrapped: Any,
+    store: Any,
+    m: Market,
+    templates: Sequence[TradeTemplate],
+    why: Sequence[str],
+    t0: float,
+    t_market: float,
+    *,
+    seeds: int,
+    kinds: Sequence[str],
+    validate: int,
+    run_kind: str,
+    log: bool,
+    unlock: Any,
+) -> BaselineReport:
+    """Random kinds of a rule the fast simulator cannot express, all seeds of a kind
+    in one batched engine pass (`simulate_batch`, nothing logged per seed):
+
+    * `random_select` of a rebalance-mode rule: `RandomRankStrategy` — the rule's own panel
+      and specs with random ranks over its candidates `c` / `c_s` (per-leg counts `top_n` /
+      `top_n_short`, weights, groups, exits, execution, hedge, vol target, re-weighting are
+      the rule's).
+    * otherwise (signal-mode rules; `random_timing` always): matched templates per leg
+      (`RandomPicksStrategy`, longs from `c`, shorts from shortable `c_s` for long_short;
+      single-sided rules draw from the universe as before) with the rule's execution /
+      exit_execution and hedge; features that need rebalance mode (vol target, re-weighting,
+      `weight` sizing) cannot apply to matched trades and are listed in the notes.
+
+    Seeds `seed_of(strategy_hash, period, kind, i)` as for the fast path."""
+    from trdl.eval.cache import CachingStore
+    from trdl.strategies.base import strategy_hash as _shash
+
+    cfg: EngineConfig = ev.cfg
+    pf = strategy.portfolio_spec()
+    two = pf.direction == "long_short"
+    pkey = period_key(spec.start, spec.end)
+    init = float(cfg.initial_cash)
+    gate = _shash(engine_strategy(wrapped), cfg)  # type: ignore[arg-type]
+    panels = BasePanels(wrapped)
+    inputs = store if isinstance(store, CachingStore) else None
+    base_note = "full engine (" + ", ".join(why) + ")"
+    dists: dict[str, Distribution] = {}
+    comps: list[Comparison] = []
+    run_ids: list[str] = []
+    band = None
+    for kind in kinds:
+        if kind not in RANDOM_KINDS:
+            raise ValueError(f"unknown random baseline {kind!r}")
+        t1 = time.perf_counter()
+        rebalance = kind == "random_select" and pf.rebalance != "daily"
+        strats, notes = full_engine_seeds(
+            kind, m, templates, strategy, panels, cfg,
+            strategy_hash=main.strategy_hash, seeds=seeds,
+        )  # fmt: skip
+        notes = [base_note, *notes]
+        states = simulate_batch(store, strats, cfg, spec.start, spec.end, shash=gate,
+                                unlock=unlock, panels=panels, inputs=inputs)  # fmt: skip
+        res = [engine_result(st) for st in states]
+        del states
+        if kind == BAND_KIND:
+            band = SeedBand.of(m.sessions, [r.equity for r in res])
+        dists[kind] = distribution(
+            kind,
+            res,
+            init,
+            main.metrics.sharpe,
+            em.total_return(main.daily["equity"].to_list(), init),
+            len(main.trades),
+            time.perf_counter() - t1,
+            mode="rebalance" if rebalance else "signal",
+            engine="full",
+            notes=notes,
+        )
+        for i in range(min(validate, seeds)):
+            out = ev.run_strategy(strats[i], spec, run_kind=run_kind)
+            run_ids.append(out.run_id)
+            comps.append(compare_engine(res[i], out.trades, out.daily["equity"].to_list(), i))
+    ew_g, ew_n = ew_index(m, cfg)
+    report = BaselineReport(
+        period=pkey,
+        strategy_hash=main.strategy_hash,
+        distributions=dists,
+        spy=spy_buy_and_hold(m, cfg),
+        ew_gross=ew_g,
+        ew_net=ew_n,
+        validations=tuple(comps),
+        market_seconds=t_market,
+        seconds=time.perf_counter() - t0,
+        run_ids=tuple(run_ids),
+        band=band,
+        notes=(ZERO_BETA_NOTE,) if two else (),
+    )
+    if log:
+        run_ids += _log(ev, spec, report, strategy, run_kind, m.sessions)
+        report = dataclasses.replace(report, run_ids=tuple(run_ids))
+    return report
+
+
+def full_engine_seeds(
+    kind: str,
+    m: Market,
+    templates: Sequence[TradeTemplate],
+    strategy: Any,
+    panels: BasePanels,
+    cfg: EngineConfig,
+    *,
+    strategy_hash: str,
+    seeds: int,
+    start_index: int = 0,
+) -> tuple[list[Any], list[str]]:
+    """The engine strategies of seeds `start_index ..` of one random kind for a rule on the
+    full-engine path (`_full_engine_baselines`), plus the report notes of that kind.
+    `panels`: the base rule's `BasePanels`; `m` loaded with `legs=True` for long_short."""
+    if kind not in RANDOM_KINDS:
+        raise ValueError(f"unknown random baseline {kind!r}")
+    pf = strategy.portfolio_spec()
+    sizing = strategy.sizing_spec()
+    two = pf.direction == "long_short"
+    pkey = period_key(m.sessions[0], m.sessions[-1])
+    idx = range(start_index, start_index + seeds)
+    strats: list[Any] = []
+    if kind == "random_select" and pf.rebalance != "daily":
+        notes = [
+            "random ranks over the rule's candidates (c / c_s); per-leg top_n, hold_rank, "
+            "weights, group caps, exits, execution, hedge, vol_target and reweight as the rule"
+        ]
+        for i in idx:
+            seed = seed_of(strategy_hash, pkey, kind, i)
+            params = _seed_params(strategy_hash, kind, i, seed, pkey)
+            strats.append(RandomRankStrategy(f"baseline_{kind}", panels, seed, params))
+        return strats, notes
+    rules = SimRules.of(pf, rebalance=False, matched=True)
+    notes = [
+        "matched trades per leg (signal session/hold/fraction); rule exits replaced by the "
+        "matched holds; execution and hedge as the rule"
+    ]
+    na = [f for f, on in (("vol_target", pf.vol_target is not None),
+                          ("reweight", pf.reweight and pf.vol_target is None),
+                          ("weight sizing", sizing.kind == "weight")) if on]  # fmt: skip
+    if na:
+        notes.append(
+            f"not applicable to matched trades (needs rebalance mode): {', '.join(na)}; "
+            "fractions are the strategy's realised entry fractions"
+        )
+    if two and (m.cand_long is None or m.cand_short is None):
+        raise ValueError("a long_short baseline needs load_market(legs=True)")
+    cl = _Candidates(m, cfg, rules.short, m.cand_long if two else None)
+    cs = _Candidates(m, cfg, True, m.cand_short) if two else None
+    draw = random_select_picks if kind == "random_select" else random_timing_picks
+    for i in idx:
+        seed = seed_of(strategy_hash, pkey, kind, i)
+        p = draw(m, templates, cl, make_rng(seed), index=i, seed=seed, cands_short=cs)
+        strats.append(
+            RandomPicksStrategy(
+                f"baseline_{kind}", p.frame(m), rules,
+                _seed_params(strategy_hash, kind, i, seed, pkey),
+                strategy.warmup_sessions,
+                panels if rules.hedge is not None else None,
+            )
+        )  # fmt: skip
+    return strats, notes
+
+
+def _seed_params(base_hash: str, kind: str, i: int, seed: int, pkey: str) -> dict[str, Any]:
+    return {
+        "base_strategy_hash": base_hash,
+        "kind": kind,
+        "seed_index": i,
+        "seed": str(seed),
+        "period": pkey,
+    }
 
 
 def _seeds_csv(d: Distribution) -> bytes:
@@ -959,12 +1272,14 @@ def format_report(r: BaselineReport) -> str:
     for d in r.distributions.values():
         q = d.sharpe_q
         flag = "" if d.sufficient else f"  INSUFFICIENT (<{MIN_SEEDS_VERDICT} seeds)"
+        tag = d.mode if d.engine == "fast" else f"{d.mode}, engine=full"
         lines.append(
-            f"{d.kind} [{d.mode}] K={d.k}: strategy Sharpe {d.strategy_sharpe:.3f} "
+            f"{d.kind} [{tag}] K={d.k}: strategy Sharpe {d.strategy_sharpe:.3f} "
             f"pct {d.sharpe_pct:.3f}; seeds q05/q50/q95 {q['q05']:.3f}/{q['q50']:.3f}/"
             f"{q['q95']:.3f}; total return pct {d.total_return_pct:.3f}; "
             f"{d.seconds:.1f}s{flag}"
         )
+        lines += [f"  note: {n}" for n in d.notes]
     for b in (r.spy, r.ew_gross, r.ew_net):
         sr = "n/a" if b.sharpe is None else f"{b.sharpe:.3f}"
         tr = "n/a" if b.total_return is None else f"{b.total_return:.3%}"
@@ -975,6 +1290,7 @@ def format_report(r: BaselineReport) -> str:
             f"trades {c.n_trades_fast}/{c.n_trades_engine} "
             f"max_equity_rel_diff={c.max_equity_rel_diff:.2e}"
         )
+    lines += [f"note: {n}" for n in r.notes]
     return "\n".join(lines)
 
 
@@ -986,7 +1302,9 @@ __all__ = [
     "Distribution",
     "TradeTemplate",
     "ew_index",
+    "fast_expressible",
     "format_report",
+    "full_engine_seeds",
     "percentile_of",
     "quantiles",
     "random_rebalance_picks",

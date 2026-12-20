@@ -419,6 +419,7 @@ STATE_RHS = {F.NUMBER: "0", F.SESSIONS: "2d", F.PRICE: "sma(close, 3)"}
 
 # window arguments whose default text (3) would need a warm-up longer than the world allows
 WINDOW_ARGS = {("month_return", "k"): "1"}  # warmup 23·(k+1) bars (M7 §9)
+CONST_ARGS = {("winsorize", "p"): "0.1"}  # p must be in (0, 0.5) (L4)
 
 
 def _arg_text(fn: F.FunctionSpec, a: F.Arg, k: int) -> str:
@@ -438,7 +439,7 @@ def _arg_text(fn: F.FunctionSpec, a: F.Arg, k: int) -> str:
     if a.kind == "list":
         return '["2.02"]'
     if a.kind == "const":
-        return "0"
+        return CONST_ARGS.get((fn.name, a.name), "0")
     if a.kind == "flag":
         return "true"
     if a.kind != "expr":

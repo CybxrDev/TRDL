@@ -856,6 +856,39 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
     _period_args(p)
 
 
+def _positive_float(text: str) -> float:
+    import math
+
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not (math.isfinite(v) and v > 0):
+        raise argparse.ArgumentTypeError(f"must be a positive finite number: {text!r}")
+    return v
+
+
+def _sleeve_capital_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--sleeve-capital", type=_positive_float, default=None, metavar="USD",
+        help="ensembles only (D-075): initial capital of EVERY sleeve, also the ensemble's "
+        "starting equity (default: the engine's initial_cash, $100k); enters the strategy hash",
+    )  # fmt: skip
+
+
+def _ensemble_cfg(args: argparse.Namespace) -> object | None:
+    """`EngineConfig` with `initial_cash = --sleeve-capital` (None when not given). Exits via
+    `ValueError` when given for a plain rule (the flag is ensemble-only)."""
+    cap = getattr(args, "sleeve_capital", None)
+    if cap is None:
+        return None
+    if not str(args.file).endswith(".trdl-ens"):
+        raise ValueError("--sleeve-capital applies to ensemble files (.trdl-ens) only")
+    from trdl.config import EngineConfig
+
+    return EngineConfig(initial_cash=cap)
+
+
 def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl ensemble check|hash|register|run|screen|eval FILE` (M7 §7a, ensemble registry).
 
@@ -870,7 +903,10 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
         except ConfigError:
             return Path.cwd()
 
-    def _load(args: argparse.Namespace) -> object | None:
+    def _load(args: argparse.Namespace) -> tuple[object | None, bool]:
+        """(loaded, compiled). L2: when the only errors are member compile refusals (E604),
+        the ensemble is re-loaded with every validation but the compile, so `ensemble_hash`
+        (compile-independent) can still be printed; `compiled` is then False."""
         from trdl.dsl import errors as E
         from trdl.dsl.ensemble import load_ensemble
         from trdl.dsl.lexer import decode_source
@@ -879,29 +915,39 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
             text = decode_source(Path(args.file).read_bytes())
         except (OSError, E.RuleError) as e:
             print(f"cannot read {args.file}: {e}", file=sys.stderr)
-            return None
+            return None, False
         try:
-            return load_ensemble(text, root=_root())
+            return load_ensemble(text, root=_root()), True
         except E.RuleErrors as e:
             print(E.render(text, args.file, e.diagnostics), file=sys.stderr, end="")
             n = len(e.diagnostics)
             print(f"{args.file}: {n} error{'s' if n != 1 else ''}", file=sys.stderr)
-            return None
+            if e.diagnostics and all(d.code == E.E604 for d in e.diagnostics):
+                return load_ensemble(text, root=_root(), compile_members=False), False
+            return None, False
 
-    def _print_hashes(loaded: object) -> None:
+    def _cfg(args: argparse.Namespace) -> object:
         from trdl.config import EngineConfig
+
+        cap = getattr(args, "sleeve_capital", None)
+        return EngineConfig() if cap is None else EngineConfig(initial_cash=cap)
+
+    def _print_hashes(loaded: object, compiled: bool, args: argparse.Namespace) -> None:
         from trdl.dsl.ensemble import ensemble_strategy_hash
 
         print(f"ensemble_hash: {loaded.ensemble_hash}")  # type: ignore[attr-defined]
-        print(f"strategy_hash: {ensemble_strategy_hash(loaded, EngineConfig())}")  # type: ignore[arg-type]
+        if compiled:
+            print(f"strategy_hash: {ensemble_strategy_hash(loaded, _cfg(args))}")  # type: ignore[arg-type]
+        else:
+            print("strategy_hash: n/a (a member's compile is refused, see stderr)")
 
     def check(args: argparse.Namespace) -> int:
-        loaded = _load(args)
+        loaded, compiled = _load(args)
         if loaded is None:
             return EXIT_USAGE
         ens = loaded.ensemble  # type: ignore[attr-defined]
         print(f"name: {ens.name}")
-        _print_hashes(loaded)
+        _print_hashes(loaded, compiled, args)
         for m in ens.members:
             ps = ", ".join(f"{k}={v}" for k, v in m.params)
             print(f"member {m.id}: {m.path} ({ps or 'no params'})")
@@ -909,23 +955,26 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
         detail = {"inverse_vol": f" using {w.lookback}", "fixed": f" {dict(w.fixed)}"}
         print(f"weights: {w.kind}{detail.get(w.kind, '')}")
         print(f"rebalance: {ens.rebalance}")
+        if not compiled:
+            print("not ok: member compile refused (E604)")
+            return EXIT_USAGE
         print("ok")
         return EXIT_OK
 
     def hash_(args: argparse.Namespace) -> int:
-        loaded = _load(args)
+        loaded, compiled = _load(args)
         if loaded is None:
             return EXIT_USAGE
-        _print_hashes(loaded)
-        return EXIT_OK
+        _print_hashes(loaded, compiled, args)
+        return EXIT_OK if compiled else EXIT_USAGE
 
     def register(args: argparse.Namespace) -> int:
         import datetime as dt
 
         from trdl.safeguards.runlog import DuplicateEnsembleError, code_git_sha
 
-        loaded = _load(args)
-        if loaded is None:
+        loaded, compiled = _load(args)
+        if loaded is None or not compiled:
             return EXIT_USAGE
         log = _runlog()
         if log is None:
@@ -951,7 +1000,8 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
 
         try:
             settings = load_settings()
-            ev = EnsembleEvaluator(Path(args.file), settings, root=_root())
+            ev = EnsembleEvaluator(Path(args.file), settings, root=_root(),
+                                   sleeve_capital=args.sleeve_capital)  # fmt: skip
             out = ev.run({}, args.period)
         except ConfigError as e:
             print(f"config error: {e}", file=sys.stderr)
@@ -973,11 +1023,15 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
         print(f"run dir: {out.run_dir}")
         return EXIT_OK
 
+    def _cap_argv(args: argparse.Namespace) -> list[str]:
+        cap = args.sleeve_capital
+        return [] if cap is None else ["--sleeve-capital", repr(float(cap))]
+
     def screen_(args: argparse.Namespace) -> int:
-        return main(["eval", "screen", args.file, "--seeds", str(args.seeds)])
+        return main(["eval", "screen", args.file, "--seeds", str(args.seeds), *_cap_argv(args)])
 
     def eval_(args: argparse.Namespace) -> int:
-        argv = ["eval", "full", args.file, "--seeds", str(args.seeds)]
+        argv = ["eval", "full", args.file, "--seeds", str(args.seeds), *_cap_argv(args)]
         argv += ["--minute"] if args.minute else []
         argv += ["--skip", args.skip] if args.skip else []
         return main(argv)
@@ -994,6 +1048,8 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
     ):
         p = _add(sub, name, f"ensemble {name}", handler, help_)
         p.add_argument("file")
+        if name != "register":
+            _sleeve_capital_arg(p)
         if name == "run":
             p.add_argument("--period", default="dev", choices=("dev", "val", "research"))
         if name in ("screen", "eval"):
@@ -1167,6 +1223,11 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
             print(f"--skip: unknown {sorted(skip - set(COMPONENTS))}; known {COMPONENTS}",
                   file=sys.stderr)  # fmt: skip
             return EXIT_USAGE
+        try:
+            cfg: Any = _ensemble_cfg(args)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
         t0 = time.perf_counter()
         try:
             settings = load_settings()
@@ -1177,7 +1238,8 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
             def say(m: str) -> None:
                 print(f"  {m}", file=sys.stderr, flush=True)
 
-            fe = run_full(Path(args.file), settings, conf, code_version=cv, progress=say)
+            fe = run_full(Path(args.file), settings, conf, cfg=cfg, code_version=cv,
+                          progress=say)  # fmt: skip
             log = RunLog.from_settings(settings)
             out = evals_dir_of(log) / fe.eval_id
             sha = write_report(fe, out)
@@ -1217,6 +1279,7 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
                        help="also run the D-059 minute-mode check (C13), else pending")  # fmt: skip
         p.add_argument("--skip", default="", help="comma list of " + ",".join(
             ("baselines", "wf", "anchored", "stability", "regimes")))  # fmt: skip
+        _sleeve_capital_arg(p)
 
 
 def _eval_group(top: argparse._SubParsersAction) -> argparse._SubParsersAction:  # type: ignore[type-arg]
@@ -1358,6 +1421,11 @@ def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
                 print(f"--param {item!r}: expected k=v", file=sys.stderr)
                 return EXIT_USAGE
             params[key.strip()] = value.strip()
+        try:
+            cfg: Any = _ensemble_cfg(args)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return EXIT_USAGE
         t0 = time.perf_counter()
         try:
             settings = load_settings()
@@ -1367,7 +1435,7 @@ def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
                 print(f"  {m}", file=sys.stderr, flush=True)
 
             res = run_screen(Path(args.file), settings, params, seeds=args.seeds, runlog=log,
-                             progress=say)  # fmt: skip
+                             progress=say, cfg=cfg)  # fmt: skip
             out, _ = write_screen(res, log, settings)
         except ConfigError as e:
             print(f"config error: {e}", file=sys.stderr)
@@ -1392,6 +1460,7 @@ def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
     p.add_argument("file")
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
     p.add_argument("--seeds", type=int, default=200, help="random seeds per kind (S3 needs 200)")
+    _sleeve_capital_arg(p)
 
 
 def _fmt_num(v: object) -> str:

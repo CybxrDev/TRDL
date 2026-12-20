@@ -645,6 +645,13 @@ class _Checker:
                     want = " or ".join(sorted(arg.dims))
                     self.err(E304, node.span, f"{where}: expected {want}, got {_disp(dim)}")
                     failed = True
+                elif arg.open_range is not None:
+                    lo, hi = arg.open_range
+                    bad = next((v for v in vals if not lo < v < hi), None)
+                    if bad is not None:
+                        self.err(E309, node.span, f"{where} must be in ({_fmt(lo)}, {_fmt(hi)}), "
+                                 f"got {_fmt(bad)}")  # fmt: skip
+                        failed = True
         if failed:
             return None, warm
         if spec.same:

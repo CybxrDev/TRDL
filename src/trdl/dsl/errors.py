@@ -83,6 +83,7 @@ E505 = "E505"  # duplicate or invalid param / override
 E601 = "E601"  # ensemble weights/params swept (range, grid or off-grid value)
 E602 = "E602"  # ensemble member file hash differs from the declared hash
 E603 = "E603"  # ensemble member param unknown or missing
+E604 = "E604"  # ensemble member checks but its compile is refused (L2)
 W101 = "W101"  # unused param
 W102 = "W102"  # no rank clause
 W103 = "W103"  # param without range
@@ -129,6 +130,7 @@ CODES: dict[str, str] = {
     E601: "ensemble weights/params may not be swept",
     E602: "ensemble member rule changed: its rule_body_hash differs from the declared hash",
     E603: "ensemble member param unknown or missing (list every param of the member)",
+    E604: "ensemble member compile refused (the ensemble_hash is still defined)",
     W101: "unused param",
     W102: "no rank clause: entries tie-broken by hash(sid, session)",
     W103: "param without range: fixed, never swept or stability-tested",

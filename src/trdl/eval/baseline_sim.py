@@ -31,6 +31,13 @@ Not replicated: stops/targets/trailing and rule exits (random baselines have non
 suspect flags (reporting only), minute fills. Equity sums use the engine's order, so results
 are bit-identical to `run_backtest` (tested on synthetic data; `validate=N` checks real data).
 
+Rules the fast simulator cannot express (`fast_expressible`: long_short, next_close
+fills, hedge, vol target, re-weighting, `weight` sizing) run their seeds through the full
+engine instead (`simulate_batch`: one pass over the chunks for all seeds, the base rule's
+panel built once per chunk, `BasePanels`), with `RandomRankStrategy` (rebalance mode: the
+rule's own panel with random ranks) or `RandomPicksStrategy` (matched picks per leg, the
+rule's execution and hedge).
+
 No lookahead: the simulator reads the bar of session i only at session i (fills at the open
 of the session after the signal); picks are made by the caller from the universe of the
 signal session (`Market.universe`, the rule's own point-in-time `u` column).
@@ -44,6 +51,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -72,12 +80,14 @@ from trdl.engine.engine import (
 )
 from trdl.strategies.base import strategy_hash
 from trdl.strategies.panel import (
-    PANEL_COLUMNS,
     ExitSpec,
+    HedgeSpec,
     PanelContext,
     PortfolioSpec,
     SizingSpec,
+    panel_schema,
     quiet_rows,
+    required_extensions,
 )
 
 # --------------------------------------------------------------------------- market
@@ -109,6 +119,10 @@ class Market:
     delist_class: DelistClasses  # keyed by sid string; D-064 window via `class_at`
     ew: pl.DataFrame  # session, members, gross_ret, cost_bps (members' mean per-side cost)
     bench: pl.DataFrame  # benchmark rows (see `_bench_rows`), incl. one pre-period row
+    # baseline (`load_market(legs=True)`, long_short rules): per session, sorted sid indices of
+    # the rule's long candidates `c` / short candidates `c_s` (None: not loaded)
+    cand_long: tuple[np.ndarray, ...] | None = None
+    cand_short: tuple[np.ndarray, ...] | None = None
 
     @property
     def n_sessions(self) -> int:
@@ -147,17 +161,22 @@ def _tier_cost_expr(cfg: EngineConfig, col: str) -> pl.Expr:
     )
 
 
-def _universe_panel(strategy: Any, inputs: SimInputs, plan: Plan) -> pl.DataFrame:
-    """`sid, session, u` of the chunk's own sessions from the rule's own `prepare` (the
-    evaluator's panel cache serves it when warm; `prepare_with_state` for stateful exits so the
-    same cache entry is used)."""
+def _universe_panel(
+    strategy: Any, inputs: SimInputs, plan: Plan, legs: bool = False
+) -> pl.DataFrame:
+    """`sid, session, u` (plus `c, c_s` with `legs`) of the chunk's own sessions from the
+    rule's own `prepare` (the evaluator's panel cache serves it when warm;
+    `prepare_with_state` for stateful exits so the same cache entry is used)."""
     frame = inputs.strategy_frame()
     if isinstance(strategy, M1PanelAdapter):
         strategy.bind(inputs.attrs)
     ctx = panel_context(inputs, frame)  # same context as the engine (M7 §8 split history)
     with_state = getattr(strategy, "prepare_with_state", None) if plan.has_state_exit else None
     panel = with_state(frame, ctx) if with_state is not None else strategy.prepare(frame, ctx)
-    return panel.select("sid", "session", "u").filter(pl.col("session") >= inputs.sessions[0])
+    cols = ["sid", "session", "u"]
+    if legs:
+        cols += ["c", "c_s"] if "c_s" in panel.columns else ["c"]
+    return panel.select(cols).filter(pl.col("session") >= inputs.sessions[0])
 
 
 def _bench_rows(frame: pl.DataFrame, own0: dt.date, ticker: str) -> pl.DataFrame:
@@ -255,12 +274,14 @@ def load_market(
     unlock: Any = None,
     benchmark: str = "SPY",
     gate_hash: str | None = None,
+    legs: bool = False,
 ) -> Market:
     """Stream the store's year chunks of [start, end] once (same chunks, warm-up and inputs as
     the engine) and keep only what the baselines read. Peak memory ≈ one chunk + the kept
     numeric columns of universe sids. `gate_hash`: the strategy hash the store's holdout read
     check binds to (default: `strategy`'s own; an ensemble's union market passes the ensemble
-    strategy hash its unlock was issued for)."""
+    strategy hash its unlock was issued for). `legs`: also keep the rule's
+    per-session long / short candidate sets (`Market.cand_long` / `cand_short`)."""
     strat = engine_strategy(strategy)
     plan = Plan.of(strat)
     warm = max(strat.warmup_sessions, cfg.warmup_sessions)
@@ -269,6 +290,8 @@ def load_market(
     prev_of = {b: a for a, b in zip(cal, cal[1:], strict=False)}
     parts: list[pl.DataFrame] = []
     unis: list[pl.DataFrame] = []
+    cls_: list[pl.DataFrame] = []
+    css: list[pl.DataFrame] = []
     ews: list[pl.DataFrame] = []
     bench: list[pl.DataFrame] = []
     acts: list[pl.DataFrame] = []
@@ -285,7 +308,11 @@ def load_market(
         sessions += own
         acts.append(chunk.actions.select("session", "sid", "kind", "value", "date"))
         del chunk
-        uni = _universe_panel(strat, inputs, plan)
+        uni = _universe_panel(strat, inputs, plan, legs)
+        if legs:
+            cls_.append(uni.filter(pl.col("c")).select("sid", "session"))
+            if "c_s" in uni.columns:
+                css.append(uni.filter(pl.col("c_s")).select("sid", "session"))
         frame = inputs.strategy_frame()
         ews.append(_ew_rows(frame, uni, prev_members, prev_of, own, cfg))
         bench.append(_bench_rows(frame, own[0], benchmark))
@@ -327,10 +354,18 @@ def load_market(
     grid[rows["i"].to_numpy(), rows["k"].to_numpy()] = np.arange(rows.height, dtype=np.int32)
     has_bars = np.zeros(len(sessions), dtype=bool)
     has_bars[rows["i"].unique().to_numpy()] = True
-    u = pl.concat(unis).join(sid_map, on="sid").join(ses_map, on="session").sort(["i", "k"])
-    ui, uk = u["i"].to_numpy(), u["k"].to_numpy()
-    cuts = np.searchsorted(ui, np.arange(len(sessions) + 1))
-    universe = tuple(uk[cuts[j] : cuts[j + 1]].astype(np.int32) for j in range(len(sessions)))
+
+    def per_session(parts_: list[pl.DataFrame]) -> tuple[np.ndarray, ...]:
+        u = pl.concat(parts_).join(sid_map, on="sid").join(ses_map, on="session")
+        u = u.sort(["i", "k"])
+        ui, uk = u["i"].to_numpy(), u["k"].to_numpy()
+        cuts = np.searchsorted(ui, np.arange(len(sessions) + 1))
+        return tuple(uk[cuts[j] : cuts[j + 1]].astype(np.int32) for j in range(len(sessions)))
+
+    universe = per_session(unis)
+    empty = pl.DataFrame(schema={"sid": pl.Utf8, "session": pl.Date})
+    cand_long = per_session(cls_ + [empty]) if legs else None
+    cand_short = per_session(css + [empty]) if legs else None
     # applied actions of market sids, splits before dividends (engine `_actions_by_session`)
     a = (
         pl.concat(acts)
@@ -363,6 +398,8 @@ def load_market(
         delist_class=classes,
         ew=pl.concat(ews).sort("session"),
         bench=pl.concat(bench).unique("session", keep="first").sort("session"),
+        cand_long=cand_long,
+        cand_short=cand_short,
     )
 
 
@@ -373,7 +410,8 @@ def load_market(
 class Picks:
     """Random entries of one seed. Arrays aligned, sorted by (session, rank): `sess` signal
     session index, `sid` sid index, `frac` size fraction of equity at the signal close,
-    `max_hold` per-row override (−1 = none, e.g. rebalance picks)."""
+    `max_hold` per-row override (−1 = none, e.g. rebalance picks). `short` (two-sided
+    picks only): per-row leg flag; None = every row on the rules' single side."""
 
     kind: str
     index: int
@@ -382,13 +420,15 @@ class Picks:
     sid: np.ndarray
     frac: np.ndarray
     max_hold: np.ndarray
+    short: np.ndarray | None = None
 
     def __len__(self) -> int:
         return int(self.sess.shape[0])
 
     def frame(self, m: Market) -> pl.DataFrame:
-        """`session, sid, score, size_frac, max_hold` rows for `RandomPicksStrategy`
-        (score = rank within the session, 0-based, so the engine keeps the pick order)."""
+        """`session, sid, score, size_frac, max_hold` (+ `short` for sided picks) rows for
+        `RandomPicksStrategy` (score = rank within the session, 0-based, so the engine keeps
+        the pick order)."""
         sess = self.sess.astype(np.int64)
         rank = np.zeros(len(self), dtype=np.float64)
         if len(self):
@@ -396,22 +436,24 @@ class Picks:
             counts = np.diff(np.r_[starts, len(self)])
             rank = (np.arange(len(self)) - np.repeat(starts, counts)).astype(np.float64)
         mh = [None if h < 0 else int(h) for h in self.max_hold.tolist()]
-        return pl.DataFrame(
-            {
-                "session": [m.sessions[i] for i in sess.tolist()],
-                "sid": [m.sids[k] for k in self.sid.tolist()],
-                "score": rank,
-                "size_frac": self.frac.astype(np.float64),
-                "max_hold": mh,
-            },
-            schema={
-                "session": pl.Date,
-                "sid": pl.Utf8,
-                "score": pl.Float64,
-                "size_frac": pl.Float64,
-                "max_hold": pl.Int32,
-            },
-        )
+        data: dict[str, Any] = {
+            "session": [m.sessions[i] for i in sess.tolist()],
+            "sid": [m.sids[k] for k in self.sid.tolist()],
+            "score": rank,
+            "size_frac": self.frac.astype(np.float64),
+            "max_hold": mh,
+        }
+        schema: dict[str, Any] = {
+            "session": pl.Date,
+            "sid": pl.Utf8,
+            "score": pl.Float64,
+            "size_frac": pl.Float64,
+            "max_hold": pl.Int32,
+        }
+        if self.short is not None:
+            data["short"] = self.short.astype(bool)
+            schema["short"] = pl.Boolean
+        return pl.DataFrame(data, schema=schema)
 
 
 UNLIMITED_SLOTS = 1_000_000
@@ -429,6 +471,12 @@ class SimRules:
     max_gross: float | None = None
     top_n: int | None = None
     hold_rank: int | None = None
+    # -- baseline: carried to the full engine only (`simulate_picks` refuses them)
+    long_short: bool = False  # two legs; picks carry `Picks.short`
+    max_short_positions: int | None = None
+    execution: str = "next_open"
+    exit_execution: str | None = None
+    hedge: HedgeSpec | None = None
 
     @classmethod
     def of(
@@ -437,9 +485,13 @@ class SimRules:
         """The strategy's rules. `rebalance=False`: signal mode. `matched=True` (trade-matched
         random portfolios): no slot and no per-day cap — the matched trade list already obeys
         the strategy's, and re-applying them drops trades (a 0-session hold becomes 1); the
-        position, gross and cash caps still apply."""
+        position, gross and cash caps still apply. baseline: a long_short rule keeps both legs
+        (`long_short`; `short` stays False), and execution / exit_execution / hedge are carried
+        (the fast simulator refuses them, `fast_expressible`)."""
         rb = pf.rebalance if rebalance is None or rebalance else "daily"
         assert pf.max_position is not None
+        two = pf.direction == "long_short"
+        n_short = pf.max_short_positions if two else None
         return cls(
             short=pf.direction == "short",
             rebalance=rb,
@@ -449,11 +501,26 @@ class SimRules:
             max_gross=pf.max_gross,
             top_n=pf.top_n if rb != "daily" else None,
             hold_rank=pf.hold_rank if rb != "daily" else None,
+            long_short=two,
+            max_short_positions=UNLIMITED_SLOTS if matched and two else n_short,
+            execution=pf.execution,
+            exit_execution=pf.exit_execution,
+            hedge=pf.hedge,
+        )
+
+    @property
+    def fast_ok(self) -> bool:
+        """`simulate_picks` expresses these rules (one side, open fills, no hedge)."""
+        return (
+            not self.long_short
+            and self.execution == "next_open"
+            and self.exit_execution in (None, "next_open")
+            and self.hedge is None
         )
 
     def portfolio_spec(self) -> PortfolioSpec:
         return PortfolioSpec(
-            direction="short" if self.short else "long",
+            direction="long_short" if self.long_short else "short" if self.short else "long",
             max_positions=self.max_positions,
             max_position=self.max_position,
             rebalance=self.rebalance,  # type: ignore[arg-type]
@@ -461,14 +528,47 @@ class SimRules:
             hold_rank=self.hold_rank,
             max_new_per_day=self.max_new_per_day,
             max_gross=self.max_gross,
+            max_short_positions=self.max_short_positions if self.long_short else None,
+            execution=self.execution,  # type: ignore[arg-type]
+            exit_execution=self.exit_execution,  # type: ignore[arg-type]
+            hedge=self.hedge,
         )
+
+
+def fast_expressible(pf: PortfolioSpec, sizing: SizingSpec) -> tuple[bool, tuple[str, ...]]:
+    """(True, ()) iff `simulate_picks` can replay this rule's random baselines exactly: one
+    direction, `next_open` fills, no hedge, no vol target, no re-weighting, no `weight`
+    sizing. Otherwise (False, reasons): the baselines run through the full engine
+    (`baseline_engine = "full"`)."""
+    why: list[str] = []
+    if pf.direction == "long_short":
+        why.append("direction long_short")
+    if pf.execution != "next_open":
+        why.append(f"execution {pf.execution}")
+    if pf.exit_execution not in (None, "next_open"):
+        why.append(f"exit_execution {pf.exit_execution}")
+    if pf.hedge is not None:
+        why.append(f"hedge {pf.hedge.ticker}")
+    if pf.vol_target is not None:
+        why.append("vol_target")
+    elif pf.reweight:
+        why.append("reweight")
+    if sizing.kind == "weight":
+        why.append("weight sizing")
+    return not why, tuple(why)
 
 
 class RandomPicksStrategy:
     """Engine `PanelStrategy` emitting a seed's picks: `u = c = e` on the pick rows with
     `score` = rank, `size_frac` = matched fraction, `max_hold` = per-row override. Sizing
     `target_vol` (`min(size_frac, max_position)·equity`), no stops/targets. Used to run a
-    seed through the full engine (validation of `simulate_picks`)."""
+    seed through the full engine (validation of `simulate_picks`; baseline: the full-engine
+    baselines of rules the fast simulator cannot express).
+
+    With `rules.long_short` the picks carry a leg (`short` column): long picks set
+    `c, e, score`, short picks `c_s, e_s, score_s`. With `rules.hedge` the panel carries the
+    base rule's own `beta_h` (from `panels`, the base strategy's prepared panel), so the
+    engine hedges the random book exactly as it hedges the rule's."""
 
     version = "1"
 
@@ -479,12 +579,16 @@ class RandomPicksStrategy:
         rules: SimRules,
         params: Mapping[str, Any],
         warmup_sessions: int,
+        panels: BasePanels | None = None,
     ) -> None:
         self.name = name
         self.display_name = name
         self._picks = picks
         self._rules = rules
         self._params = dict(params)
+        self._panels = panels
+        if rules.hedge is not None and panels is None:
+            raise ValueError("a hedged random baseline needs the base panels (beta_h)")
         self.warmup_sessions = warmup_sessions
         self.rule_text = f"random baseline {name}: {len(picks)} picks (see params)"
 
@@ -504,12 +608,27 @@ class RandomPicksStrategy:
             .join(picks, on=["session", "sid"], how="left", maintain_order="left")
         )
         on = pl.col("score").is_not_null()
-        return (
-            out.with_columns(on.alias("u"), on.alias("c"), on.alias("e"))
-            .select(list(PANEL_COLUMNS))
-            .cast(PANEL_COLUMNS)
-            .sort(["session", "sid"])
-        )
+        if not self._rules.long_short:
+            out = out.with_columns(on.alias("u"), on.alias("c"), on.alias("e"))
+        else:
+            lg = on & ~pl.col("short").fill_null(False)
+            sh = on & pl.col("short").fill_null(False)
+            out = out.with_columns(
+                on.alias("u"),
+                lg.alias("c"),
+                lg.alias("e"),
+                sh.alias("c_s"),
+                sh.alias("e_s"),
+                pl.when(sh).then(pl.col("score")).otherwise(None).alias("score_s"),
+                pl.when(lg).then(pl.col("score")).otherwise(None).alias("score"),
+            )
+        ext = required_extensions(self.portfolio_spec(), self.sizing_spec())
+        if "beta_h" in ext:
+            assert self._panels is not None
+            beta = self._panels.get(chunk, ctx).select("sid", "session", "beta_h")
+            out = out.join(beta, on=["session", "sid"], how="left", maintain_order="left")
+        schema = panel_schema(ext)
+        return out.select(list(schema)).cast(schema).sort(["session", "sid"])  # type: ignore[arg-type]
 
     def state_exit(self, held: pl.DataFrame) -> pl.Series | None:
         return None
@@ -522,6 +641,223 @@ class RandomPicksStrategy:
 
     def portfolio_spec(self) -> PortfolioSpec:
         return self._rules.portfolio_spec()
+
+
+# --------------------------------------------------------------------------- full engine
+
+
+class BasePanels:
+    """The base rule's own prepared panel of the current chunk, computed ONCE per chunk and
+    shared by every seed's strategy (`RandomRankStrategy`, hedged `RandomPicksStrategy`).
+
+    Keyed by the chunk's (first signal session, last calendar session, row count): a strategy
+    asking for another chunk (e.g. a validation seed run through `run_backtest`) recomputes
+    it (the evaluator's panel cache serves it when warm). Stateful-exit rules are prepared
+    with `prepare_with_state` (same cache entry as the rule's own run), so the `_st_*` inputs
+    of `state_exit` are kept. Also memoises the per-row random-hash keys of each leg's
+    candidate rows (`keys`)."""
+
+    def __init__(self, base: Any) -> None:
+        self.base = engine_strategy(base)
+        self.stateful = Plan.of(self.base).has_state_exit
+        self._key: tuple[Any, ...] | None = None
+        self._panel: pl.DataFrame | None = None
+        self._keys: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._sid_key: dict[str, int] = {}
+
+    def get(self, frame: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+        key = (ctx.first_signal_session, ctx.sessions[-1] if ctx.sessions else None, frame.height)
+        if key != self._key or self._panel is None:
+            fn = getattr(self.base, "prepare_with_state", None) if self.stateful else None
+            self._panel = (fn or self.base.prepare)(frame, ctx)
+            self._key = key
+            self._keys = {}
+        return self._panel
+
+    def keys(self, flag: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(row indices of the current panel's `flag` rows, their session ordinals, their
+        hash keys `mix(sid key ^ mix(session ordinal))`), for `random_scores`."""
+        got = self._keys.get(flag)
+        if got is None:
+            assert self._panel is not None
+            p = self._panel
+            idx = np.flatnonzero(p.get_column(flag).fill_null(False).to_numpy())
+            sub = p[idx]
+            sids = sub.get_column("sid").to_list()
+            for s in set(sids) - self._sid_key.keys():
+                self._sid_key[s] = int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")
+            sk = np.array([self._sid_key[s] for s in sids], dtype=np.uint64)
+            day = np.array(
+                [d.toordinal() for d in sub.get_column("session").to_list()], dtype=np.uint64
+            )
+            got = (idx, day.astype(np.int64), _mix64(sk ^ _mix64(day)))
+            self._keys[flag] = got
+        return got
+
+
+_M1 = np.uint64(0xBF58476D1CE4E5B9)
+_M2 = np.uint64(0x94D049BB133111EB)
+_GOLD = 0x9E3779B97F4A7C15
+_MASK = (1 << 64) - 1
+
+
+def _mix64(x: np.ndarray) -> np.ndarray:
+    """splitmix64 finaliser on a uint64 array (wrap-around arithmetic, platform-stable)."""
+    x = x.astype(np.uint64, copy=True)
+    with np.errstate(over="ignore"):
+        x ^= x >> np.uint64(30)
+        x *= _M1
+        x ^= x >> np.uint64(27)
+        x *= _M2
+        x ^= x >> np.uint64(31)
+    return x
+
+
+def random_scores(keys: np.ndarray, seed: int, leg: int) -> np.ndarray:
+    """Uniform [0, 1) scores, one per (seed, leg, sid, session) key: a pure hash, so a row's
+    score never depends on row order or on which other rows exist (deterministic, chunking-
+    invariant). Top 53 bits → exact float64."""
+    salt = ((seed & _MASK) ^ ((leg + 1) * _GOLD)) & _MASK
+    salt_arr = _mix64(np.array([salt], dtype=np.uint64))
+    u = _mix64(keys ^ salt_arr[0])
+    return (u >> np.uint64(11)).astype(np.float64) / float(1 << 53)
+
+
+class RandomRankStrategy:
+    """`random_select` of a rebalance-mode rule through the full engine: the base
+    rule's own panel (`BasePanels`: universe, candidates `c`/`c_s`, weights, groups,
+    `beta_h`, exit columns) with ONLY the ranking replaced — `score` (and `score_s`) become
+    seeded hash scores (`random_scores`) on the candidate rows and `e`/`e_s` the per-session
+    top `top_n` / `top_n_short` by that score (ties by sid). Exit / sizing / portfolio specs
+    and `state_exit` are the base rule's, so per-leg counts, `hold_rank` buffers, weights,
+    group caps, stops and rule exits, execution, hedge, vol target and re-weighting are the
+    rule's; selection is the only thing randomised. Scores are redrawn every session, so a
+    held name survives a rebalance iff its fresh random rank is within `hold_rank`."""
+
+    version = "1"
+
+    def __init__(self, name: str, panels: BasePanels, seed: int, params: Mapping[str, Any]) -> None:
+        self.name = name
+        self.display_name = name
+        self._panels = panels
+        self._base = panels.base
+        self._seed = seed
+        self._params = dict(params)
+        self.warmup_sessions = self._base.warmup_sessions
+        self.rule_text = f"random baseline {name}: random ranks over the rule's candidates"
+        pf = self._base.portfolio_spec()
+        self._legs = [("c", "score", "e", pf.top_n, 0)]
+        if pf.direction == "long_short":
+            self._legs.append(("c_s", "score_s", "e_s", pf.top_n_short, 1))
+
+    @property
+    def params(self) -> Mapping[str, Any]:
+        return self._params
+
+    def validate(self, cfg: EngineConfig) -> None:
+        self._base.validate(cfg)
+
+    def _randomised(self, chunk: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+        p = self._panels.get(chunk, ctx)
+        n = p.height
+        cols = []
+        for flag, score, e, top_n, leg in self._legs:
+            idx, day, keys = self._panels.keys(flag)
+            sc = random_scores(keys, self._seed, leg)
+            full = np.full(n, np.nan)
+            full[idx] = sc
+            sel = np.zeros(n, dtype=bool)
+            if len(idx) and top_n is not None:
+                order = np.lexsort((idx, sc, day))  # by session, score, sid (row order)
+                d = day[order]
+                starts = np.r_[0, np.flatnonzero(np.diff(d)) + 1]
+                rank = np.arange(len(d)) - np.repeat(starts, np.diff(np.r_[starts, len(d)]))
+                sel[idx[order[rank < top_n]]] = True
+            elif len(idx):
+                sel[idx] = True
+            cols += [
+                pl.Series(score, full, dtype=pl.Float64).fill_nan(None),
+                pl.Series(e, sel, dtype=pl.Boolean),
+            ]
+        return p.with_columns(cols)
+
+    def prepare(self, chunk: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+        schema = panel_schema(required_extensions(self.portfolio_spec(), self.sizing_spec()))
+        return self._randomised(chunk, ctx).select(list(schema))
+
+    def prepare_with_state(self, chunk: pl.DataFrame, ctx: PanelContext) -> pl.DataFrame:
+        return self._randomised(chunk, ctx)
+
+    def state_exit(self, held: pl.DataFrame) -> pl.Series | None:
+        return self._base.state_exit(held)
+
+    def exit_spec(self) -> ExitSpec:
+        return self._base.exit_spec()
+
+    def sizing_spec(self) -> SizingSpec:
+        return self._base.sizing_spec()
+
+    def portfolio_spec(self) -> PortfolioSpec:
+        return self._base.portfolio_spec()
+
+
+def simulate_batch(
+    store: Store,
+    strategies: Sequence[Any],
+    cfg: EngineConfig,
+    start: dt.date,
+    end: dt.date,
+    *,
+    shash: str,
+    unlock: Any = None,
+    panels: BasePanels | None = None,
+    inputs: Any = None,
+) -> list[Any]:
+    """Run K seed strategies through the full engine in ONE pass over the store's chunks
+    (`engine.simulate_store` semantics, state carried per seed; the chunk inputs and the base
+    rule's panel are built once per chunk, not once per seed). Writes nothing. `shash`: the
+    hash the store's holdout read check binds to (the base rule's, as `load_market`).
+    Returns the finished `SimState`s; their portfolio events are dropped chunk by chunk
+    (memory: K books × events), trades / equity / counters are kept."""
+    from trdl.engine.engine import (
+        _hindsight_uncertain,
+        _prepared_inputs,
+        finish,
+        new_state,
+        simulate,
+    )
+
+    strats = [engine_strategy(s) for s in strategies]
+    for s in strats:
+        Plan.of(s)
+    classes = store.delist_classifier()
+    states = [new_state(cfg, classes) for _ in strats]
+    delisted = dict(store.delist_info().iter_rows())
+    succ = successor_map(store.successors())
+    uncertain = _hindsight_uncertain(store.paths)
+    warm = max([cfg.warmup_sessions, *(s.warmup_sessions for s in strats)])
+    for sim_inputs, _ in _prepared_inputs(
+        store, cfg, start, end, warm, unlock, shash, None, inputs, delisted, succ, uncertain
+    ):
+        if panels is not None and sim_inputs.sessions:
+            frame = sim_inputs.strategy_frame()
+            panels.get(frame, panel_context(sim_inputs, frame))
+            del frame
+        for s, st in zip(strats, states, strict=True):
+            simulate(sim_inputs, s, cfg, st, finalize=False)
+            st.portfolio.events.clear()
+        del sim_inputs
+    for st in states:
+        if st.last_session is None:
+            raise ValueError(f"no sessions in {start}..{end}")
+        finish(st)
+    return states
+
+
+def engine_result(state: Any) -> FastResult:
+    """A finished engine `SimState` as a `FastResult` (equity values, `TradeRecord`s,
+    counters) for `baselines.distribution`."""
+    return FastResult([r.equity for r in state.equity], list(state.trades), Counter(state.counters))
 
 
 # --------------------------------------------------------------------------- simulator
@@ -615,7 +951,10 @@ def _group(picks: Picks) -> dict[int, list[tuple[int, float, int]]]:
 
 
 def simulate_picks(m: Market, picks: Picks, rules: SimRules, cfg: EngineConfig) -> FastResult:
-    """Run one seed's picks with the engine's daily-mode rules (module docstring)."""
+    """Run one seed's picks with the engine's daily-mode rules (module docstring). Refuses
+    rules it cannot express (`SimRules.fast_ok`: two legs, close fills, hedge)."""
+    if not rules.fast_ok or picks.short is not None:
+        raise ValueError("simulate_picks: rules need the full engine (baseline fast_expressible)")
     cash = float(cfg.initial_cash)
     pos: dict[int, _Pos] = {}
     pending: list[_Pending] = []
@@ -979,15 +1318,44 @@ def compare(
     return Comparison(seed_index, len(fast.trades), len(trades), same, eq, fd, dict(fast.counters))
 
 
+def compare_engine(
+    batched: FastResult, trades: Sequence[Any], equity: Sequence[float], seed_index: int
+) -> Comparison:
+    """A batched full-engine seed (`simulate_batch` → `engine_result`) vs the same seed run
+    alone through `run_backtest`: identical trade decisions, fills and equity expected."""
+
+    def key(t: Any) -> tuple[Any, ...]:
+        return (t.sid, t.signal_session, t.entry_session, t.exit_session, int(t.shares_entry),
+                t.exit_reason)  # fmt: skip
+
+    same = [key(t) for t in batched.trades] == [key(t) for t in trades]
+    eq = max((_rel(a, b) for a, b in zip(batched.equity, equity, strict=False)), default=0.0)
+    if len(batched.equity) != len(equity):
+        eq = math.inf
+    fd = 0.0
+    if same:
+        for a, b in zip(batched.trades, trades, strict=True):
+            fd = max(fd, _rel(a.entry_fill, b.entry_fill), _rel(a.exit_fill, b.exit_fill))
+    return Comparison(seed_index, len(batched.trades), len(trades), same, eq, fd,
+                      dict(batched.counters))  # fmt: skip
+
+
 __all__ = [
+    "BasePanels",
     "Comparison",
     "FastResult",
     "FastTrade",
     "Market",
     "Picks",
     "RandomPicksStrategy",
+    "RandomRankStrategy",
     "SimRules",
     "compare",
+    "compare_engine",
+    "engine_result",
+    "fast_expressible",
     "load_market",
+    "random_scores",
+    "simulate_batch",
     "simulate_picks",
 ]

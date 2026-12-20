@@ -19,7 +19,8 @@ Invariants.
   or delisted earlier have no member row at t and cannot influence it. Truncating the data after
   t leaves values at t unchanged (exactly, given the same input values at t).
 * **Nulls.** A member whose `x` is null or non-finite is excluded from the statistic (`m` counts
-  only finite values) and its own per-row result (`rank`, `percentile`, `xs_zscore`) is null.
+  only finite values) and its own per-row result (`rank`, `percentile`, `xs_zscore`,
+  `winsorize`) is null.
   Rows outside the set get null per-row results. Non-finite results → null.
 * **Determinism / ties.** `rank` is the ascending *average* rank (ties share the mean of their
   ordinal positions), which does not depend on row order, so no arbitrary tie-break exists.
@@ -130,6 +131,29 @@ def xs_zscore(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.
     return _grouped(_finite(z), by)
 
 
+WINSOR_P_MIN = 0.0  # exclusive
+WINSOR_P_MAX = 0.5  # exclusive
+
+
+def winsorize(x: pl.Expr, mask: str | pl.Expr, by: pl.Expr | None = None, *, p: float) -> pl.Expr:
+    """`x` clipped to `[q(p), q(1 − p)]` of the session's (group's) finite members (L4).
+
+    `q` is the *linear-interpolation* quantile of the m finite member values sorted ascending
+    (Polars ``quantile(·, "linear")``, = numpy's default / Hyndman–Fan type 7): position
+    ``h = (m − 1)·q`` (0-based), value ``v[⌊h⌋] + (h − ⌊h⌋)·(v[⌊h⌋+1] − v[⌊h⌋])``. Order-free,
+    hence deterministic. No minimum group size: m = 1 returns the value itself, m = 2 pulls
+    both ends towards each other by p of their gap. ``0 < p < 0.5`` (checked by the DSL
+    checker, E309; re-checked here). Output has `x`'s dimension; non-members, null/non-finite
+    `x` and null group keys → null. Same-session only, so truncation after t leaves t unchanged.
+    """
+    if not WINSOR_P_MIN < p < WINSOR_P_MAX:
+        raise ValueError(f"winsorize: p must be in (0, 0.5), got {p}")
+    v = _member_values(x, mask)
+    lo = v.quantile(p, "linear").over(_part(by))
+    hi = v.quantile(1.0 - p, "linear").over(_part(by))
+    return _grouped(_finite(v.clip(lo, hi)), by)
+
+
 def universe_count(mask: str | pl.Expr, by: pl.Expr | None = None) -> pl.Expr:
     """Size of the session's set (members with a bar), broadcast to every row. Float64."""
     return _grouped(_mask(mask).cast(pl.Float64).sum().over(_part(by)), by)
@@ -186,6 +210,7 @@ __all__ = [
     "rank",
     "resolve_ticker",
     "universe_count",
+    "winsorize",
     "xs_mean",
     "xs_median",
     "xs_zscore",

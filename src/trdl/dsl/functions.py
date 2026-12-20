@@ -78,9 +78,11 @@ class Arg:
     ``string`` a string literal; ``list`` a ``[...]`` of strings;
     ``const`` a constant expression (literals/params) of dimension ``dims``;
     ``flag`` a ``true``/``false`` literal.
-    ``max`` caps a window/sessions argument (E303); ``choices`` restricts a string literal
-    (E302). ``omit_default``: the canonical form drops the argument when it equals its
-    default, so adding it to an existing function does not change existing rule hashes.
+    ``max`` caps a window/sessions argument (E303); ``open_range`` bounds every value of a
+    ``const`` argument over its param grid to an open interval (E309); ``choices`` restricts a
+    string literal (E302). ``omit_default``: the canonical form drops the argument when
+    it equals its default, so adding it to an existing function does not change existing rule
+    hashes.
     A ``default`` makes the argument optional: a *leading* optional positional is skipped when
     fewer positionals are given (``sma(20)`` ≡ ``sma(close, 20)``).
     """
@@ -94,6 +96,7 @@ class Arg:
     max: int | None = None
     choices: tuple[str, ...] | None = None
     omit_default: bool = False
+    open_range: tuple[float, float] | None = None  # const: every grid value in (lo, hi), E309
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +316,12 @@ def _spec_list() -> list[FunctionSpec]:
     add(name="xs_zscore", category="xs", result=NUMBER, args=(_x(), by), impl=xs.xs_zscore)
     add(name="xs_mean", category="xs", result="=x", args=(_x(), by), impl=xs.xs_mean)
     add(name="xs_median", category="xs", result="=x", args=(_x(), by), impl=xs.xs_median)
+    add(name="winsorize", category="xs", result="=x",
+        args=(_x(), Arg("p", "const", dims=frozenset({NUMBER}),
+                        open_range=(xs.WINSOR_P_MIN, xs.WINSOR_P_MAX)), by),
+        impl=xs.winsorize,
+        doc="x clipped to its [p, 1 − p] linear-interpolation quantiles over the session's "
+            "set (group); 0 < p < 0.5 (L4)")  # fmt: skip
     add(name="universe_count", category="xs", result=NUMBER, args=(by,),
         impl=xs.universe_count)  # fmt: skip
 

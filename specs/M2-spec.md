@@ -243,6 +243,7 @@ All functions are backward-looking (register only `lookback ≥ 0`, no negative 
 | `xs_zscore(x)` | number | `(x − mean)/stdev` across the set (ddof 1); m < 3 → null |
 | `xs_mean(x)`, `xs_median(x)` | dim x | broadcast to every row |
 | `universe_count()` | number | size of the set |
+| `winsorize(x, p)` | dim x | `x` clipped to `[q(p), q(1−p)]` of the set's finite values; `q` = linear-interpolation quantile (Polars `"linear"`, numpy default); `0 < p < 0.5`, a constant (literal or param), else E309; no minimum m; accepts `by=` like the others (added L4, Phase 2 §6) |
 
 **Market / other securities** (same session only):
 
