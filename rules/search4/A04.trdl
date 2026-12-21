@@ -1,0 +1,14 @@
+name: a04_trust_expiry
+direction: short
+params:
+  hold = 40d range 20d..60d step 20d
+universe: price > 5 and median_dollar_volume(20) > 2M
+entry:
+  when: any(sic == 6770, 63) and filed("8-K", within=5d, items=["2.01"]) and close < 10
+  rank: avg_dollar_volume(20) desc
+exit:
+  stop: 30%
+  max_hold: hold
+size: 3% of equity
+portfolio:
+  max_positions: 20

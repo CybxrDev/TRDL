@@ -1,0 +1,14 @@
+name: a05_overnight_attention
+params:
+  multiple = 4 range 3..5 step 1
+universe: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: volume > multiple * avg_volume(20)[1] and return(1) > 10% and close > low + 0.8 * (high - low)
+  rank: volume / avg_volume(20)[1] desc
+exit:
+  max_hold: 0d
+size: 5% of equity
+portfolio:
+  max_positions: 10
+  execution: next_close
+  exit_execution: next_open

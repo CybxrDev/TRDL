@@ -30,6 +30,13 @@
   </div>
 </div>
 
+{% if rec.kind == "intraday" %}
+<section aria-label="Intraday timing">
+  <h2>Intraday schedule</h2>
+  <p>Signal {{ rec.params.signal }} ET · Entry {{ rec.entry_time }} ET · Scheduled exit {{ rec.params.exit }} ET</p>
+  <p class="muted">The signal uses completed minutes before the cutoff. Fills use minute bars and estimated costs. Any short trades assume borrow availability.</p>
+</section>
+{% endif %}
 <section class="tiles" aria-label="Development metrics">
   <div class="tile tile-key"><div class="tile-label">Sharpe (dev, ann.)</div><div class="tile-value {{ m.sharpe|r_sign }}">{{ m.sharpe|r_num }}</div><div class="tile-note">net of default costs</div></div>
   <div class="tile"><div class="tile-label">CAGR (dev)</div><div class="tile-value {{ m.cagr|r_sign }}">{{ m.cagr|r_pct }}</div><div class="tile-note">total {{ m.total_return|r_pct }}</div></div>
@@ -54,8 +61,8 @@
 <ul class="plain">
   <li>Main dev backtest (counted trial): <code>{{ rec.main_run_id }}</code>{% if 'results' in views %} · <a href="/runs/{{ rec.main_run_id }}">results</a>{% endif %}{% if 'trades' in views %} · <a href="/runs/{{ rec.main_run_id }}/trades">trades</a>{% endif %}</li>
   <li>2× costs variant: <code>{{ rec.cost2_run_id }}</code>{% if 'results' in views %} · <a href="/runs/{{ rec.cost2_run_id }}">results</a>{% endif %}</li>
-  <li>Baselines: {% if rec.baselines_skipped %}skipped (fail-fast: {{ (rec.fail_fast_failed or [])|join(", ") }} failed, so S5 was not run){% endif %}{% for b in rec.baseline_run_ids or [] %}<code>{{ b }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>
+  <li>Baselines: {% if rec.kind == "intraday" %}{{ rec.seeds }} random stock selections requested, matched by session and order count. {{ rec.random_sharpes|length }} completed.{% if rec.random_errors %} A missing control invalidates S5.{% endif %} See <code>screen.json</code> for their Sharpe ratios.{% endif %}{% if rec.baselines_skipped %}skipped (fail-fast: {{ (rec.fail_fast_failed or [])|join(", ") }} failed, so S5 was not run){% endif %}{% for b in rec.baseline_run_ids or [] %}<code>{{ b }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>
 </ul>
-{% if rec.verdict == 'PASS' %}<p><a class="button" href="/run">Run the full research evaluation</a></p>{% endif %}
+{% if rec.verdict == 'PASS' and rec.kind != 'intraday' %}<p><a class="button" href="/run">Run the full research evaluation</a></p>{% endif %}
 {% if rec.timings_s %}<p class="muted small">Timings: {% for k, v in rec.timings_s.items() %}{{ k }} {{ "%.0f"|format(v) }} s{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% endblock %}

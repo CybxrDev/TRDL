@@ -1,0 +1,9 @@
+name = "i04_volume_shock"
+signal = "10:00"
+exit = "15:50"
+rank = "burst"
+direction = "short"
+[minimum]
+burst = 2.0
+intraday = 0.02
+range_position = 0.9

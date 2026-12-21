@@ -1,0 +1,16 @@
+name: b03_gradual_information
+params:
+  n = 30 range 20..40 step 10
+universe: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: return(126)[21] > 10%
+  rank: count(return(1) > 0,126)[21] - count(return(1) < 0,126)[21] desc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60
+  max_per_sector: 6
+  hedge: SPY

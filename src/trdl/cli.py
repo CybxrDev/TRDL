@@ -1580,6 +1580,9 @@ def build_parser() -> argparse.ArgumentParser:
     _register_ensemble(top)
     _register_edgar(top)
     _register_minutes(top)
+    from trdl.intraday.cli import register as register_intraday
+
+    register_intraday(top)
     _register_baselines(top)
     _register_walkforward(top)
     _register_stability_regimes(top)

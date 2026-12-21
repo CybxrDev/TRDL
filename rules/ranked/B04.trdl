@@ -1,0 +1,16 @@
+name: b04_cash_quality
+params:
+  n = 30 range 20..40 step 10
+universe: price > 10 and median_dollar_volume(20) > 10M and (sic2 < 60 or sic2 > 67)
+entry:
+  when: balance("total_assets") > 0 and balance("total_assets",years_ago=1) > 0 and fundamental("operating_cash_flow") > 0
+  rank: percentile(fundamental("operating_cash_flow") / balance("total_assets")) + percentile(fundamental("operating_cash_flow") / balance("total_assets") - fundamental("operating_cash_flow",years_ago=1) / balance("total_assets",years_ago=1)) - percentile(balance("total_liabilities") / balance("total_assets")) desc top n
+exit:
+  stop: 25%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60
+  max_per_sector: 6
+  hedge: SPY

@@ -1,0 +1,9 @@
+name = "i05_late_recovery"
+signal = "15:45"
+exit = "15:58"
+rank = "relative"
+order = "asc"
+[minimum]
+last_30 = 0.002
+[maximum]
+relative = -0.02

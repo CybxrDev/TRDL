@@ -53,8 +53,10 @@ DATE_COLS = frozenset(
     {"signal_session", "entry_session", "exit_signal_session", "exit_session",
      "last_raw_close_date"}
 )  # fmt: skip
-BOOL_COLS = frozenset({"identity_uncertain", "suspect_corporate_action", "rename_basis_mismatch"})
-INT_COLS = frozenset({"trade_id", "holding_sessions"})
+BOOL_COLS = frozenset(
+    {"identity_uncertain", "suspect_corporate_action", "rename_basis_mismatch", "delayed"}
+)
+INT_COLS = frozenset({"trade_id", "holding_sessions", "holding_minutes"})
 TEXT_COLS = frozenset(
     {"sid", "ticker_entry", "ticker_exit", "entry_src", "exit_src", "exit_reason",
      "delist_class", "split_basis_note", "renamed_from", "signal_src", "exit_levels_kind",
@@ -224,7 +226,7 @@ def filter_rows(rows: Sequence[dict[str, Any]], q: Query) -> list[dict[str, Any]
     col = SORTS[q.sort]
 
     def key(r: Mapping[str, Any]) -> tuple[int, Any]:
-        v = r.get(col)
+        v = r.get("holding_minutes", r.get(col)) if q.sort == "hold" else r.get(col)
         bad = v is None or (isinstance(v, float) and math.isnan(v))
         return (1, 0) if bad else (0, v)
 
@@ -237,7 +239,8 @@ def filter_rows(rows: Sequence[dict[str, Any]], q: Query) -> list[dict[str, Any]
 def stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     pnl = [r["net_pnl"] for r in rows if isinstance(r.get("net_pnl"), float)]
     ret = [r["net_return_pct"] for r in rows if isinstance(r.get("net_return_pct"), float)]
-    hold = sorted(r["holding_sessions"] for r in rows if isinstance(r.get("holding_sessions"), int))
+    holds = (r.get("holding_minutes", r.get("holding_sessions")) for r in rows)
+    hold = sorted(v for v in holds if isinstance(v, int))
     return {
         "n": len(rows),
         "net_pnl": sum(pnl) if pnl else None,
@@ -488,6 +491,20 @@ async def trade_card(request: Request, run_id: str, n: int) -> HTMLResponse:
     if idx is None:
         raise HTTPException(404, "no such trade in this run")
     t = rows[idx]
+    if "entry_time" in tf.columns:
+        return render(
+            request,
+            "trade_card.html",
+            {
+                "run": run,
+                "run_id": run_id,
+                "t": t,
+                "side": _side(t),
+                "has": set(tf.columns),
+                "prev_id": rows[idx - 1].get("trade_id") if idx > 0 else None,
+                "next_id": rows[idx + 1].get("trade_id") if idx + 1 < len(rows) else None,
+            },
+        )
     bars = guarded_bars(settings, run, t, calendar_sessions(request))
     bar_rows = []
     for b in bars.rows:

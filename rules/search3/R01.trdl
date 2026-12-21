@@ -1,0 +1,18 @@
+name: r01_volatility_carry
+direction: short
+params:
+  window = 5 range 3..7 step 2
+universe:
+  types: ETF, ETV
+  tickers: UVXY, VIXY, VIXM
+  where: avg_dollar_volume(20) > 5M
+entry:
+  when: of("SPY", close > sma(100)) and of("VIXY", return(window)) < of("VIXM", return(window))
+  rank: volatility(20) desc top 2
+exit:
+  when: of("SPY", close < sma(100)) or of("VIXY", return(window)) > of("VIXM", return(window))
+  stop: 20%
+  max_hold: 10d
+size: 5% of equity
+portfolio:
+  max_positions: 2
