@@ -35,6 +35,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 
@@ -365,7 +366,9 @@ def prefill(
     bare = replace(
         settings, massive_api_key=None, massive_s3_access_key=None, massive_s3_secret_key=None
     )
-    with ProcessPoolExecutor(max_workers=n) as ex:
+    # Forking a process after Polars starts its thread pool can deadlock on Linux.
+    # Use fresh workers, as in the evaluation runner.
+    with ProcessPoolExecutor(max_workers=n, mp_context=get_context("spawn")) as ex:
         return dict(ex.map(_prefill_one, [bare] * len(sessions), sessions))
 
 

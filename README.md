@@ -1,6 +1,6 @@
 # TRDL
 
-**V2** — See the [intraday workflow](docs/INTRADAY.md) for minute signals, same-session fills, dashboard results and development screening. The original daily workflow remains available.
+**V2** — See the [intraday workflow](docs/INTRADAY.md) for minute signals, same-session fills, dashboard results and development screening. The [six-rule pilot](reports/strategy_search/intraday_pilot.md) finished with no qualifiers. The original daily workflow remains available.
 
 TRDL is a trading-rule definition language plus a backtesting engine built to be honest. It
 tests rules on about 10 years of US stock daily bars from massive.com (formerly Polygon). Its
