@@ -1,0 +1,14 @@
+name = "j04_failed_gap_short"
+universe = "inplay"
+direction = "short"
+signal = "10:00"
+exit = "15:58"
+rank = "gap"
+stop_range = 0.5
+halt_haircut = 0.1
+[minimum]
+rel_volume = 2.0
+gap = 0.04
+[maximum]
+vwap_deviation = -0.002
+intraday = -0.005

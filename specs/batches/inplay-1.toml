@@ -1,0 +1,23 @@
+name = "inplay-1"
+seeds = 50
+cap = 146
+
+[[rule]]
+file = "rules/inplay/J01.toml"
+strategy_hash = "2692628a3b83ae6ee0851743c285281b23e761f18dd3bb07a02cf1ebc70ef745"
+
+[[rule]]
+file = "rules/inplay/J02.toml"
+strategy_hash = "a1970d8f199fdc98153219db4a6c757dcd7a3be6465a1439db03cffd832cd6cd"
+
+[[rule]]
+file = "rules/inplay/J03.toml"
+strategy_hash = "3137815ac7c95b2ed76b10b79dc94c4b3c3c6e53697104f438c01aed904bc8eb"
+
+[[rule]]
+file = "rules/inplay/J04.toml"
+strategy_hash = "529e80a043b881a5bcc7c5dcd460b50c074df545296fa75e3ebbf96712fce1b7"
+
+[[rule]]
+file = "rules/inplay/J05.toml"
+strategy_hash = "c7840333f1db550e14f03ba4bbd76ff8cb0e78ecbdcde2e14914df0b5ff067ce"

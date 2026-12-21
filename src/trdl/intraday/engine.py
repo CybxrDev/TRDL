@@ -81,6 +81,8 @@ def market(frame: pl.DataFrame, days: list[dt.date], rule: Rule) -> list[Session
     chosen = select(frame, rule)
     pools = defaultdict(list)
     orders = defaultdict(list)
+    if "exit_reason" not in frame.columns:
+        frame = frame.with_columns(exit_reason=pl.lit("time"))
     keys = (
         "session",
         "ticker",
@@ -96,6 +98,7 @@ def market(frame: pl.DataFrame, days: list[dt.date], rule: Rule) -> list[Session
         "exit_typical",
         "exit_volume",
         "exit_minute",
+        "exit_reason",
     )
     rows = frame.select(*keys, score=pl.col(rule.rank)).to_dicts()
     for r in rows:
@@ -124,6 +127,8 @@ class Result:
             total_return=metrics.total_return(eq, CFG.initial_cash),
             gross_pnl=sum(t["gross_pnl"] for t in self.trades),
             net_pnl=eq[-1] - CFG.initial_cash,
+            stop_exits=sum(t["exit_reason"] == "stop" for t in self.trades),
+            halt_exits=sum(t["exit_reason"] == "halt" for t in self.trades),
             delayed_exits=sum(t["delayed"] for t in self.trades),
             high_exit_participation=sum(
                 t["exit_participation"] > CFG.max_participation for t in self.trades
@@ -152,7 +157,11 @@ def _trade(row: dict, rule: Rule, budget: float, multiplier: int) -> dict | None
         return None
     if row["exit_open"] is None:
         raise UnresolvedExit(f"no liquid exit before close for {row['sid']} on {row['session']}")
-    if not rule.enter == row["entry_minute"] < rule.leave <= row["exit_minute"]:
+    timed = row["exit_reason"] == "time"
+    ordered = (
+        rule.leave <= row["exit_minute"] if timed else rule.enter <= row["exit_minute"] < rule.leave
+    )
+    if not (rule.enter == row["entry_minute"] < rule.leave and ordered):
         raise ValueError("invalid order of execution minutes")
 
     def fill(phase: str, buy: bool, qty: int) -> tuple[float, float, float]:
@@ -191,7 +200,7 @@ def _trade(row: dict, rule: Rule, budget: float, multiplier: int) -> dict | None
         exit_session=row["session"],
         exit_time=clock(row["exit_minute"]),
         delayed=row["exit_minute"] > rule.leave,
-        exit_reason="time",
+        exit_reason=row["exit_reason"],
         exit_ref_raw=ref_out,
         exit_fill=exit_price,
         exit_commission_and_fees=exit_fee,

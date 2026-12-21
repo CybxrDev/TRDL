@@ -1,0 +1,10 @@
+name = "j05_closing_momentum"
+universe = "inplay"
+signal = "15:30"
+exit = "15:58"
+rank = "relative"
+halt_haircut = 0.1
+[minimum]
+rel_volume = 2.0
+relative = 0.02
+range_position = 0.8

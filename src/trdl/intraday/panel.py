@@ -20,17 +20,21 @@ from trdl.minute.cache import GIB, _atomic_write
 from trdl.minute.sessions import n_regular_minutes
 
 
-def load_day(settings: Settings, day: dt.date, manifest: str) -> tuple[pl.DataFrame, list[dict]]:
-    meta = inspect_day(settings, day, manifest)
-    return pl.read_parquet(_paths(settings, day)[0]), meta["universe"]
+def load_day(
+    settings: Settings, day: dt.date, manifest: str, universe: str = "liquid"
+) -> tuple[pl.DataFrame, list[dict]]:
+    meta = inspect_day(settings, day, manifest, universe)
+    return pl.read_parquet(_paths(settings, day, universe)[0]), meta["universe"]
 
 
-def features(settings: Settings, day: dt.date, cutoff: int) -> pl.DataFrame:
+def features(
+    settings: Settings, day: dt.date, cutoff: int, universe: str = "liquid"
+) -> pl.DataFrame:
     guard(day)
     if cutoff > n_regular_minutes(day):
         raise ValueError("snapshot follows the session close")
-    frame, universe = load_day(settings, day, Store(settings).snapshot_hash())
-    return snapshot(frame, universe, cutoff)
+    frame, names = load_day(settings, day, Store(settings).snapshot_hash(), universe)
+    return snapshot(frame, names, cutoff)
 
 
 def _year(
@@ -38,7 +42,7 @@ def _year(
 ) -> tuple[pl.DataFrame, list[dict]]:
     records = []
     for day in days:
-        meta = inspect_day(settings, day, manifest)
+        meta = inspect_day(settings, day, manifest, rule.universe)
         records.append(
             {
                 key: meta[key]
@@ -46,9 +50,12 @@ def _year(
             }
         )
     # Execution columns are joined on the left only after the feature cutoff.
-    key = sha256_json([1, manifest, records, rule.cutoff, rule.leave])
+    exits = [rule.direction, rule.stop_range, rule.target_range, rule.halt_haircut]
+    plain = exits[1:] == [None] * 3
+    key = sha256_json([2, manifest, records, rule.cutoff, rule.leave, None if plain else exits])
     root = settings.ensure_writable(settings.data_dir / "cache" / "intraday" / "panels")
-    target = root / f"{days[0].year}-{rule.cutoff}-{rule.leave}.parquet"
+    tag = rule.universe + ("" if plain else "-" + sha256_json(exits)[:8])
+    target = root / f"{days[0].year}-{tag}-{rule.cutoff}-{rule.leave}.parquet"
     side = target.with_suffix(".json")
     if side.is_file() and target.is_file():
         try:
@@ -61,7 +68,7 @@ def _year(
     for day, record in zip(days, records, strict=True):
         if rule.leave >= n_regular_minutes(day):
             continue
-        path, meta_path = _paths(settings, day)
+        path, meta_path = _paths(settings, day, rule.universe)
         payload = path.read_bytes()
         names = json.loads(meta_path.read_text())["universe"]
         if (
@@ -71,7 +78,8 @@ def _year(
             raise ValueError(f"intraday cache changed while reading {day}")
         minutes = pl.read_parquet(io.BytesIO(payload))
         signals = snapshot(minutes, names, rule.cutoff)
-        fills = execution(minutes, rule.enter, rule.leave)
+        ranges = {r["ticker"]: r["day_range"] for r in names if r.get("day_range")}
+        fills = execution(minutes, rule.enter, rule.leave, rule, ranges)
         frames.append(
             signals.join(fills, on="ticker", how="left", validate="1:1").with_columns(
                 session=pl.lit(day)

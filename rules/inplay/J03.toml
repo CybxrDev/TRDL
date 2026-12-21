@@ -1,0 +1,11 @@
+name = "j03_confirmed_breakout"
+universe = "inplay"
+signal = "10:30"
+exit = "15:58"
+rank = "rel_volume"
+stop_range = 0.5
+halt_haircut = 0.1
+[minimum]
+rel_volume = 2.0
+breakout_30 = 0.002
+vwap_deviation = 0.0

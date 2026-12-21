@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import json
 import shutil
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,6 +17,7 @@ from trdl.config import Settings
 from trdl.data.store import Store
 from trdl.engine.engine import with_pit_attrs
 from trdl.hashing import canonical_json, sha256_bytes, sha256_file, sha256_json
+from trdl.intraday.signals import OPENING
 from trdl.minute.cache import GIB, _atomic_write
 from trdl.minute.read import find_minute_file, minute_roots, read_minute_file
 from trdl.minute.sessions import n_regular_minutes
@@ -24,6 +26,11 @@ from trdl.safeguards.periods import PERIODS, effective_periods, holdout_lock_sta
 
 FORMAT = 2
 LIMIT = 100
+MIN_MDV = 25e6
+# In play: among stocks over INPLAY_MDV, the INPLAY_LIMIT with the highest opening dollar volume
+# relative to their own previous INPLAY_LOOKBACK openings (at least INPLAY_MIN of them).
+INPLAY_MDV, INPLAY_LIMIT, INPLAY_LOOKBACK, INPLAY_MIN = 10e6, 50, 14, 10
+RANGE_SESSIONS = 14
 
 
 def guard(day: dt.date) -> None:
@@ -62,13 +69,17 @@ def minute_slice(settings: Settings, day: dt.date, tickers: list[str]) -> pl.Dat
 
 
 def prior_universe(
-    rows: pl.DataFrame, following: dict[dt.date, dt.date], limit: int = LIMIT
+    rows: pl.DataFrame,
+    following: dict[dt.date, dt.date],
+    limit: int | None = LIMIT,
+    min_mdv: float = MIN_MDV,
+    extra: tuple[str, ...] = (),
 ) -> pl.DataFrame:
     """Freeze the universe at the previous close. SPY is a comparison series only."""
     eligible = (
         (pl.col("type") == "CS")
         & (pl.col("close") > 5)
-        & (pl.col("mdv20_usd") >= 25e6)
+        & (pl.col("mdv20_usd") >= min_mdv)
         & ~pl.col("identity_uncertain")
         & ~pl.col("suspect_ca")
         & (pl.col("adv20_sh_sa") > 0)
@@ -79,7 +90,11 @@ def prior_universe(
         )
         .with_columns((pl.col("ticker") == "SPY").alias("benchmark"))
         .sort(["session", "benchmark", "mdv20_usd", "sid"], descending=[False, False, True, False])
-        .filter(pl.int_range(pl.len()).over(["session", "benchmark"]) < limit)
+        .filter(
+            pl.lit(True)
+            if limit is None
+            else pl.int_range(pl.len()).over(["session", "benchmark"]) < limit
+        )
         .select(
             pl.col("session").replace_strict(following).alias("session"),
             "sid",
@@ -87,12 +102,15 @@ def prior_universe(
             pl.col("close").alias("previous"),
             pl.col("mdv20_usd").alias("mdv"),
             (pl.col("adv20_sh_sa") * pl.col("S")).round(6).alias("adv"),
+            *extra,
         )
         .sort("session", "ticker")
     )
 
 
-def universes(store: Store, days: list[dt.date]) -> Iterator[tuple[dt.date, pl.DataFrame]]:
+def universes(
+    store: Store, days: list[dt.date], inplay: bool = False
+) -> Iterator[tuple[dt.date, pl.DataFrame]]:
     """Require the same valid symbol mapping. Exclude split and ex-dividend sessions."""
     guard(days[-1])
     calendar = store.sessions()
@@ -107,11 +125,21 @@ def universes(store: Store, days: list[dt.date]) -> Iterator[tuple[dt.date, pl.D
     ).unique()
     for chunk in store.iter_chunks(min(following), max(following), 32, None, None):
         frame = chunk.features().join(
-            chunk.bars.select("sid", "session", "ticker"), on=["sid", "session"]
+            chunk.bars.sort("sid", "session").select(
+                "sid",
+                "session",
+                "ticker",
+                # a ratio, so splits do not matter
+                day_range=((pl.col("high") - pl.col("low")) / pl.col("close"))
+                .rolling_mean(RANGE_SESSIONS)
+                .over("sid"),
+            ),
+            on=["sid", "session"],
         )
         prior = prior_universe(
             with_pit_attrs(frame, chunk.attrs),
             {d: following[d] for d in chunk.sessions if d in following},
+            **(dict(limit=None, min_mdv=INPLAY_MDV, extra=("day_range",)) if inplay else {}),
         )
         del frame
         active = (
@@ -132,9 +160,11 @@ def universes(store: Store, days: list[dt.date]) -> Iterator[tuple[dt.date, pl.D
                 yield day, blocks.get((day,), active.head(0))
 
 
-def _paths(settings: Settings, day: dt.date) -> tuple[Path, Path]:
+def _paths(settings: Settings, day: dt.date, universe: str = "liquid") -> tuple[Path, Path]:
     guard(day)
-    root = settings.ensure_writable(settings.data_dir / "cache" / "intraday" / str(day.year))
+    base = settings.data_dir / "cache" / "intraday"
+    base = base if universe == "liquid" else base / universe
+    root = settings.ensure_writable(base / str(day.year))
     return root / f"{day}.parquet", root / f"{day}.json"
 
 
@@ -144,8 +174,8 @@ def _source(settings: Settings, day: dt.date) -> tuple[Path, dict]:
     return src, dict(path=str(src), size=stat.st_size, mtime=stat.st_mtime_ns)
 
 
-def inspect_day(settings: Settings, day: dt.date, snapshot: str) -> dict:
-    path, side = _paths(settings, day)
+def inspect_day(settings: Settings, day: dt.date, snapshot: str, universe: str = "liquid") -> dict:
+    path, side = _paths(settings, day, universe)
     meta = json.loads(side.read_text())
     _, source = _source(settings, day)
     if (
@@ -161,7 +191,6 @@ def inspect_day(settings: Settings, day: dt.date, snapshot: str) -> dict:
 
 
 def build_day(settings: Settings, day: dt.date, prior: pl.DataFrame, snapshot: str) -> dict:
-    path, side = _paths(settings, day)
     records = prior.drop("session").to_dicts()
     try:
         cached = inspect_day(settings, day, snapshot)
@@ -169,8 +198,23 @@ def build_day(settings: Settings, day: dt.date, prior: pl.DataFrame, snapshot: s
             return cached
     except (ValueError, KeyError, OSError):
         pass
-    src, source = _source(settings, day)
+    source = _source(settings, day)[1]
     data = minute_slice(settings, day, prior["ticker"].to_list())
+    return _store(settings, day, snapshot, "liquid", source, data, records)
+
+
+def _store(
+    settings: Settings,
+    day: dt.date,
+    snapshot: str,
+    universe: str,
+    source: dict,
+    data: pl.DataFrame,
+    records: list[dict],
+    **more: object,
+) -> dict:
+    """Write one day's bars and sidecar. `source` was taken before the raw file was read."""
+    path, side = _paths(settings, day, universe)
     buf = io.BytesIO()
     data.write_parquet(buf, compression="zstd")
     payload = buf.getvalue()
@@ -181,9 +225,10 @@ def build_day(settings: Settings, day: dt.date, prior: pl.DataFrame, snapshot: s
         source=source,
         universe=records,
         universe_hash=sha256_json(records),
-        sha256=sha256_file(src),
+        sha256=sha256_file(Path(source["path"])),
         parquet_sha256=sha256_bytes(payload),
         rows=data.height,
+        **more,
     )
     if source != _source(settings, day)[1]:
         raise ValueError(f"source changed during read: {day}")
@@ -193,6 +238,80 @@ def build_day(settings: Settings, day: dt.date, prior: pl.DataFrame, snapshot: s
     _atomic_write(path, payload, settings)
     _atomic_write(side, canonical_json(meta).encode(), settings)
     return meta
+
+
+def opening_volume(minutes: pl.DataFrame, prior: pl.DataFrame) -> dict[str, float]:
+    """Dollar volume per sid over the first OPENING regular minutes (split-invariant)."""
+    first = minutes.filter(pl.col("minute").is_between(0, OPENING - 1) & (pl.col("volume") > 0))
+    value = (pl.col("close") * pl.col("volume")).sum()
+    joined = first.join(prior.select("ticker", "sid"), on="ticker")
+    return dict(joined.group_by("sid").agg(value).sort("sid").iter_rows())
+
+
+def choose_inplay(
+    prior: pl.DataFrame, today: dict[str, float], history: dict[str, deque[float]]
+) -> pl.DataFrame:
+    """The day's in-play names with `rel_volume`. Uses today's first OPENING minutes and earlier
+    days only, so it is known by 09:35, the earliest signal time a rule may have."""
+    rel = {
+        s: v / (sum(history[s]) / len(history[s]))
+        for s, v in today.items()
+        if len(history.get(s, ())) >= INPLAY_MIN and sum(history[s]) > 0
+    }
+    table = pl.DataFrame(
+        list(rel.items()), schema={"sid": pl.String, "rel_volume": pl.Float64}, orient="row"
+    )
+    named = prior.join(table, on="sid", how="left")
+    best = (
+        named.filter((pl.col("ticker") != "SPY") & pl.col("rel_volume").is_not_null())
+        .sort(["rel_volume", "sid"], descending=[True, False])
+        .head(INPLAY_LIMIT)
+    )
+    return pl.concat([best, named.filter(pl.col("ticker") == "SPY")]).sort("ticker")
+
+
+def build_inplay(
+    settings: Settings,
+    *,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+    workers: int = 1,
+    progress: Callable[[str], None] = print,
+) -> int:
+    """Build the in-play days in order. Each day's choice needs the openings before it, which are
+    kept in the sidecars, so an interrupted build resumes. `start`/`workers` are not supported."""
+    if start is not None or workers != 1:
+        raise ValueError("the in-play build runs in date order from the start with one worker")
+    store = Store(settings)
+    days = [d for d in dev_days(store) if end is None or d <= end]
+    if not days:
+        raise ValueError("no dev sessions in requested interval")
+    snapshot = store.snapshot_hash()
+    history: dict[str, deque[float]] = {}
+    count = 0
+    for day, prior in universes(store, days, inplay=True):
+        want = sha256_json(
+            [prior.drop("session").to_dicts(), {s: list(history[s]) for s in history}]
+        )
+        try:
+            meta = inspect_day(settings, day, snapshot, "inplay")
+            if meta["inputs"] != want:
+                raise ValueError("inputs changed")
+        except (ValueError, KeyError, OSError):
+            source = _source(settings, day)[1]
+            minutes = minute_slice(settings, day, prior["ticker"].to_list())
+            today = opening_volume(minutes, prior)
+            chosen = choose_inplay(prior, today, history)
+            data = minutes.filter(pl.col("ticker").is_in(chosen["ticker"].to_list()))
+            records = chosen.drop("session").to_dicts()
+            meta = _store(settings, day, snapshot, "inplay", source, data, records,
+                          inputs=want, openings=today, eligible=prior.height)  # fmt: skip
+        for s, v in meta["openings"].items():
+            history.setdefault(s, deque(maxlen=INPLAY_LOOKBACK)).append(v)
+        count += 1
+        if count == 1 or count % 100 == 0:
+            progress(f"{count}/{len(days)} {day}: {meta['eligible']} eligible, {meta['rows']} rows")
+    return count
 
 
 def dev_days(store: Store) -> list[dt.date]:

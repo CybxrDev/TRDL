@@ -29,6 +29,16 @@ Look under Screens on the dashboard or open `data/evals/<screen_id>/screen.md` a
 - The minute file must identify one row per ticker and minute. Require positive, internally consistent OHLC and positive volume. Regular hours must include 09:30, the last completed minute and at least 90% of elapsed minutes. The fixed opening windows need every bar in that window. Sparse premarket volume is a sum of observed prints from 04:00 to 09:29. Zero observed volume can also reflect missing coverage.
 - The cache under `data/cache/intraday/` contains a daily subset and reusable annual panels for each clock pair. The first development session has no prior universe. The disk floor still applies. Rebuild stale or damaged daily files with `build`. Timing panels regenerate from verified files on demand.
 
+## In-play universe, stops and halts (D-094)
+
+Build once with `uv run trdl intraday build --universe inplay` (date order, one worker, resumable). A rule opts in with `universe = "inplay"` and can then use:
+
+- `rel_volume`: first-five-minute dollar volume over the mean of the stock's previous 14 openings (at least 10). `day_range`: mean of (high − low) / close over the prior 14 sessions.
+- `stop_range`, `target_range`: exit distance from the entry open in multiples of `day_range`. The stop is live from the entry minute and wins ties. A gap through it fills at the minute's open. A target needs a trade beyond its level and is ignored in the entry minute.
+- `halt_haircut`: fraction lost beyond the last minute's worst price when a stock never trades again that day. Without it such an exit is an error, as in the pilot.
+
+Entries are still timed orders. A resting breakout order (enter whenever the range breaks) is not modeled.
+
 ## TOML inputs
 
 Require a unique descriptive `name`, a `signal` and an `exit` in HH:MM, and a `rank`. The name is excluded from the strategy hash. Defaults are `direction = "long"`, `order = "desc"`, `positions = 5` and `fraction = 0.1` of prior book equity per position. Short and ascending order are supported. Gross requested allocation cannot exceed one. Optional `[minimum]` and `[maximum]` tables apply inclusive limits to finite fields. Break ties by security ID. Missing fills never promote another candidate.

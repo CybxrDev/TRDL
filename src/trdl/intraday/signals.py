@@ -13,6 +13,8 @@ import polars as pl
 from trdl.hashing import sha256_json
 
 WINDOWS = (5, 15, 30)
+UNIVERSES = ("liquid", "inplay")  # intraday.data builds them
+OPENING = 5  # minutes of volume that choose the in-play stocks
 FEATURES = {
     "price",
     "pre_volume",
@@ -29,6 +31,8 @@ FEATURES = {
     "range_position",
     "spy_return",
     "range_pct",
+    "rel_volume",
+    "day_range",
     *(
         f"{key}_{n}"
         for n in WINDOWS
@@ -71,6 +75,12 @@ class Rule:
     fraction: float = 0.1
     minimum: dict[str, float] = field(default_factory=dict)
     maximum: dict[str, float] = field(default_factory=dict)
+    universe: str = "liquid"
+    # Distances from the entry open, in multiples of `day_range` (mean daily range, percent).
+    stop_range: float | None = None
+    target_range: float | None = None
+    # Extra loss when trading halts and never resumes that day. None = such an exit is an error.
+    halt_haircut: float | None = None
 
     @classmethod
     def load(cls, path: Path) -> Rule:
@@ -96,6 +106,13 @@ class Rule:
             raise ValueError("fraction must be positive with gross allocation at most one")
         if not isinstance(self.rank, str) or self.rank not in FEATURES | {"ridge"}:
             raise ValueError("unknown rank feature")
+        if self.universe not in UNIVERSES:
+            raise ValueError(f"universe must be one of {UNIVERSES}")
+        for x in (self.stop_range, self.target_range, self.halt_haircut):
+            if x is not None and (type(x) not in (float, int) or not 0 < x < 100):
+                raise ValueError("stop, target and halt distances must be positive numbers")
+        if self.halt_haircut is not None and self.halt_haircut >= 1:
+            raise ValueError("halt_haircut is a fraction below 1")
         for limits in (self.minimum, self.maximum):
             if not isinstance(limits, dict):
                 raise ValueError("minimum/maximum must be tables")
@@ -106,6 +123,11 @@ class Rule:
                     or not math.isfinite(value)
                 ):
                     raise ValueError(f"invalid threshold for {key}")
+        used = {*self.minimum, *self.maximum, self.rank}
+        if self.universe != "inplay" and (
+            used & {"rel_volume", "day_range"} or self.stop_range or self.target_range
+        ):
+            raise ValueError("rel_volume, day_range, stops and targets need universe = 'inplay'")
         for key in {*self.minimum, *self.maximum, self.rank}:
             if self.minimum.get(key, -math.inf) > self.maximum.get(key, math.inf):
                 raise ValueError(f"inverted thresholds for {key}")
@@ -128,9 +150,12 @@ class Rule:
 
     @property
     def body(self) -> dict:
+        """What is hashed. Fields added after the pilot appear only when set, so the hashes
+        registered for the pilot rules stay valid."""
         values = asdict(self)
         del values["name"]
-        return values
+        added = dict(universe="liquid", stop_range=None, target_range=None, halt_haircut=None)
+        return {k: v for k, v in values.items() if k not in added or v != added[k]}
 
     @property
     def digest(self) -> str:
@@ -207,6 +232,8 @@ def snapshot(minutes: pl.DataFrame, universe: list[dict], cutoff: int) -> pl.Dat
             "previous": pl.Float64,
             "mdv": pl.Float64,
             "adv": pl.Float64,
+            "rel_volume": pl.Float64,
+            "day_range": pl.Float64,
         },
     )
     return (
@@ -232,8 +259,19 @@ def snapshot(minutes: pl.DataFrame, universe: list[dict], cutoff: int) -> pl.Dat
     )
 
 
-def execution(minutes: pl.DataFrame, enter: int, leave: int) -> pl.DataFrame:
-    """An unfilled entry expires. An exit waits for the first liquid minute."""
+def execution(
+    minutes: pl.DataFrame,
+    enter: int,
+    leave: int,
+    rule: Rule | None = None,
+    ranges: dict[str, float] | None = None,
+) -> pl.DataFrame:
+    """An unfilled entry expires. A timed exit waits for the first liquid minute.
+
+    With a stop or target the first touch wins and the stop wins inside one minute. The entry
+    minute can hit the stop but never the target. A stop fills at the worse of its level and the
+    minute's open, a target at its level. With `halt_haircut`, a stock that never trades again
+    exits at the worst price of its last minute, less the haircut."""
     valid = _clean(minutes.filter(pl.col("minute") >= enter))
     cols = ("open", "typical", "volume", "minute")
     start = valid.filter(pl.col("minute") == enter).select(
@@ -243,5 +281,63 @@ def execution(minutes: pl.DataFrame, enter: int, leave: int) -> pl.DataFrame:
         valid.filter(pl.col("minute") >= leave)
         .group_by("ticker")
         .agg(*(pl.col(c).first().alias("exit_" + c) for c in cols))
+        .with_columns(exit_reason=pl.lit("time"))
     )
-    return start.join(end, on="ticker", how="left")
+    timed = start.join(end, on="ticker", how="left")
+    if rule is None or (rule.stop_range, rule.target_range, rule.halt_haircut) == (None,) * 3:
+        return timed
+    sign = -1 if rule.direction == "short" else 1
+    adverse, favourable = ("low", "high") if sign == 1 else ("high", "low")
+    worse = pl.min_horizontal if sign == 1 else pl.max_horizontal
+    dist = pl.DataFrame(
+        list((ranges or {}).items()), schema={"ticker": pl.String, "dist": pl.Float64}, orient="row"
+    )
+    path = (
+        valid.filter(pl.col("minute") < leave)
+        .join(start.select("ticker", "entry_open"), on="ticker")
+        .join(dist, on="ticker", how="left")
+        .sort("ticker", "minute")
+    )
+
+    def level(k: float | None, side: int) -> pl.Expr:
+        if k is None:
+            return pl.lit(None, dtype=pl.Float64)
+        return pl.col("entry_open") * (1 + side * k * pl.col("dist"))
+
+    path = path.with_columns(
+        stop=level(rule.stop_range, -sign), goal=level(rule.target_range, sign)
+    )
+    stopped = sign * (pl.col(adverse) - pl.col("stop")) <= 0
+    reached = (sign * (pl.col(favourable) - pl.col("goal")) > 0) & (pl.col("minute") > enter)
+    touch = (
+        path.with_columns(
+            exit_reason=pl.when(stopped).then(pl.lit("stop")).when(reached).then(pl.lit("target")),
+            ref=pl.when(stopped).then(worse("open", "stop")).otherwise(pl.col("goal")),
+        )
+        .filter(pl.col("exit_reason").is_not_null())
+        .group_by("ticker", maintain_order=True)
+        .first()
+    )
+    parts = [touch]
+    if rule.halt_haircut is not None:
+        parts.append(
+            path.join(end, on="ticker", how="anti")
+            .join(touch, on="ticker", how="anti")
+            .group_by("ticker", maintain_order=True)
+            .last()
+            .with_columns(
+                exit_reason=pl.lit("halt"), ref=pl.col(adverse) * (1 - sign * rule.halt_haircut)
+            )
+        )
+    early = pl.concat([p.select("ticker", "ref", "volume", "minute", "exit_reason") for p in parts])
+    early = early.select(
+        "ticker",
+        exit_open="ref",
+        exit_typical="ref",
+        exit_volume="volume",
+        exit_minute="minute",
+        exit_reason="exit_reason",
+    )
+    keep = timed.join(early, on="ticker", how="anti")
+    moved = start.join(early, on="ticker")
+    return pl.concat([keep, moved.select(keep.columns)]).sort("ticker")
