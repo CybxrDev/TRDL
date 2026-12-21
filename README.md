@@ -22,7 +22,8 @@ uv sync
 uv run trdl --help
 ```
 
-Settings are read from the environment first, then from a gitignored `.env` file:
+Settings are read from the environment first, then from a gitignored `.env` file. Copy the
+template with `cp .env.example .env` and fill in your own values:
 
 - `TRDL_RAW_ROOT` (required): the read-only raw archive. TRDL never writes under it.
 - `TRDL_DATA_DIR`: derived data. Default `./data`.
