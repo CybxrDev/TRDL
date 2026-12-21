@@ -24,7 +24,7 @@ from trdl.eval.screen import (
     new_screen_id,
     screen_evidence,
 )
-from trdl.eval.trials import counted_trials
+from trdl.eval.trials import count_raw, counted_trials, external_hashes
 from trdl.hashing import canonical_json, sha256_json
 from trdl.intraday.data import FORMAT, guard
 from trdl.intraday.engine import CFG, Result, Session, UnresolvedExit, market, simulate
@@ -130,7 +130,9 @@ def run(settings: Settings, rule: Rule, seeds: int = 50) -> dict:
     log = RunLog.from_settings(settings)
     trials = counted_trials(log.list_runs())
     identity = strategy_hash(rule)
-    if len(trials) >= TRIAL_CAP and all(t.strategy_hash != identity for t in trials):
+    external = external_hashes(log.path.parent)
+    known = external | {t.strategy_hash for t in trials}
+    if count_raw(trials, external) >= TRIAL_CAP and identity not in known:
         raise ValueError("global research trial cap reached")
     spec = resolve_period("dev")
     guard(spec.start)

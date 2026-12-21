@@ -1,0 +1,173 @@
+{
+ "note": "Screens run on another installation with the same raw data on 2026-12-20. Load with `trdl trials import`.",
+ "trials": [
+  {
+   "strategy_hash": "6d28e5f100534b8829a35c8bf5af6cab15bf3a5ba52b9a8a19f116c4e26afc6a",
+   "name": "r01_volatility_carry",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE3.md",
+   "dev_sharpe": 0.06,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "93d32ed76ab88006d300a679b5a41f82d6efc57de0230c2c9e40c3ba159bd68d",
+   "name": "r02_credit_rotation",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE3.md",
+   "dev_sharpe": 0.49,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "154625ff171cbf10e5ec212e1a705c516eb090e86eb5f1faca0636be8224f56b",
+   "name": "r03_sector_dislocation",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE3.md",
+   "dev_sharpe": -1.11,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "a16ca8cd61fc6bf4a41a1a4e264cd43d042cf3db60b27640fb1d9369d7d13f65",
+   "name": "e01_merger_convergence",
+   "registered_in": "specs/FILING_STUDY.md",
+   "dev_sharpe": -0.21,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "99c144a25b9cb98c39a11efd03db1d65d495b65f9912c39a69baa97af608cbb3",
+   "name": "e02_financing_pressure",
+   "registered_in": "specs/FILING_STUDY.md",
+   "dev_sharpe": -0.07,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "a95f63f300ae2c610853b8676f1163fab0c37c534783a5e73d320fdcba74ce51",
+   "name": "e03_blockholder_disclosure",
+   "registered_in": "specs/FILING_STUDY.md",
+   "dev_sharpe": -0.79,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "5351360727e73e63c7694817bc191d433365c7093bd15f6f18eb57cc85cc75ee",
+   "name": "a01_failed_gap",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": 0.46,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "7f45133b1a6cd7f73a3ded38391ea965802e312fcf4d00595eab2bba3fa79a52",
+   "name": "a02_lottery_reversal",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": 0.43,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "7149f4f50ef047ef1794a132a807a9eaa063ab1b356bae84ca36e9bcbd084878",
+   "name": "a03_trust_discount",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": -2.04,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "23b589096ce54662d59fc30f33fbf7662a9f95e7f71a5408d486a5f3ff429666",
+   "name": "a04_trust_expiry",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": -0.64,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "cef8bb2a66d8e652dcb5e9f4f0a3d27e4b2a9d2cb13b7f40cd283c9dcb077dea",
+   "name": "a05_overnight_attention",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": -0.19,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "b3120b1d0b18760d35ebafaeb5907a50599b79d65e3205335d50fcffdecc785e",
+   "name": "a06_sales_acceleration",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": 0.3,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "66da17289b5586b44134229ef110f9eca016765b7f0179b0ff9f9fdcae0b3c88",
+   "name": "h08_net_issuance",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": 0.44,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "7e7cdcc596c9bde3dba6eecdb76979b0c251bcfcd50f0c306503d401b30101ec",
+   "name": "h15_nt10k_short",
+   "registered_in": "specs/STRATEGY_SEARCH_PHASE4.md",
+   "dev_sharpe": 0.09,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "54e48a729d82bf445a90c23a62a175d90899b2a972c2cf859f037c85ea89803a",
+   "name": "b01_funding_stress",
+   "registered_in": "specs/RANKED_PORTFOLIOS.md",
+   "dev_sharpe": -0.09,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "6b26ffc06a203a52aeee1a402e884eb8ba228bb70fe5bf0bc5e94ddee67f35d7",
+   "name": "b02_research_intensity",
+   "registered_in": "specs/RANKED_PORTFOLIOS.md",
+   "dev_sharpe": 0.39,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "3644f633e17c9ccf8d872e3cdc44ca56ed5a82fe4e761ea5196bce7c5dbfbadf",
+   "name": "b03_gradual_information",
+   "registered_in": "specs/RANKED_PORTFOLIOS.md",
+   "dev_sharpe": -0.08,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "2db901f26e95249b1d2b99a936470a0ecec02949a05cd81fa4113b0049108ee1",
+   "name": "b04_cash_quality",
+   "registered_in": "specs/RANKED_PORTFOLIOS.md",
+   "dev_sharpe": -0.56,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "f46d3e12dd4fb01dedba5f6203bac5fe068c42d46cb31f644252b1f1520527b2",
+   "name": "i01_opening_breakout",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -1.07,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "83f8dc9fb051c3c14625840d8368f4853c5463f067bc80dd77010cdf613ce065",
+   "name": "i02_premarket_gap",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -0.68,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "85e2b687ea7fdee34df846d3db76a38f84757954398d2eafce3698d69472fc9a",
+   "name": "i03_vwap_reversion",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -1.29,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "7b8256e2a5eb97f7c05dce17f39cd58eff318fd217356ef34a3c2854f664bb96",
+   "name": "i04_volume_shock",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -0.28,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "c8ed3642a1334117d4d5e5e44ea9d3a02e7184e15946457ceb074e5b2deb1f0f",
+   "name": "i05_late_recovery",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -4.15,
+   "verdict": "FAIL"
+  },
+  {
+   "strategy_hash": "0501982ef356718142bb54fc8e4b3bee497c27acb1d4922c8d7064238f19b4a7",
+   "name": "i06_expanding_ridge",
+   "registered_in": "specs/INTRADAY_PILOT.md",
+   "dev_sharpe": -2.68,
+   "verdict": "FAIL"
+  }
+ ]
+}

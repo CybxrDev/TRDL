@@ -35,7 +35,9 @@ from trdl.data.paths import DataPaths
 from trdl.eval.trials import (
     ANN,
     DSR_TARGET,
+    count_raw,
     counted_trials,
+    external_hashes,
     sharpe_daily_of,
     sharpe_hurdle_for_dsr,
     trial_status,
@@ -142,14 +144,15 @@ class Summary:
 def _compute(request: Request, snap: Snapshot, cal: tuple[dt.date, ...]) -> Summary:
     r_start, r_end, _ = research_bounds(request)
     trials = counted_trials(snap.runs)
-    base = {"n_raw": len(trials), "r_start": r_start, "r_end": r_end}
+    runs_dir = DataPaths.from_settings(settings_of(request)).runs
+    external = external_hashes(runs_dir)
+    base = {"n_raw": count_raw(trials, external), "r_start": r_start, "r_end": r_end}
     if not cal:
         return Summary(False, "calendar not built (run `trdl build all`)", **base)
     t_r = n_sessions(cal, r_start, r_end)
     if t_r < 2:
         return Summary(False, f"R has {t_r} calendar sessions", **base)
-    runs_dir = DataPaths.from_settings(settings_of(request)).runs
-    st = trial_status(snap.runs, runs_dir, r_start, r_end, t_r)
+    st = trial_status(snap.runs, runs_dir, r_start, r_end, t_r, external)
     by_id = {r.run_id: r for r in snap.runs}
     lengths = [
         n_sessions(cal, r.start_date, r.end_date)

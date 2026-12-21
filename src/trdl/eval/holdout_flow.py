@@ -68,7 +68,7 @@ import math
 import os
 import secrets
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -340,7 +340,7 @@ def freeze(
     from trdl.dsl.lexer import decode_source
     from trdl.dsl.strategy import load_rule
     from trdl.eval.ensemble import is_ensemble_file
-    from trdl.eval.trials import counted_trials
+    from trdl.eval.trials import count_raw, counted_trials, external_hashes
     from trdl.strategies import strategy_hash as shash_of
 
     log = runlog or RunLog.from_settings(settings)
@@ -400,7 +400,8 @@ def freeze(
     if frozen_path(settings, shash).exists():
         raise FreezeError(f"already frozen: {frozen_path(settings, shash)}")
     runs = log.list_runs()
-    c3 = recheck_c3(runs, rep)
+    external = external_hashes(log.path.parent)
+    c3 = recheck_c3(runs, rep, external)
     fr = FrozenRule(
         version=FROZEN_VERSION,
         strategy_hash=shash,
@@ -419,7 +420,7 @@ def freeze(
         criteria=rep.get("verdict", {}).get("criteria", {}),
         force_reason=reason if row.verdict != PROMISING else None,
         n_trials_raw_eval=row.n_trials_raw,
-        n_trials_raw_at_freeze=len(counted_trials(runs)),
+        n_trials_raw_at_freeze=count_raw(counted_trials(runs), external),
         dsr_at_eval=_finite((rep.get("trials") or {}).get("dsr")),
         dsr_at_freeze=c3.dsr,
         **ens_fields,
@@ -432,7 +433,7 @@ def _finite(x: Any) -> float | None:
     return float(x) if ok else None
 
 
-def recheck_c3(runs: Sequence[Any], rep: Mapping[str, Any]) -> Any:
+def recheck_c3(runs: Sequence[Any], rep: Mapping[str, Any], external: Collection[str] = ()) -> Any:
     """D-069 B-1: re-evaluate C3 (DSR ≥ `c3_min_dsr`, default 0.95) of a research report
     against the trial registry as it is now (global `N_raw`, robust same-sample V[SR]).
     Raises `FreezeError` when it fails or cannot be computed; `--force-reason` does NOT
@@ -451,7 +452,7 @@ def recheck_c3(runs: Sequence[Any], rep: Mapping[str, Any]) -> Any:
     except (KeyError, ValueError):
         raise FreezeError("research report has no research period; cannot re-check C3") from None
     t_sessions = (rep.get("trials") or {}).get("t_sessions") or metrics.get("T") or 2
-    cur = current_dsr(runs, metrics, r_start, r_end, int(t_sessions))
+    cur = current_dsr(runs, metrics, r_start, r_end, int(t_sessions), external)
     if cur.dsr is None or cur.dsr < thr:
         raise FreezeError(
             f"C3 re-checked at freeze: DSR {fmt(cur.dsr, 3)} < {thr} with the current global "
