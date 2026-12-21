@@ -32,3 +32,18 @@ validation proposal, not a holdout look.
 There are no quotes to check that.
 
 Rule files: `rules/inplay/`. Registered strategy hashes: `specs/batches/inplay-1.toml`.
+
+## Input coverage (counts only, no returns; 2026-12-21)
+
+All 1,525 development days after the first are built. 29 have fewer than 50 in-play stocks. On every fifth day
+(303 days) the rules would have placed this many orders, all with an exit:
+
+| rule | orders in sample | had an entry bar | rough total over dev |
+|---|---|---|---|
+| J01 | 2,913 | 97 % | 14,600 |
+| J02 | 2,898 | 97 % | 14,500 |
+| J03 | 754 | 99 % | 3,800 |
+| J04 | 573 | 99 % | 2,900 |
+| J05 | 930 | 99.6 % | 4,700 |
+
+J01 and J02 turn over about ten positions a day, so costs will decide them.
