@@ -1,0 +1,13 @@
+name: e03_blockholder_disclosure
+params:
+  hold = 63d range 42d..84d step 21d
+universe: price > 5 and avg_dollar_volume(20) > 5M
+entry:
+  when: filed("SC 13D", within=1d) and not filed("SC 13D", within=126d)[1]
+  rank: avg_dollar_volume(20) desc
+exit:
+  max_hold: hold
+size: 4% of equity
+portfolio:
+  max_positions: 25
+  hedge: SPY
