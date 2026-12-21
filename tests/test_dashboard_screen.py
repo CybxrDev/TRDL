@@ -126,3 +126,26 @@ def test_screen_handler_and_pages(sw, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_screens_empty_state(sw) -> None:
     t = sw[1].get("/screens").text
     assert "No screens yet" in t and 'name="kind" value="screen"' in t
+
+
+def test_screen_page_renders_fail_fast_record(sw, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    s, c, _ = sw
+
+    def boom(*_a, **_kw):
+        raise AssertionError("baselines must not run")
+
+    monkeypatch.setattr("trdl.eval.baselines.run_baselines", boom)
+    log = RunLog.from_settings(s)
+    crit = dataclasses.replace(S.ScreenCriteria(), s2_min_sharpe=99.0)
+    res = S.run_screen(SMA_DIP, s, seeds=50,
+                       criteria=crit, code_version=clean, runlog=log, fail_fast=True)  # fmt: skip
+    # judged under non-default criteria ⇒ write with the default ones so it is not "legacy"
+    res = dataclasses.replace(res, criteria=S.ScreenCriteria())
+    S.write_screen(res, log, s)
+    sid = res.screen_id
+    assert sid in c.get("/screens").text
+    t = c.get(f"/screens/{sid}").text
+    assert "SCREEN FAIL" in t and "not run (fail-fast: S2" in t
+    assert "skipped (fail-fast: S2" in t

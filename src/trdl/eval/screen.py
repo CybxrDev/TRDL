@@ -36,6 +36,14 @@ Invariants.
   the same `results_hash` and whose `criteria` equal the current `ScreenCriteria` (a record
   that does not match the log, or was judged under other thresholds — e.g. the pre-D-074
   tool criteria — is ignored: its verdict is not the pre-registered one).
+* Fail-fast (`fail_fast=True`, D-081): the benchmark runs before the baselines and S1–S4/S6
+  are judged first; if any of them is not a PASS, the baselines (the slow step) are skipped,
+  S5 is reported as `not_run` ("not run (fail-fast: S<x> failed)") and the verdict is FAIL —
+  as it would be with the baselines (all six must pass). A verdict can only go FAIL → FAIL;
+  a fail-fast PASS is impossible (`ScreenResult` refuses it). The record then carries
+  `baselines_skipped: true`, `fail_fast_failed`, `baseline_run_ids: []` and `spy: null`.
+  Otherwise the screen is judged exactly as without fail-fast. Without fail-fast, records are
+  byte-identical to before.
 """
 
 from __future__ import annotations
@@ -60,6 +68,8 @@ from trdl.safeguards.runlog import CodeVersion, RunLog
 SCREEN_FILE = "screen.json"
 SCREEN_PREFIX = "sc-"
 SCREEN_PASS, SCREEN_FAIL = "PASS", "FAIL"
+NOT_RUN = "not_run"  # S5 status when fail-fast skipped the baselines (never a pass)
+NON_BASELINE = ("S1", "S2", "S3", "S4", "S6")  # criteria judged without the baselines
 
 
 @dataclasses.dataclass(frozen=True)
@@ -258,14 +268,27 @@ class ScreenResult:
     params: Mapping[str, Any]
     main: Any  # RunOutcome (dev backtest, a counted trial)
     cost2: Any  # RunOutcome (variant)
-    baselines: Any  # BaselineReport
+    baselines: Any  # BaselineReport; None iff fail-fast skipped it (the verdict is then FAIL)
     evidence: ScreenEvidence
     verdict: str
     results: tuple[CriterionResult, ...]
     criteria: ScreenCriteria
     timings: Mapping[str, float]
 
+    def __post_init__(self) -> None:
+        if self.baselines is None and self.verdict != SCREEN_FAIL:
+            raise ValueError("a fail-fast screen (baselines skipped) can only FAIL")
+
+    @property
+    def baselines_skipped(self) -> bool:
+        return self.baselines is None
+
+    def fail_fast_failed(self) -> list[str]:
+        return [r.id for r in self.results if r.id in NON_BASELINE and r.status != PASS]
+
     def one_line(self) -> str:
+        if self.baselines_skipped:
+            return f"FAIL: {', '.join(self.fail_fast_failed())} (S5 not run: fail-fast)"
         bad = [r.id for r in self.results if r.status != PASS]
         return SCREEN_PASS if self.verdict == SCREEN_PASS else f"FAIL: {', '.join(bad)}"
 
@@ -273,48 +296,56 @@ class ScreenResult:
         from trdl.eval.report import plain
 
         m = self.main.metrics
-        return plain(
-            {
-                "screen_id": self.screen_id,
-                "kind": "screen",
-                "display_name": self.display_name,
-                "strategy_hash": self.strategy_hash,
-                "rule_body_hash": self.rule_body_hash,
-                "params": dict(self.params),
-                "period": {
-                    "name": self.main.period.name,
-                    "start": self.main.period.start,
-                    "end": self.main.period.end,
-                },
-                "verdict": self.verdict,
-                "one_line": self.one_line(),
-                "leak_protocol": leak_flag(self.evidence, self.criteria),
-                "criteria": self.criteria.to_dict(),
-                "results": [dataclasses.asdict(r) for r in self.results],
-                "evidence": self.evidence,
-                "main_run_id": self.main.run_id,
-                "main_results_hash": self.main.results_hash,
-                "cost2_run_id": self.cost2.run_id,
-                "baseline_run_ids": list(self.baselines.run_ids),
-                "metrics": {
-                    "sharpe": m.sharpe,
-                    "cagr": m.cagr,
-                    "total_return": m.total_return,
-                    "max_dd": m.max_dd,
-                    "n_trades": m.trades.n,
-                    "win_rate": m.trades.win_rate,
-                    "expectancy": m.trades.expectancy,
-                    "exposure_gross": m.exposure_gross,
-                    "turnover_ann": m.turnover_ann,
-                },
-                "spy": self.baselines.summary()["spy"],
-                "timings_s": dict(self.timings),
-            }
-        )
+        skipped = self.baselines_skipped
+        rec: dict[str, Any] = {
+            "screen_id": self.screen_id,
+            "kind": "screen",
+            "display_name": self.display_name,
+            "strategy_hash": self.strategy_hash,
+            "rule_body_hash": self.rule_body_hash,
+            "params": dict(self.params),
+            "period": {
+                "name": self.main.period.name,
+                "start": self.main.period.start,
+                "end": self.main.period.end,
+            },
+            "verdict": self.verdict,
+            "one_line": self.one_line(),
+            "leak_protocol": leak_flag(self.evidence, self.criteria),
+            "criteria": self.criteria.to_dict(),
+            "results": [dataclasses.asdict(r) for r in self.results],
+            "evidence": self.evidence,
+            "main_run_id": self.main.run_id,
+            "main_results_hash": self.main.results_hash,
+            "cost2_run_id": self.cost2.run_id,
+            "baseline_run_ids": [] if skipped else list(self.baselines.run_ids),
+            "metrics": {
+                "sharpe": m.sharpe,
+                "cagr": m.cagr,
+                "total_return": m.total_return,
+                "max_dd": m.max_dd,
+                "n_trades": m.trades.n,
+                "win_rate": m.trades.win_rate,
+                "expectancy": m.trades.expectancy,
+                "exposure_gross": m.exposure_gross,
+                "turnover_ann": m.turnover_ann,
+            },
+            "spy": None if skipped else self.baselines.summary()["spy"],
+            "timings_s": dict(self.timings),
+        }
+        if skipped:  # keys only on skipped records: default records stay byte-identical
+            rec["baselines_skipped"] = True
+            rec["fail_fast_failed"] = self.fail_fast_failed()
+        return plain(rec)
 
     def markdown(self) -> str:
         r = self.record()
         m = r["metrics"]
+        spy = (
+            f"SPY buy & hold total return {_pct(r['spy']['total_return'])}"
+            if r["spy"] is not None
+            else "SPY buy & hold n/a (baselines skipped)"
+        )
         lines = [
             f"# Screen {self.screen_id} — {self.display_name}",
             "",
@@ -327,14 +358,19 @@ class ScreenResult:
             f"`{self.main.run_id}` (counted trial); 2× costs run `{self.cost2.run_id}`",
             f"- Sharpe {fmt(m['sharpe'], 2)}, CAGR {_pct(m['cagr'])}, total return "
             f"{_pct(m['total_return'])}, max DD {_pct(m['max_dd'])}, trades {m['n_trades']}, "
-            f"win rate {_pct(m['win_rate'])}, exposure {_pct(m['exposure_gross'])}; SPY buy & "
-            f"hold total return {_pct(r['spy']['total_return'])}",
+            f"win rate {_pct(m['win_rate'])}, exposure {_pct(m['exposure_gross'])}; {spy}",
             "",
             "| id | criterion | status | value | threshold |",
             "|---|---|---|---|---|",
         ]
         for x in self.results:
             lines.append(f"| {x.id} | {x.name} | {x.status} | {x.value} | {x.threshold} |")
+        if self.baselines_skipped:
+            lines += [
+                "",
+                f"**Fail-fast: baselines skipped** ({', '.join(r['fail_fast_failed'])} failed, so "
+                "the verdict is FAIL whatever S5 says; S5 was not run).",
+            ]
         if r["leak_protocol"]:
             lines += [
                 "",
@@ -373,8 +409,10 @@ def run_screen(
     code_version: Callable[[], CodeVersion] | None = None,
     runlog: RunLog | None = None,
     progress: Callable[[str], None] | None = None,
+    fail_fast: bool = False,
 ) -> ScreenResult:
-    """Screen one rule/param point on the development period (module doc)."""
+    """Screen one rule/param point on the development period (module doc). `fail_fast`: skip
+    the baselines when S1–S4/S6 already fail (the verdict is FAIL either way; D-081)."""
     from trdl.eval.baselines import run_baselines
     from trdl.eval.ensemble import EnsembleEvaluator, ensemble_baselines, is_ensemble_file
     from trdl.eval.runner import VARIANTS, Evaluator
@@ -400,30 +438,60 @@ def run_screen(
         "dev 2x costs",
         lambda: ev.run(params, main.period, run_kind="variant", variant=VARIANTS["cost2"]),
     )
-    base = timed(
-        "baselines",
-        lambda: (
-            ensemble_baselines(ev, main, seeds=seeds)
-            if ens
-            else run_baselines(ev, params, main.period, main=main, seeds=seeds)
-        ),
-    )
-    bench, _breaks = timed("benchmark", lambda: _benchmark(settings, main, code_version))
-    rs = base.distributions.get("random_select")
-    rt = base.distributions.get("random_timing")
+
+    def baselines() -> Any:
+        return timed(
+            "baselines",
+            lambda: (
+                ensemble_baselines(ev, main, seeds=seeds)
+                if ens
+                else run_baselines(ev, params, main.period, main=main, seeds=seeds)
+            ),
+        )
+
+    def benchmark() -> pl.DataFrame:
+        return timed("benchmark", lambda: _benchmark(settings, main, code_version))[0]
+
     m = main.metrics
-    e = screen_evidence(
-        daily=main.daily,
-        bench=bench,
-        trades=[(t.exit_session, t.net_pnl) for t in main.trades],
-        sharpe=m.sharpe,
-        cagr=m.cagr,
-        sharpe_2x=cost2.metrics.sharpe,
-        cagr_2x=cost2.metrics.cagr,
-        random_select=(rs.sharpe_pct, rs.k) if rs else (None, None),
-        random_timing=(rt.sharpe_pct, rt.k) if rt else (None, None),
-    )
-    verdict, results = judge_screen(e, criteria)
+
+    def evidence(base: Any) -> ScreenEvidence:
+        rs = base.distributions.get("random_select") if base is not None else None
+        rt = base.distributions.get("random_timing") if base is not None else None
+        return screen_evidence(
+            daily=main.daily,
+            bench=bench,
+            trades=[(t.exit_session, t.net_pnl) for t in main.trades],
+            sharpe=m.sharpe,
+            cagr=m.cagr,
+            sharpe_2x=cost2.metrics.sharpe,
+            cagr_2x=cost2.metrics.cagr,
+            random_select=(rs.sharpe_pct, rs.k) if rs else (None, None),
+            random_timing=(rt.sharpe_pct, rt.k) if rt else (None, None),
+        )
+
+    base: Any = None
+    if fail_fast:
+        bench = benchmark()
+        e = evidence(None)
+        _, pre = judge_screen(e, criteria)
+        failed = [r.id for r in pre if r.id in NON_BASELINE and r.status != PASS]
+        if failed:
+            say(f"fail-fast: {', '.join(failed)} failed; baselines skipped")
+            note = f"not run (fail-fast: {', '.join(failed)} failed)"
+            results = tuple(
+                dataclasses.replace(r, status=NOT_RUN, value=note) if r.id == "S5" else r
+                for r in pre
+            )
+            verdict = SCREEN_FAIL
+        else:
+            base = baselines()
+            e = evidence(base)
+            verdict, results = judge_screen(e, criteria)
+    else:
+        base = baselines()
+        bench = benchmark()
+        e = evidence(base)
+        verdict, results = judge_screen(e, criteria)
     strategy = ev.load(params)
     return ScreenResult(
         screen_id=screen_id,
@@ -482,6 +550,7 @@ def find_screen(runlog: RunLog, strategy_hash: str) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "NOT_RUN",
     "SCREEN_FAIL",
     "SCREEN_PASS",
     "ScreenCriteria",

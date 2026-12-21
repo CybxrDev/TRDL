@@ -265,3 +265,26 @@ def test_cli_ensemble_run(
     assert cli.main(["ensemble", "run", str(ens)]) == cli.EXIT_OK
     out = capsys.readouterr().out
     assert "counted trial" in out and "components:" in out
+
+
+def test_cli_ensemble_screen_fail_fast_skips_ensemble_baselines(
+    settings: Settings, world, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ensemble screen --fail-fast` passes the flag through; the synthetic market has no SPY
+    (S3 insufficient) so `ensemble_baselines` is never called and the verdict is FAIL."""
+
+    def boom(*_a, **_kw):
+        raise AssertionError("ensemble baselines must not run")
+
+    _m, _rules, ens, log = world
+    monkeypatch.setenv("TRDL_RAW_ROOT", str(settings.raw_root))
+    monkeypatch.setenv("TRDL_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setattr("trdl.safeguards.runlog.code_git_sha", lambda _root: clean())
+    monkeypatch.setattr("trdl.eval.ensemble.code_git_sha", lambda _root: clean())
+    monkeypatch.setattr("trdl.eval.ensemble.ensemble_baselines", boom)
+    assert cli.main(["ensemble", "register", str(ens)]) == cli.EXIT_OK
+    rc = cli.main(["ensemble", "screen", str(ens), "--seeds", "20", "--fail-fast"])
+    out = capsys.readouterr().out
+    assert rc == cli.EXIT_VERDICT
+    assert "not run (fail-fast: " in out and "S5 not run: fail-fast" in out
+    assert "baseline" not in {r.run_kind for r in log.list_runs()}

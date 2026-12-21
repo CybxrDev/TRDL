@@ -231,3 +231,137 @@ def test_d079_m3_s6_uses_book_pnl_not_trade_pnl() -> None:
     # first-session P&L is measured against the equity before it (initial cash)
     d1 = pl.DataFrame({"session": [D(2020, 1, 2)], "equity": [101_000.0], "ret": [0.01]})
     assert book_pnl(d1)[0][1] == pytest.approx(1000.0)
+
+
+# --- fail-fast (skip the random baselines when S1–S4/S6 already fail) -------------------------
+
+LOOSE = ScreenCriteria(s1_min_trades=0, s2_min_sharpe=-99.0, s3_min_alpha_t=-99.0,
+                       s4_min_sharpe_2x=-99.0, s6_max_year_share=99.0)  # fmt: skip
+
+
+def _only_criteria_decide(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic market has no SPY (S3 insufficient) and its P&L may be ≤ 0 (S6 fails
+    whatever the threshold): give the real evidence an alpha t and a positive book so only
+    the test's criteria decide S1–S4/S6."""
+    from trdl.eval import screen as S
+
+    real = S.screen_evidence
+    monkeypatch.setattr(
+        S, "screen_evidence",
+        lambda **kw: dataclasses.replace(real(**kw), alpha_t=2.0, net_pnl=1.0, max_year=2020,
+                                         max_year_share=0.5),
+    )  # fmt: skip
+
+
+def _no_baselines(*_a, **_kw):
+    raise AssertionError("baselines must not run")
+
+
+def test_fail_fast_skips_baselines_on_s2_fail(
+    settings: Settings, mkt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trdl.eval.screen import NOT_RUN
+
+    monkeypatch.setattr("trdl.eval.baselines.run_baselines", _no_baselines)
+    _only_criteria_decide(monkeypatch)
+    log = RunLog.from_settings(settings)
+    crit = dataclasses.replace(LOOSE, s2_min_sharpe=99.0)
+    res = run_screen(SMA_DIP, settings, seeds=50, criteria=crit, code_version=clean,
+                     runlog=log, fail_fast=True)  # fmt: skip
+    st = {r.id: r for r in res.results}
+    assert res.verdict == SCREEN_FAIL and res.baselines is None
+    assert st["S2"].status == "fail"
+    assert st["S5"].status == NOT_RUN and st["S5"].value == "not run (fail-fast: S2 failed)"
+    assert res.one_line() == "FAIL: S2 (S5 not run: fail-fast)"
+    assert list(res.timings) == ["dev backtest", "dev 2x costs", "benchmark"]
+    assert "baseline" not in {r.run_kind for r in log.list_runs()}
+    # record + markdown render without a baselines report
+    out, _ = write_screen(res, log, settings)
+    rec = json.loads((out / "screen.json").read_text())
+    assert rec["baselines_skipped"] is True and rec["fail_fast_failed"] == ["S2"]
+    assert rec["baseline_run_ids"] == [] and rec["spy"] is None and rec["verdict"] == "FAIL"
+    md = (out / "screen.md").read_text()
+    assert "not run (fail-fast: S2 failed)" in md and "baselines skipped" in md
+    assert find_screen(log, res.strategy_hash) is None  # non-default criteria (as always)
+
+
+def test_fail_fast_record_found_as_fail(settings: Settings, mkt, monkeypatch) -> None:
+    """Default criteria: the synthetic market has no SPY ⇒ S3 insufficient ⇒ skipped. The
+    stored record is found by `find_screen` (cache / `eval full`) and stays a FAIL."""
+    monkeypatch.setattr("trdl.eval.baselines.run_baselines", _no_baselines)
+    log = RunLog.from_settings(settings)
+    res = run_screen(SMA_DIP, settings, seeds=50, code_version=clean, runlog=log, fail_fast=True)
+    assert res.baselines is None and "S3" in res.record()["fail_fast_failed"]
+    write_screen(res, log, settings)
+    rec = find_screen(log, res.strategy_hash)
+    assert rec["screen_id"] == res.screen_id and rec["verdict"] == "FAIL"
+
+
+def test_fail_fast_pass_is_impossible() -> None:
+    from trdl.eval.screen import ScreenResult
+
+    with pytest.raises(ValueError, match="fail-fast"):
+        ScreenResult(screen_id="sc-x", display_name="x", strategy_hash="h", rule_body_hash=None,
+                     params={}, main=None, cost2=None, baselines=None, evidence=GOOD,
+                     verdict=SCREEN_PASS, results=(), criteria=ScreenCriteria(),
+                     timings={})  # fmt: skip
+
+
+def test_fail_fast_runs_baselines_when_others_pass(
+    settings: Settings, mkt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _only_criteria_decide(monkeypatch)
+    log = RunLog.from_settings(settings)
+    ff = run_screen(SMA_DIP, settings, seeds=50, criteria=LOOSE, code_version=clean,
+                    runlog=log, fail_fast=True)  # fmt: skip
+    ref = run_screen(SMA_DIP, settings, seeds=50, criteria=LOOSE, code_version=clean,
+                     runlog=log)  # fmt: skip
+    assert ff.baselines is not None and ff.baselines.distributions["random_select"].k == 50
+    assert [r.id for r in ff.results if r.status != PASS] in ([], ["S5"])
+    assert ff.verdict == ref.verdict and ff.results == ref.results
+    assert ff.evidence == ref.evidence
+    assert list(ff.timings) == ["dev backtest", "dev 2x costs", "benchmark", "baselines"]
+    assert "baselines_skipped" not in ff.record()
+
+
+def test_default_path_unchanged(settings: Settings, mkt, monkeypatch: pytest.MonkeyPatch) -> None:
+    """fail_fast=False: same step order and record keys as before (byte-identical records)."""
+    from trdl.eval import screen as S
+
+    crit = dataclasses.replace(LOOSE, s2_min_sharpe=99.0)  # S2 fails, baselines still run
+    log = RunLog.from_settings(settings)
+    res = run_screen(SMA_DIP, settings, seeds=50, criteria=crit, code_version=clean, runlog=log)
+    assert res.baselines is not None
+    assert list(res.timings) == ["dev backtest", "dev 2x costs", "baselines", "benchmark"]
+    assert all(r.status != S.NOT_RUN for r in res.results)
+    rec = res.record()
+    assert "baselines_skipped" not in rec and "fail_fast_failed" not in rec
+    assert rec["baseline_run_ids"] == list(res.baselines.run_ids)
+    assert rec["spy"] == res.baselines.summary()["spy"]
+    assert "baselines skipped" not in res.markdown()
+
+
+def test_cli_screen_fail_fast(
+    settings: Settings, mkt, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, object] = {}
+    from trdl.eval import screen as S
+
+    real = S.run_screen
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(S, "run_screen", spy)
+    monkeypatch.setenv("TRDL_RAW_ROOT", str(settings.raw_root))
+    monkeypatch.setenv("TRDL_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setattr("trdl.engine.engine.code_git_sha", lambda _root: clean())
+    rule = Path(settings.data_dir).parent / "r.trdl"
+    rule.write_text(SMA_DIP)
+    rc = cli.main(["eval", "screen", str(rule), "--seeds", "20", "--fail-fast"])
+    assert rc in (cli.EXIT_VERDICT, cli.EXIT_OK) and seen["fail_fast"] is True
+    seen.clear()
+    cli.main(["eval", "screen", str(rule), "--seeds", "20"])
+    assert seen["fail_fast"] is False
+    capsys.readouterr()

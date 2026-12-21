@@ -1028,7 +1028,8 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
         return [] if cap is None else ["--sleeve-capital", repr(float(cap))]
 
     def screen_(args: argparse.Namespace) -> int:
-        return main(["eval", "screen", args.file, "--seeds", str(args.seeds), *_cap_argv(args)])
+        argv = ["eval", "screen", args.file, "--seeds", str(args.seeds), *_cap_argv(args)]
+        return main(argv + (["--fail-fast"] if args.fail_fast else []))
 
     def eval_(args: argparse.Namespace) -> int:
         argv = ["eval", "full", args.file, "--seeds", str(args.seeds), *_cap_argv(args)]
@@ -1054,6 +1055,8 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
             p.add_argument("--period", default="dev", choices=("dev", "val", "research"))
         if name in ("screen", "eval"):
             p.add_argument("--seeds", type=int, default=200)
+        if name == "screen":
+            _fail_fast_arg(p)
         if name == "eval":
             p.add_argument("--minute", action="store_true")
             p.add_argument("--skip", default="", help="comma list (baselines, regimes)")
@@ -1400,6 +1403,15 @@ def _register_freeze_holdout_eval(top: argparse._SubParsersAction) -> None:  # t
     p.add_argument("strategy_hash", nargs="+")
 
 
+def _fail_fast_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="skip the random baselines (slow) when S1-S4/S6 already fail; the verdict is "
+        "FAIL either way and S5 is reported as not run (D-081)",
+    )
+
+
 def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
     """`trdl eval screen FILE [--param K=V] [--seeds K]` (D-065 stage 1: dev backtest — a
     counted trial — + 2x costs + random baselines; PASS/FAIL on `ScreenCriteria`; exit 0 =
@@ -1435,7 +1447,7 @@ def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
                 print(f"  {m}", file=sys.stderr, flush=True)
 
             res = run_screen(Path(args.file), settings, params, seeds=args.seeds, runlog=log,
-                             progress=say, cfg=cfg)  # fmt: skip
+                             progress=say, cfg=cfg, fail_fast=args.fail_fast)  # fmt: skip
             out, _ = write_screen(res, log, settings)
         except ConfigError as e:
             print(f"config error: {e}", file=sys.stderr)
@@ -1461,6 +1473,7 @@ def _register_eval(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
     p.add_argument("--seeds", type=int, default=200, help="random seeds per kind (S3 needs 200)")
     _sleeve_capital_arg(p)
+    _fail_fast_arg(p)
 
 
 def _fmt_num(v: object) -> str:
