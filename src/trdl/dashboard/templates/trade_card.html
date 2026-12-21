@@ -22,6 +22,20 @@
   <span class="reason">{{ t.exit_reason }}</span>
   {% if next_id is not none %}<a href="/runs/{{ run_id }}/trades/{{ next_id }}" rel="next">Trade {{ next_id }} &rarr;</a>{% else %}<span class="disabled">Next &rarr;</span>{% endif %}
 </nav>
+{% if "entry_time" in has %}
+<h2>Intraday execution · {{ t.signal_session }}</h2>
+<p>At {{ t.signal_time }} ET the last completed minute closed at {{ usd(t.signal_price) }}. Ranking score {{ px(t.score) }}.</p>
+<table class="data">
+  <thead><tr><th>Order</th><th>Minute</th><th>Shares</th><th>Reference</th><th>Fill</th><th>Fees</th><th>Share of minute volume</th></tr></thead>
+  <tbody>
+  <tr><td>Entry</td><td>{{ t.entry_time }} ET</td><td>{{ t.shares_entry|int }}</td><td>{{ usd(t.entry_ref_raw) }}</td><td>{{ usd(t.entry_fill) }}</td><td>{{ usd(t.entry_commission) }}</td><td>{{ "%.2f%%"|format(100*t.entry_participation) }}</td></tr>
+  <tr><td>Exit{% if t.delayed %} (delayed){% endif %}</td><td>{{ t.exit_time }} ET</td><td>{{ t.shares_exit|int }}</td><td>{{ usd(t.exit_ref_raw) }}</td><td>{{ usd(t.exit_fill) }}</td><td>{{ usd(t.exit_commission_and_fees) }}</td><td>{{ "%.2f%%"|format(100*t.exit_participation) }}</td></tr>
+  </tbody>
+</table>
+<p>Held {{ t.holding_minutes }} minutes · Borrow fee {{ usd(t.borrow_fee_cash) }}</p>
+{% if t.exit_participation > 0.01 %}<p class="banner banner-warn">This exit assumes more than 1% of minute volume.</p>{% endif %}
+<p class="muted">The reference uses the less favorable of the minute open and the average of its high, low and close. Estimated fills include spread and impact. See <code>sources.json</code> in this run for the minute file and its hash.</p>
+{% else %}
 
 {% if t.identity_uncertain %}<div class="banner banner-warn" role="status"><strong>identity_uncertain</strong>: the sid mapping for this trade may be wrong.</div>{% endif %}
 {% if t.suspect_corporate_action %}<div class="banner banner-bad" role="status"><strong>Suspected missed corporate action</strong> in the signal window (D-044). Check the raw bars below before trusting this trade.</div>{% endif %}
@@ -143,4 +157,5 @@
 uv run trdl runs show {{ run_id }}
 uv run trdl runs verify --deep</code></pre>
 </section>
+{% endif %}
 {% endblock %}

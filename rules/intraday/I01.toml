@@ -1,0 +1,7 @@
+name = "i01_opening_breakout"
+signal = "10:00"
+exit = "15:50"
+rank = "breakout_15"
+[minimum]
+breakout_15 = 0.002
+volume_fraction = 0.15

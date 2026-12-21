@@ -10,7 +10,12 @@
     <p class="muted">{{ run.strategy_name }} {{ run.run_kind }} · {{ run.period_name }}{% if run.start_date %} {{ run.start_date }} .. {{ run.end_date }}{% endif %} · family {{ run.research_family }} · <code title="{{ run.strategy_hash }}">{{ run.strategy_hash[:12] }}</code></p>
   </div>
 </div>
+{% set intraday = run.strategy_name == "intraday-v1" %}
+{% if intraday %}
+<p class="muted small">Intraday fills use raw minute prices and estimated trading costs. Times are Eastern. Open a trade to inspect the signal and both fills.</p>
+{% else %}
 <p class="muted small">All prices are raw, as traded in the day flat files; stop and target levels are in the raw basis of the exit session. Open a trade for its check card.</p>
+{% endif %}
 {% if hidden %}<div class="banner banner-warn" role="status">{{ hidden }} trade{{ "s" if hidden != 1 }} dated in the holdout period are hidden (holdout hygiene, D-005).</div>{% endif %}
 
 <section class="tiles" aria-label="Filtered trades">
@@ -18,7 +23,7 @@
   <div class="tile"><div class="tile-label">Net P&amp;L ($)</div><div class="tile-value">{{ money(stats.net_pnl) }}</div><div class="tile-note">after costs</div></div>
   <div class="tile"><div class="tile-label">Win rate</div><div class="tile-value">{% if stats.win_rate is not none %}{{ "%.1f"|format(stats.win_rate * 100) }} %{% else %}-{% endif %}</div><div class="tile-note">net P&amp;L &gt; 0</div></div>
   <div class="tile"><div class="tile-label">Mean net return</div><div class="tile-value">{% if stats.avg_ret is not none %}{{ "%.2f"|format(stats.avg_ret) }} %{% else %}-{% endif %}</div><div class="tile-note">per trade</div></div>
-  <div class="tile"><div class="tile-label">Median hold</div><div class="tile-value">{{ stats.median_hold if stats.median_hold is not none else "-" }}</div><div class="tile-note">sessions</div></div>
+  <div class="tile"><div class="tile-label">Median hold</div><div class="tile-value">{{ stats.median_hold if stats.median_hold is not none else "-" }}</div><div class="tile-note">{{ "minutes" if intraday else "sessions" }}</div></div>
 </section>
 
 <form method="get" action="{{ path }}" class="filters" aria-label="Filter trades">
@@ -77,7 +82,7 @@
     <th>{{ sort_link("exit", "Exit") }}</th>
     <th class="num">Exit fill</th>
     <th>Exit reason</th>
-    <th class="num">{{ sort_link("hold", "Held") }}</th>
+    <th class="num">{{ sort_link("hold", "Minutes" if intraday else "Held") }}</th>
     <th class="num">Shares</th>
     <th class="num">{{ sort_link("pnl", "Net P&L ($)") }}</th>
     <th class="num">{{ sort_link("ret", "Net %") }}</th>
@@ -89,12 +94,12 @@
     <td class="num"><a href="{{ path }}/{{ t.trade_id }}">{{ t.trade_id }}</a></td>
     <td><a href="{{ path }}/{{ t.trade_id }}"><strong>{{ t.ticker_entry }}</strong></a>{% if t.ticker_exit and t.ticker_exit != t.ticker_entry %} <span class="muted">→ {{ t.ticker_exit }}</span>{% endif %}</td>
     {% if has_side %}<td>{{ t.side or "long" }}</td>{% endif %}
-    <td class="nowrap">{{ t.entry_session }}</td>
+    <td class="nowrap">{{ t.entry_session }}{% if intraday %} {{ t.entry_time }} ET{% endif %}</td>
     <td class="num">{{ "%.4f"|format(t.entry_fill) if t.entry_fill is number else "-" }}</td>
-    <td class="nowrap">{{ t.exit_session }}</td>
+    <td class="nowrap">{{ t.exit_session }}{% if intraday %} {{ t.exit_time }} ET{% endif %}</td>
     <td class="num">{{ "%.4f"|format(t.exit_fill) if t.exit_fill is number else "-" }}</td>
     <td><span class="reason">{{ t.exit_reason }}</span></td>
-    <td class="num">{{ t.holding_sessions if t.holding_sessions is not none else "-" }}</td>
+    <td class="num">{{ t.holding_minutes if intraday else (t.holding_sessions if t.holding_sessions is not none else "-") }}</td>
     <td class="num">{{ "{:,.0f}".format(t.shares_entry) if t.shares_entry is number else "-" }}</td>
     <td class="num">{{ money(t.net_pnl) }}</td>
     <td class="num">{% if t.net_return_pct is number %}<span class="{{ 'pos' if t.net_return_pct > 0 else 'neg' if t.net_return_pct < 0 }}">{{ "%.2f"|format(t.net_return_pct) }}</span>{% else %}-{% endif %}</td>
