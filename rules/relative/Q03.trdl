@@ -1,0 +1,14 @@
+name: q03_year_end_selling
+params:
+  n = 40 range 30..50 step 10
+universe: price > 5 and median_dollar_volume(20) > 10M
+entry:
+  when: month == 12 and days_to_month_end == 1 and return(231) < -30%
+  rank: return(231) asc top n
+exit:
+  max_hold: 10d
+size: 1% of equity
+portfolio:
+  max_positions: n
+  hedge: SPY
+  hedge_ratio: beta(126)
