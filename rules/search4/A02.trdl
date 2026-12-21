@@ -1,0 +1,14 @@
+name: a02_lottery_reversal
+direction: short
+params:
+  hold = 20d range 10d..30d step 10d
+universe: price > 5 and median_dollar_volume(20) > 2M
+entry:
+  when: return(1) > 50% and return(126)[1] < 0 and volume > 5 * avg_volume(20)[1]
+  rank: return(1) desc
+exit:
+  stop: 50%
+  max_hold: hold
+size: 2% of equity
+portfolio:
+  max_positions: 20
