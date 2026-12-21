@@ -51,3 +51,31 @@ For each profitable short, I divided the recorded borrow fees by the correspondi
 | Late filings | $850 | −$46,087 | 0.45 pp | $22,226 |
 
 The aggregate gains in the best ten trades exceed total book profits for all three. No claim of reliable entry availability follows from passing the engine's price and liquidity filters.
+
+## Monthly ranking results
+
+Development only, December 8, 2016 through December 31, 2022. Annualized growth and Sharpe include modeled costs. Alpha t is relative to SPY.
+
+| Rule | Trades | Growth | Max drawdown | Sharpe | Twice-cost Sharpe | Alpha t | Failed |
+|---|---:|---:|---:|---:|---:|---:|---|
+| b01_funding_stress | 681 | -1.95% | -40.97% | -0.09 | -0.31 | -0.03 | S2, S3, S4, S6 |
+| b02_research_intensity | 208 | 6.81% | -37.62% | 0.39 | 0.37 | -0.57 | S2, S3, S6 |
+| b03_gradual_information | 759 | -2.05% | -35.66% | -0.08 | -0.19 | -0.32 | S2, S3, S4, S6 |
+| b04_cash_quality | 373 | -8.46% | -53.50% | -0.56 | -0.66 | -1.59 | S2, S3, S4, S6 |
+
+- b01_funding_stress: FAIL: S2, S3, S4, S6 (S5 not run: fail-fast).
+- b02_research_intensity: FAIL: S2, S3, S6 (S5 not run: fail-fast).
+- b03_gradual_information: FAIL: S2, S3, S4, S6 (S5 not run: fail-fast).
+- b04_cash_quality: FAIL: S2, S3, S4, S6 (S5 not run: fail-fast).
+
+The [supplemental rankings](../../specs/RANKED_PORTFOLIOS.md) were recorded at `e311dfc` after the [initial eight](../../specs/STRATEGY_SEARCH_PHASE4.md). B01 sold distressed companies with a market hedge. B02 bought positive-cash-flow firms with high research expenditure relative to market value. B03 ranked the frequency of positive returns among advancing stocks. B04 ranked cash returns on assets, their improvement and low leverage. Only B02 made money. Its beta was 1.05 and its estimated annual alpha was −3.3%. The best year accounted for 70.8% of profit.
+
+All 2,021 additional main-run trade entries matched the raw next-session open across 71 daily files. Together with the first eight tests, all 4,306 recorded entry prices and dates matched their daily sources. This check cannot establish achievable fills, locate availability or the accuracy of modeled costs.
+
+## Final decision
+
+**Retire all twelve strategies.** Six had positive annualized growth after modeled costs. None cleared the 0.50 Sharpe minimum. No candidate qualified for the random baseline step, validation, or minute checks. The 2025+ holdout remains sealed with zero unlocks.
+
+The largest annualized gain was H08 at 7.76%, with a 41.28% maximum drawdown. A01 had the highest Sharpe at 0.459 and a 6.74% maximum drawdown. Its ten largest gains alone exceeded total profit. H15 passed the alpha threshold but failed the cost and concentration tests. Each simulated account started with $100,000.
+
+Across the [prior search](phase1_2_report.md), [Phase 3 tests](phase3_report.md) and this round, 0 of 50 research screens passed. The registry now has 135 counted trials including 85 pre-search tooling and example trials. The effective count of 9.78 uses only the 18 available equity curves, with 117 historical curves missing. The robust annualized SR0 hurdle is 0.929. Deep verification passed for the 893-row run chain with only historical missing-output warnings. All 24 runs in this round used the development period.
