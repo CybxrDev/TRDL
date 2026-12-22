@@ -14,6 +14,7 @@ import polars as pl
 from trdl.config import Settings
 from trdl.data.paths import DataPaths, atomic_write_bytes
 from trdl.eval.baselines import percentile_of, period_key, seed_of
+from trdl.eval.factors import attribution
 from trdl.eval.regimes import BenchmarkStore, load_benchmark
 from trdl.eval.screen import (
     SCREEN_PASS,
@@ -246,12 +247,16 @@ def run(settings: Settings, rule: Rule, seeds: int = 50) -> dict:
             turnover_ann=None,
         ),
     )
+    factors = attribution(settings, result.equity)
+    if factors is not None:
+        record["factors"] = factors
     out = settings.ensure_writable(evals_dir(log) / sid)
     text = (
         f"# {rule.name} • {description}\n\nDevelopment only. "
         f"Signal {rule.signal} ET, exit scheduled for {rule.exit} ET.\n\n"
         f"Main `{main.run_id}`, doubled costs `{stress.run_id}`.\n\n"
         + "\n".join(f"- {r.id} {r.status} — {r.value} ({r.threshold})" for r in results)
+        + (f"\n\n{factors.line()}" if factors is not None else "")
         + "\n\nVWAP and fills are estimates from minute OHLCV. "
         "Short availability is unverified. A screen cannot confirm an edge.\n"
     )

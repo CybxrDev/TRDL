@@ -38,7 +38,7 @@ Invariants:
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -183,11 +183,13 @@ def _check_date(d: object, what: str) -> dt.date:
     return d
 
 
-def snapshot_hash(paths: DataPaths) -> str:
-    """sha256 of the canonical JSON of `_manifest.json`'s `files` map (spec §3)."""
+def snapshot_hash(paths: DataPaths, without: Collection[str] = ()) -> str:
+    """sha256 of the canonical JSON of `_manifest.json`'s `files` map (spec §3), leaving out the
+    files named in `without`: only for a reader that cannot see them (intraday, D-097)."""
     if not paths.manifest.is_file():
         raise StoreError(f"no data manifest: {paths.manifest}")
-    return sha256_json(read_manifest(paths)["files"])
+    files = read_manifest(paths)["files"]
+    return sha256_json({k: v for k, v in files.items() if k not in without})
 
 
 def verify_manifest(paths: DataPaths) -> list[str]:
@@ -326,8 +328,8 @@ class Store:
         manual = load_delisting_classes(self.paths.delisting_classifications)
         return merge_classes(read_classes(classes_path(self.paths)), manual)
 
-    def snapshot_hash(self) -> str:
-        return snapshot_hash(self.paths)
+    def snapshot_hash(self, without: Collection[str] = ()) -> str:
+        return snapshot_hash(self.paths, without)
 
     # ------------------------------------------------------------------ guard
 

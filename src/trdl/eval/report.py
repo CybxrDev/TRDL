@@ -106,6 +106,7 @@ def report_dict(fe: FullEval) -> dict[str, Any]:
             "notes": list(fe.notes),
             "timings_s": dict(fe.timings),
             "screen": dict(fe.screen) if fe.screen else None,
+            **({"factors": fe.factors} if fe.factors else {}),  # D-098
             **({"ensemble": dict(fe.ensemble)} if fe.ensemble else {}),  # ensemble verdict, D-070
         }
     )
@@ -266,6 +267,8 @@ def render_markdown(fe: FullEval) -> str:
             f"- vs SPY (NW {a.lags} lags, n={a.n}): α {_p(a.alpha_ann)}/yr, β {_n(a.beta)}, "
             f"t(α) {_n(a.t_alpha)}"
         )
+    if fe.factors:
+        out.append(f"- {fe.factors.line()}")
     c2 = m.cost_2x
     d = m.delist_sens
     s = fe.suspect

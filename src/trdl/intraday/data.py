@@ -14,6 +14,7 @@ from pathlib import Path
 import polars as pl
 
 from trdl.config import Settings
+from trdl.data import short_interest
 from trdl.data.store import Store
 from trdl.engine.engine import with_pit_attrs
 from trdl.hashing import canonical_json, sha256_bytes, sha256_file, sha256_json
@@ -23,6 +24,8 @@ from trdl.minute.read import find_minute_file, minute_roots, read_minute_file
 from trdl.minute.sessions import n_regular_minutes
 from trdl.safeguards.holdout import assert_read_allowed
 from trdl.safeguards.periods import PERIODS, effective_periods, holdout_lock_start, resolve_period
+
+UNREAD = (short_interest.TABLE,)  # no intraday rule reads it, so it does not stale the caches
 
 FORMAT = 2
 LIMIT = 100
@@ -286,7 +289,7 @@ def build_inplay(
     days = [d for d in dev_days(store) if end is None or d <= end]
     if not days:
         raise ValueError("no dev sessions in requested interval")
-    snapshot = store.snapshot_hash()
+    snapshot = store.snapshot_hash(UNREAD)
     history: dict[str, deque[float]] = {}
     count = 0
     for day, prior in universes(store, days, inplay=True):
@@ -340,7 +343,7 @@ def build(
     days = [day for day in days if (not start or day >= start) and (not end or day <= end)]
     if not days:
         raise ValueError("no dev sessions in requested interval")
-    snapshot = store.snapshot_hash()
+    snapshot = store.snapshot_hash(UNREAD)
     count = 0
 
     def process(pair: tuple[dt.date, pl.DataFrame]) -> dict:

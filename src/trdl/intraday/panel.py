@@ -14,7 +14,7 @@ import polars as pl
 from trdl.config import Settings
 from trdl.data.store import Store
 from trdl.hashing import canonical_json, sha256_bytes, sha256_file, sha256_json
-from trdl.intraday.data import _paths, dev_days, guard, inspect_day
+from trdl.intraday.data import UNREAD, _paths, dev_days, guard, inspect_day
 from trdl.intraday.signals import Rule, execution, snapshot
 from trdl.minute.cache import GIB, _atomic_write
 from trdl.minute.sessions import n_regular_minutes
@@ -33,7 +33,7 @@ def features(
     guard(day)
     if cutoff > n_regular_minutes(day):
         raise ValueError("snapshot follows the session close")
-    frame, names = load_day(settings, day, Store(settings).snapshot_hash(), universe)
+    frame, names = load_day(settings, day, Store(settings).snapshot_hash(UNREAD), universe)
     return snapshot(frame, names, cutoff)
 
 
@@ -104,7 +104,7 @@ def load_panel(settings: Settings, rule: Rule) -> tuple[list[dt.date], pl.DataFr
     days = dev_days(store)
     if len(days) < 2:
         raise ValueError("no usable development sessions")
-    manifest = store.snapshot_hash()
+    manifest = store.snapshot_hash(UNREAD)
     parts = []
     sources = []
     # The first day of the archive has no prior session. Retain it as cash.

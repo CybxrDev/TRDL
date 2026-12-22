@@ -251,6 +251,22 @@ def _build_identity(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ingest_short_interest(args: argparse.Namespace) -> int:
+    from trdl.data.calendar import IngestIntegrityError
+    from trdl.data.short_interest import ingest_short_interest
+
+    try:
+        info = ingest_short_interest(load_settings())
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except IngestIntegrityError as e:
+        print(f"integrity error: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    print(", ".join(f"{k} {v}" for k, v in info.items()))
+    return EXIT_OK
+
+
 def _build_all(args: argparse.Namespace) -> int:
     """calendar + bars -> reference -> identity -> manifest check (spec §14)."""
     import logging
@@ -1579,6 +1595,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also compare the legacy API cache with the built tables (D-036; never merged)",
     )
+
+    _add(ingest, "short-interest", "ingest short-interest", _ingest_short_interest,
+         "FINRA short interest -> short_interest.parquet (D-097)")  # fmt: skip
 
     build = top.add_parser("build", help="build derived data").add_subparsers(
         dest="sub", required=True

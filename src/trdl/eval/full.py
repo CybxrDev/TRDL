@@ -64,6 +64,7 @@ from trdl.eval.ensemble import (
     oos_folds,
     yearly_folds,
 )
+from trdl.eval.factors import FactorResult, attribution
 from trdl.eval.metrics import read_equity_csv
 from trdl.eval.regimes import (
     BenchmarkStore,
@@ -160,6 +161,7 @@ class FullEval:
     timings: Mapping[str, float]
     screen: Mapping[str, Any] | None = None  # D-065 stage-1 screen record, if one exists
     ensemble: Mapping[str, Any] | None = None  # D-070 C7 folds / C8 member stability
+    factors: FactorResult | None = None  # D-098, informational
 
 
 def new_eval_id(now: dt.datetime | None = None) -> str:
@@ -499,6 +501,7 @@ def run_full(
         timings=timings,
         screen=screen,
         ensemble=ens_info,
+        factors=attribution(settings, main.daily),
     )
 
 

@@ -274,6 +274,7 @@ class ScreenResult:
     results: tuple[CriterionResult, ...]
     criteria: ScreenCriteria
     timings: Mapping[str, float]
+    factors: Any = None  # eval.factors.FactorResult (D-098), informational
 
     def __post_init__(self) -> None:
         if self.baselines is None and self.verdict != SCREEN_FAIL:
@@ -333,6 +334,8 @@ class ScreenResult:
             "spy": None if skipped else self.baselines.summary()["spy"],
             "timings_s": dict(self.timings),
         }
+        if self.factors is not None:
+            rec["factors"] = self.factors
         if skipped:  # keys only on skipped records: default records stay byte-identical
             rec["baselines_skipped"] = True
             rec["fail_fast_failed"] = self.fail_fast_failed()
@@ -359,6 +362,7 @@ class ScreenResult:
             f"- Sharpe {fmt(m['sharpe'], 2)}, CAGR {_pct(m['cagr'])}, total return "
             f"{_pct(m['total_return'])}, max DD {_pct(m['max_dd'])}, trades {m['n_trades']}, "
             f"win rate {_pct(m['win_rate'])}, exposure {_pct(m['exposure_gross'])}; {spy}",
+            *([f"- {self.factors.line()}"] if self.factors is not None else []),
             "",
             "| id | criterion | status | value | threshold |",
             "|---|---|---|---|---|",
@@ -415,6 +419,7 @@ def run_screen(
     the baselines when S1–S4/S6 already fail (the verdict is FAIL either way; D-081)."""
     from trdl.eval.baselines import run_baselines
     from trdl.eval.ensemble import EnsembleEvaluator, ensemble_baselines, is_ensemble_file
+    from trdl.eval.factors import attribution
     from trdl.eval.runner import VARIANTS, Evaluator
 
     say = progress or (lambda _m: None)
@@ -507,6 +512,7 @@ def run_screen(
         results=results,
         criteria=criteria,
         timings=timings,
+        factors=attribution(settings, main.daily),
     )
 
 

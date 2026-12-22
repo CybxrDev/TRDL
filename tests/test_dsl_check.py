@@ -56,6 +56,7 @@ def test_registry_all_lookback_only_and_documented_names() -> None:
         "sic", "sic2", "sic3",  # SIC
         "eps",  # fundamentals
         "winsorize",  # L4
+        "short_interest", "days_to_cover",  # D-097
     }  # fmt: skip
     assert set(F.FUNCTIONS) == spec_names
     assert "vwap" in F.RESERVED

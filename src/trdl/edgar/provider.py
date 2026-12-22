@@ -39,6 +39,7 @@ from typing import Any
 import polars as pl
 
 from trdl.config import Settings
+from trdl.data import short_interest
 from trdl.data.paths import DataPaths
 from trdl.dsl.indicators.events import (
     KINDS,
@@ -170,6 +171,9 @@ class EdgarEventProvider:
     def values_dated(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.DataFrame:
         """`value, ref_date, ref_sid, ref_tol_days` per key row (see `xbrl_dated`); every
         column null when the value is (no CIK at t, nothing known, stale, after `data_end`)."""
+        if kind == "short_interest":
+            out = short_interest.dated(self._short_rows(keys), keys)
+            return out.with_columns(pl.lit(None, DATED_SCHEMA["parts"]).alias("parts"))
         if kind not in DATED_KINDS:
             raise ValueError(f"unknown dated kind {kind!r}; expected one of {DATED_KINDS}")
         key, basis = fundamental_spec(kind, args)
@@ -296,6 +300,8 @@ class EdgarEventProvider:
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         if kind in SIC_KINDS:
             return self._sic(kind, args, keys)
+        if kind in short_interest.KINDS:
+            return short_interest.lookup(self._short_rows(keys), keys).get_column(kind)
         if kind in FUNDAMENTAL_KINDS:
             return self._fundamental(kind, args, keys)
         if kind not in VALUE_KINDS:
@@ -303,6 +309,15 @@ class EdgarEventProvider:
         ev = self._core.place(self._scan(kind, args, keys))
         mapped = self._mapped(keys) if kind in ("insider_value", "insider_count") else None
         return self._covered(self._core.values(kind, args, ev, keys, mapped), kind, args, keys)
+
+    def _short_rows(self, keys: pl.DataFrame) -> pl.DataFrame:
+        path = self.edgar_dir.parent / short_interest.TABLE
+        if not path.is_file():
+            raise EventDataUnavailable(
+                "short interest is missing (run scripts/acquire/free_sync.py, then "
+                "`trdl ingest short-interest`)"
+            )
+        return short_interest.load(path, keys)
 
     # ---- coverage (D-069 M-3)
     def data_end(self, table: str) -> dt.date | None:

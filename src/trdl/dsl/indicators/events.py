@@ -493,7 +493,9 @@ class InMemoryEventProvider:
         ciks: pl.DataFrame | None = None,
         xbrl: pl.DataFrame | None = None,
         xbrl_facts: pl.DataFrame | None = None,
+        short_interest: pl.DataFrame | None = None,
     ) -> None:
+        self._short = short_interest  # `trdl.data.short_interest.SCHEMA` rows (D-097)
         self._xbrl = xbrl
         self._facts = xbrl_facts
         self._core = EventCalendar(sessions)
@@ -508,6 +510,10 @@ class InMemoryEventProvider:
     def values(self, kind: str, args: Mapping[str, Any], keys: pl.DataFrame) -> pl.Series:
         if kind in SIC_KINDS:
             return self._sic_values(kind, args, keys)
+        if kind in ("short_interest", "days_to_cover"):
+            from trdl.data.short_interest import lookup
+
+            return lookup(self._short_rows(), keys).get_column(kind)
         if kind in ("fundamental", "balance", "shares_outstanding", "eps"):
             return self.values_dated(kind, args, keys, _kinds=None).get_column("value")
         return self._core.values(kind, args, self._events, keys, self._mapped)
@@ -520,6 +526,10 @@ class InMemoryEventProvider:
         from trdl.edgar.provider import _per_share, _years_ago, fundamental_spec, xbrl_dated
         from trdl.edgar.xbrl import pit_parts
 
+        if kind == "short_interest":
+            from trdl.data.short_interest import dated
+
+            return dated(self._short_rows(), keys)
         if _kinds is not None and kind not in _kinds:
             raise ValueError(f"unknown dated kind {kind!r}; expected one of {_kinds}")
         if self._xbrl is None:
@@ -533,6 +543,11 @@ class InMemoryEventProvider:
             pl.when(pl.col("value").is_not_null()).then(own).alias("ref_sid"),
             _own_parts(out.get_column("parts"), own),
         )
+
+    def _short_rows(self) -> pl.DataFrame:
+        if self._short is None:
+            raise EventDataUnavailable("no short interest given")
+        return self._short
 
     def _cik_rows(self, keys: pl.DataFrame) -> pl.DataFrame:
         """`_row, cik` per key row (null when unmapped): `ciks` intervals, else cik = sid."""

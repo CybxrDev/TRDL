@@ -37,6 +37,7 @@ import polars as pl
 import pytest
 
 from trdl.config import EngineConfig, load_settings
+from trdl.data.short_interest import SCHEMA as SHORT_SCHEMA
 from trdl.data.store import ACTIONS_SCHEMA, Chunk, ChunkStats, Store
 from trdl.dsl import ast as A
 from trdl.dsl import functions as F
@@ -217,6 +218,9 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
             sessions,
             sic_history=hist.filter(pl.col("available_session") <= c_hi),
             sic_now=now,
+            short_interest=_short_reports(cal, w.bars["sid"].n_unique()).filter(
+                pl.col("available_session") <= c_hi
+            ),
         ),
         facts.filter(pl.col("available_session") <= c_hi),  # filings known at the cut
     )
@@ -234,6 +238,18 @@ def _chunk_case(w: World, lo: int, first: int, hi: int) -> Case:
         suspects = _case(w, 0, first, hi).ctx.suspects
     ctx = PanelContext(sessions, cal[first], prov, splits=splits, suspects=suspects)
     return Case(frame, ctx)
+
+
+@functools.cache
+def _short_reports(cal: tuple[dt.date, ...], n_sids: int) -> pl.DataFrame:
+    """Synthetic short interest (D-097): a report every 10 sessions, usable 10 sessions later,
+    some only after every cut; one sid has none."""
+    rows = [
+        (f"S{i:03d}", cal[j], cal[j + 10], 1e4 * (i + 1) + 137.0 * j, 1.0 + (i * j) % 7)
+        for i in range(1, n_sids - 1)
+        for j in range(i % 10, len(cal) - 10, 10)
+    ]
+    return pl.DataFrame(rows, schema=SHORT_SCHEMA, orient="row")
 
 
 @functools.cache
@@ -329,6 +345,8 @@ class _WithFundamentals:
 
     def values_dated(self, kind: str, args: Any, keys: pl.DataFrame) -> pl.DataFrame:
         """Value + fact date (`edgar.provider.xbrl_dated`), ref_sid = sid."""
+        if kind == "short_interest":
+            return self.inner.values_dated(kind, args, keys)
         key, basis = fundamental_spec(kind, args)
         cik_of = keys.with_row_index("_row").select("_row", pl.col("sid").alias("cik"))
         out = xbrl_dated(self.pit, keys, cik_of, key, basis, int(args.get("years_ago", 0)),
@@ -716,6 +734,8 @@ RESTATED_RANKS = (
     "close * shares_outstanding(adjusted=true)",
     "close / eps()",
     'eps("q")',
+    "close * short_interest()",
+    "short_interest() / shares_outstanding(adjusted=true)",
 )
 
 

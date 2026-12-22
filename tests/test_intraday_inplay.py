@@ -131,7 +131,7 @@ def test_build_resumes_and_repairs(settings, monkeypatch):
     raw = settings.data_dir / "raw.gz"
     raw.parent.mkdir(parents=True, exist_ok=True)
     raw.write_bytes(b"x")
-    monkeypatch.setattr(D, "Store", lambda _s: type("S", (), {"snapshot_hash": lambda _: "h"})())
+    monkeypatch.setattr(D, "Store", lambda _s: type("S", (), {"snapshot_hash": lambda *_: "h"})())
     monkeypatch.setattr(D, "dev_days", lambda _s: days)
     monkeypatch.setattr(D, "universes", universes)
     monkeypatch.setattr(D, "minute_slice", minute_slice)
