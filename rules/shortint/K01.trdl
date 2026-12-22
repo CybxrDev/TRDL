@@ -1,0 +1,17 @@
+name: k01_light_short_interest
+params:
+  n = 40 range 30..50 step 10
+universe: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: percentile(avg_volume(63) / shares_outstanding(adjusted=true)) > 0.5
+  rank: short_interest() / shares_outstanding(adjusted=true) asc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 80
+  max_per_sector: 6
+  hedge: SPY
+  hedge_ratio: beta(126)
