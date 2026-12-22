@@ -1,7 +1,7 @@
-# In-play intraday round 1 — DRAFT
+# In-play intraday round 1 — approved 2026-12-21 (D-096)
 
-Written 2026-12-21, before any return of these rules was computed. Nothing here has been run. After
-approval, record it in DECISIONS and run `uv run trdl batch specs/batches/inplay-1.toml`.
+Written 2026-12-21, before any return of these rules was computed. Run with
+`uv run trdl batch specs/batches/inplay-1.toml`. Costs were re-set and hashes re-registered before the run (D-095).
 
 **Why this round.** The pilot (I01–I06) traded the 100 most liquid stocks, held to a fixed time and lost
 even before costs. These rules trade the 50 stocks with the most unusual opening volume each day, mostly
@@ -23,13 +23,13 @@ not be independent evidence.
 
 **Protocol.** Development period only, one default point per rule, no grid. S1–S6 of D-074 unchanged:
 at least 60 trades, net Sharpe ≥ 0.5, alpha t ≥ 1.5, Sharpe > 0 at twice the costs, at least the 90th
-percentile of 50 random draws from the same day's in-play stocks, no year above 60 % of P&L. Current cost tiers.
+percentile of 50 random draws from the same day's in-play stocks, no year above 60 % of P&L. Costs: D-095.
 Budget: 5 trials (141 → 146). A failed rule is retired without changes. A Sharpe above 2.5 stops the batch
 for a leak review. Before any return is computed, check input coverage by counts only. A pass earns a
 validation proposal, not a holdout look.
 
 **Known limits.** Short locates are assumed. News-day spreads at 09:36 may be wider than the tier assumes.
-There are no quotes to check that.
+There are no quotes to check that. Any pass by a short rule (J02, J04) is provisional.
 
 Rule files: `rules/inplay/`. Registered strategy hashes: `specs/batches/inplay-1.toml`.
 

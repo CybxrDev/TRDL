@@ -145,3 +145,34 @@ def test_build_resumes_and_repairs(settings, monkeypatch):
     D._paths(settings, days[11], "inplay")[0].write_bytes(b"broken")
     D.build_inplay(settings, **quiet)
     assert reads[12:] == [days[11]]
+
+
+def test_measured_costs_apply_to_inplay_only():
+    from trdl.intraday.engine import INPLAY_COSTS, _trade
+    from trdl.intraday.screen import strategy_hash
+
+    row = dict(session=DAY, ticker="A", sid="s", price=100.0, mdv=5e7, adv=1e12, score=1.0,
+               entry_open=100.0, entry_typical=100.0, entry_volume=1e9, entry_minute=6,
+               exit_open=100.0, exit_typical=100.0, exit_volume=1e9)  # fmt: skip
+    timed = row | dict(exit_minute=380, exit_reason="time")
+    stop = row | dict(exit_minute=9, exit_reason="stop")
+    rule = Rule(**BASE, stop_range=0.5)
+
+    def bps(r, rl, mult=1):
+        t = _trade(r, rl, 10_000, mult)
+        return [
+            round((t["entry_fill"] / 100 - 1) * 1e4, 1),
+            round((1 - t["exit_fill"] / 100) * 1e4, 1),
+        ]
+
+    assert bps(timed, rule) == [6.0, 6.0]
+    assert bps(stop, rule) == [6.0, 17.0]
+    assert bps(stop, rule, 2) == [12.0, 34.0]
+    old = Rule("x", "09:35", "15:50", "gap")
+    assert bps(timed, old) == [10.0, 10.0]
+    before = strategy_hash(rule)
+    INPLAY_COSTS["T9"] = (1.0, 1.0)
+    try:
+        assert strategy_hash(rule) != before
+    finally:
+        del INPLAY_COSTS["T9"]

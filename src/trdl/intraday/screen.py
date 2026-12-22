@@ -27,7 +27,15 @@ from trdl.eval.screen import (
 from trdl.eval.trials import count_raw, counted_trials, external_hashes
 from trdl.hashing import canonical_json, sha256_json
 from trdl.intraday.data import FORMAT, guard
-from trdl.intraday.engine import CFG, Result, Session, UnresolvedExit, market, simulate
+from trdl.intraday.engine import (
+    CFG,
+    INPLAY_COSTS,
+    Result,
+    Session,
+    UnresolvedExit,
+    market,
+    simulate,
+)
 from trdl.intraday.panel import load_panel
 from trdl.intraday.signals import Rule, clock
 from trdl.safeguards.periods import resolve_period
@@ -39,7 +47,10 @@ TRIAL_CAP = 200
 
 
 def strategy_hash(rule: Rule) -> str:
-    return sha256_json([VERSION, FORMAT, rule.body, CFG.to_dict()])
+    parts = [VERSION, FORMAT, rule.body, CFG.to_dict()]
+    if rule.universe == "inplay":  # D-095; pilot hashes do not change
+        parts.append(INPLAY_COSTS)
+    return sha256_json(parts)
 
 
 def benchmark(settings: Settings, days: list[dt.date]) -> pl.DataFrame:
@@ -68,6 +79,8 @@ def _save(
         trades = b"trade_id,sid,ticker_entry,signal_session,entry_session,exit_session,net_pnl\n"
     equity = result.equity.drop("ret").write_csv().encode()
     cfg = CFG.to_dict() | dict(fill_model=dict(model=VERSION, cost_multiplier=multiplier))
+    if json.loads(base.rule_text).get("universe") == "inplay":
+        cfg["inplay_costs"] = INPLAY_COSTS
     base = dataclasses.replace(base, engine_config_json=canonical_json(cfg))
     kind, note = admit_run_kind(base, log.list_runs())
     if kind != base.run_kind:

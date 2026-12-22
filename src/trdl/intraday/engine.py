@@ -18,6 +18,9 @@ from trdl.eval.stats import make_rng
 from trdl.intraday.signals import MODEL_INPUTS, Rule, clock
 
 CFG = EngineConfig()
+# D-095, in-play rules only: bps per side that replace a tier's half-spread + slippage, as
+# (timed orders and targets, stops and halts). Measured by scripts/measure_fills.py.
+INPLAY_COSTS = {"T1": (2.0, 13.0), "T2": (6.0, 17.0), "T3": (10.0, 30.0)}
 
 
 class UnresolvedExit(ValueError):
@@ -166,7 +169,13 @@ def _trade(row: dict, rule: Rule, budget: float, multiplier: int) -> dict | None
 
     def fill(phase: str, buy: bool, qty: int) -> tuple[float, float, float]:
         ref = (max if buy else min)(row[phase + "_open"], row[phase + "_typical"])
-        bps = cost_bps(ref, row["mdv"], qty, row["adv"], CFG).total * multiplier
+        cost = cost_bps(ref, row["mdv"], qty, row["adv"], CFG)
+        bps = cost.total
+        if rule.universe == "inplay" and cost.tier in INPLAY_COSTS:
+            forced = phase == "exit" and row["exit_reason"] in ("stop", "halt")
+            half_tick = CFG.half_tick_usd / ref * 1e4
+            bps = max(INPLAY_COSTS[cost.tier][forced], half_tick) + cost.impact
+        bps *= multiplier
         side = "buy" if buy else "sell"
         price = fill_price(ref, side, bps)
         return ref, price, commission(qty, qty * price, side, CFG).total * multiplier

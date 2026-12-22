@@ -4,20 +4,20 @@ cap = 146
 
 [[rule]]
 file = "rules/inplay/J01.toml"
-strategy_hash = "2692628a3b83ae6ee0851743c285281b23e761f18dd3bb07a02cf1ebc70ef745"
+strategy_hash = "55fbc96f6ead81acc260c73d540f98d4e9ce927ab136eda93ca34743c6e6ef25"
 
 [[rule]]
 file = "rules/inplay/J02.toml"
-strategy_hash = "a1970d8f199fdc98153219db4a6c757dcd7a3be6465a1439db03cffd832cd6cd"
+strategy_hash = "88e5753c9f3079ce5e2b4a67616a16c351370dee5a34ddfa551b9d354977bc53"
 
 [[rule]]
 file = "rules/inplay/J03.toml"
-strategy_hash = "3137815ac7c95b2ed76b10b79dc94c4b3c3c6e53697104f438c01aed904bc8eb"
+strategy_hash = "d043ddada801af06b63f41fddf370f2f9b9156a9ba4578ea3cf41c0180b76b18"
 
 [[rule]]
 file = "rules/inplay/J04.toml"
-strategy_hash = "529e80a043b881a5bcc7c5dcd460b50c074df545296fa75e3ebbf96712fce1b7"
+strategy_hash = "964606791b0dea6a5de62326a0428d6474f90126cd76de98fa044e86c42516f6"
 
 [[rule]]
 file = "rules/inplay/J05.toml"
-strategy_hash = "c7840333f1db550e14f03ba4bbd76ff8cb0e78ecbdcde2e14914df0b5ff067ce"
+strategy_hash = "c66c4869f4b938fe6e08e9a2886658877f567153c8ff975c407511ee01d8b46c"
