@@ -404,7 +404,7 @@ def test_cli_screen_long_short_hedge_next_close(
     )  # fmt: skip
     rule = Path(settings.data_dir).parent / "ls.trdl"
     rule.write_text(LS_REBAL)
-    rc = cli.main(["eval", "screen", str(rule), "--seeds", "5"])
+    rc = cli.main(["eval", "screen", str(rule), "--seeds", "5", "--no-fail-fast"])
     out = capsys.readouterr().out
     assert rc in (0, cli.EXIT_VERDICT), out
     assert "screen verdict:" in out
