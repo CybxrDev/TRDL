@@ -1,0 +1,16 @@
+name: b01_funding_stress
+direction: short
+params:
+  n = 30 range 20..40 step 10
+universe: price > 5 and median_dollar_volume(20) > 5M and (sic2 < 60 or sic2 > 67)
+entry:
+  when: balance("total_assets") > 0 and fundamental("net_income") < 0 and return(126) < 0
+  rank: percentile(balance("total_liabilities") / balance("total_assets")) + percentile(-fundamental("net_income") / balance("total_assets")) + percentile(volatility(63)) + percentile(-return(126)) desc top n
+exit:
+  stop: 40%
+size: 2% of equity
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 60
+  hedge: SPY

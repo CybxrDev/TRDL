@@ -1,0 +1,13 @@
+name: e01_merger_convergence
+params:
+  band = 3% range 2%..4% step 1%
+universe: price > 5 and avg_dollar_volume(20) > 2M
+entry:
+  when: (filed("SC 14D9", within=5d) or filed("PREM14A", within=5d) or filed("DEFM14A", within=5d)) and highest(return(1), 63) > 10% and highest(close, 10) / lowest(close, 10) < 1 + band
+  rank: avg_dollar_volume(20) desc
+exit:
+  when: filed("8-K", within=1d, items=["1.02"])
+  max_hold: 63d
+size: 5% of equity
+portfolio:
+  max_positions: 20

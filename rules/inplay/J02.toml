@@ -1,0 +1,14 @@
+name = "j02_opening_drive_short"
+universe = "inplay"
+direction = "short"
+signal = "09:35"
+exit = "15:58"
+rank = "rel_volume"
+positions = 10
+fraction = 0.1
+stop_range = 0.25
+halt_haircut = 0.1
+[minimum]
+rel_volume = 2.0
+[maximum]
+first_5 = -0.002

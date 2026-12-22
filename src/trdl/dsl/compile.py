@@ -451,7 +451,8 @@ class _NoteSink:
 
 NOTE_AGO_AMBIGUOUS = "restate_ago_ambiguous_null"
 """A `years_ago` value whose restatement differs across its fact-date window."""
-_DATED = {"eps": "div"}  # dated kinds → restate mode; `shares_outstanding(adjusted=true)`: mul
+# dated kinds → restate mode; `shares_outstanding(adjusted=true)`: mul
+_DATED = {"eps": "div", "short_interest": "mul"}
 
 
 def _restate_tol(part: pl.DataFrame, ctx: PanelContext, mode: str,

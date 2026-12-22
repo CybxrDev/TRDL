@@ -251,6 +251,22 @@ def _build_identity(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ingest_short_interest(args: argparse.Namespace) -> int:
+    from trdl.data.calendar import IngestIntegrityError
+    from trdl.data.short_interest import ingest_short_interest
+
+    try:
+        info = ingest_short_interest(load_settings())
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_OTHER
+    except IngestIntegrityError as e:
+        print(f"integrity error: {e}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    print(", ".join(f"{k} {v}" for k, v in info.items()))
+    return EXIT_OK
+
+
 def _build_all(args: argparse.Namespace) -> int:
     """calendar + bars -> reference -> identity -> manifest check (spec §14)."""
     import logging
@@ -484,7 +500,7 @@ def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[t
 
     def status(args: argparse.Namespace) -> int:
         from trdl.data.paths import DataPaths
-        from trdl.eval.trials import research_sessions, trial_status
+        from trdl.eval.trials import external_hashes, research_sessions, trial_status
         from trdl.safeguards.periods import PeriodError, effective_periods
 
         try:
@@ -503,11 +519,14 @@ def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[t
         if t < 2:
             print(f"R ({r_start}..{r_end}) has {t} calendar sessions", file=sys.stderr)
             return EXIT_OTHER
-        st = trial_status(RunLog.from_settings(settings).list_runs(), paths.runs, r_start, r_end, t)
+        st = trial_status(RunLog.from_settings(settings).list_runs(), paths.runs, r_start, r_end, t,
+                          external_hashes(paths.runs))  # fmt: skip
         fams = ", ".join(f"{k}={v}" for k, v in st.by_family.items()) or "-"
         ne = st.n_eff
         print(f"R: {r_start}..{r_end}  T={st.t_sessions} sessions")
         print(f"N_raw: {st.n_raw} (global, D-023; by family: {fams})")
+        if st.n_external:
+            print(f"  of which {st.n_external} ran on another installation (D-090)")
         n_eff = "n/a" if ne.value is None else f"{ne.value:.2f}"
         print(f"N_eff: {n_eff} (informational; {ne.n_used} used, {ne.n_excluded} excluded, "
               f"{st.n_equity_missing} missing equity.csv)")  # fmt: skip
@@ -519,10 +538,29 @@ def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[t
               f"raw SR0 hurdle (annualised): {st.sr0_raw_ann:.3f}")  # fmt: skip
         return EXIT_OK
 
+    def import_cmd(args: argparse.Namespace) -> int:
+        from pathlib import Path
+
+        from trdl.data.paths import DataPaths
+        from trdl.eval.trials import merge_external
+
+        try:
+            settings = load_settings()
+            runs = settings.ensure_writable(DataPaths.from_settings(settings).runs)
+            added, total = merge_external(Path(args.file), runs)
+        except (ConfigError, ValueError, KeyError, OSError) as e:
+            print(f"import refused: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        print(f"{added} external trials added, {total} in the ledger")
+        return EXIT_OK
+
     trials = top.add_parser("trials", help="trial registry").add_subparsers(
         dest="sub", required=True
     )
     _add(trials, "status", "trials status", status, "N_raw, N_eff, V[SR], SR0 hurdle for R")
+    p = _add(trials, "import", "trials import", import_cmd,
+             "count trials another installation ran on the same data (D-090)")  # fmt: skip
+    p.add_argument("file")
 
 
 def _register_dashboard(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -1029,7 +1067,7 @@ def _register_ensemble(top: argparse._SubParsersAction) -> None:  # type: ignore
 
     def screen_(args: argparse.Namespace) -> int:
         argv = ["eval", "screen", args.file, "--seeds", str(args.seeds), *_cap_argv(args)]
-        return main(argv + (["--fail-fast"] if args.fail_fast else []))
+        return main(argv + ["--fail-fast" if args.fail_fast else "--no-fail-fast"])
 
     def eval_(args: argparse.Namespace) -> int:
         argv = ["eval", "full", args.file, "--seeds", str(args.seeds), *_cap_argv(args)]
@@ -1403,11 +1441,39 @@ def _register_freeze_holdout_eval(top: argparse._SubParsersAction) -> None:  # t
     p.add_argument("strategy_hash", nargs="+")
 
 
+def _register_batch(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """`trdl batch FILE [--check]`: a pre-registered block of screens, run unattended (D-091)."""
+
+    def batch_cmd(args: argparse.Namespace) -> int:
+        from pathlib import Path
+
+        from trdl.eval.batch import Batch, preflight, run_batch
+
+        try:
+            settings = load_settings()
+            batch = Batch.load(Path(args.file), settings.project_root)
+            if args.check:
+                todo = preflight(batch, settings, RunLog.from_settings(settings))
+                print(f"{batch.name}: ok, {len(todo)} of {len(batch.items)} would run")
+            else:
+                run_batch(batch, settings, say=lambda m: print(m, flush=True))
+        except (ConfigError, ValueError, KeyError, OSError) as e:
+            print(f"batch stopped: {e}", file=sys.stderr)
+            return EXIT_OTHER
+        return EXIT_OK
+
+    p = top.add_parser("batch", help="run a pre-registered block of screens unattended")
+    p.set_defaults(handler=batch_cmd, cmd_path="batch")
+    p.add_argument("file")
+    p.add_argument("--check", action="store_true", help="only check it; spends no trials")
+
+
 def _fail_fast_arg(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--fail-fast",
-        action="store_true",
-        help="skip the random baselines (slow) when S1-S4/S6 already fail; the verdict is "
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="default: skip the random baselines (slow) when S1-S4/S6 already fail; the verdict is "
         "FAIL either way and S5 is reported as not run (D-081)",
     )
 
@@ -1530,6 +1596,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="also compare the legacy API cache with the built tables (D-036; never merged)",
     )
 
+    _add(ingest, "short-interest", "ingest short-interest", _ingest_short_interest,
+         "FINRA short interest -> short_interest.parquet (D-097)")  # fmt: skip
+
     build = top.add_parser("build", help="build derived data").add_subparsers(
         dest="sub", required=True
     )
@@ -1580,6 +1649,10 @@ def build_parser() -> argparse.ArgumentParser:
     _register_ensemble(top)
     _register_edgar(top)
     _register_minutes(top)
+    _register_batch(top)
+    from trdl.intraday.cli import register as register_intraday
+
+    register_intraday(top)
     _register_baselines(top)
     _register_walkforward(top)
     _register_stability_regimes(top)

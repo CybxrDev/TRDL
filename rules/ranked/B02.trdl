@@ -1,0 +1,15 @@
+name: b02_research_intensity
+params:
+  n = 25 range 20..30 step 5
+universe: price > 10 and median_dollar_volume(20) > 10M and close * shares_outstanding(adjusted=true) > 1B
+entry:
+  when: fundamental("operating_cash_flow") > 0 and fundamental("rnd") > 0
+  rank: fundamental("rnd") / (close * shares_outstanding(adjusted=true)) desc top n
+exit:
+  stop: 30%
+size: equal weight
+portfolio:
+  max_positions: n
+  rebalance: monthly
+  hold_rank: 50
+  max_per_sector: 8

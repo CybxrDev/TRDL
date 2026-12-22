@@ -1,0 +1,10 @@
+name = "i03_vwap_reversion"
+signal = "10:00"
+exit = "15:50"
+rank = "vwap_deviation"
+order = "asc"
+[minimum]
+gap = -0.01
+[maximum]
+gap = 0.01
+vwap_deviation = -0.01

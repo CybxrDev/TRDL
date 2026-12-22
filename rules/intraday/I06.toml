@@ -1,0 +1,6 @@
+name = "i06_expanding_ridge"
+signal = "10:00"
+exit = "15:50"
+rank = "ridge"
+[minimum]
+volume_fraction = 0.1

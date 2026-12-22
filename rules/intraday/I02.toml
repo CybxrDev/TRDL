@@ -1,0 +1,8 @@
+name = "i02_premarket_gap"
+signal = "10:00"
+exit = "15:50"
+rank = "pre_fraction"
+[minimum]
+pre_fraction = 0.02
+gap = 0.02
+intraday = 0.0

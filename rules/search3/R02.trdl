@@ -1,0 +1,16 @@
+name: r02_credit_rotation
+params:
+  window = 21 range 14..28 step 7
+universe:
+  types: ETF, ETV
+  tickers: SPY, QQQ, IWM, EEM, EFA, IEF, TLT, GLD, SHY
+  where: true
+entry:
+  when: true
+  rank: if_else(of("HYG", return(window)) > of("SHY", return(window)), beta(63), -beta(63)) desc top 3
+exit:
+  stop: 20%
+size: equal weight
+portfolio:
+  max_positions: 3
+  rebalance: weekly

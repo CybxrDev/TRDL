@@ -1,0 +1,14 @@
+name: a03_trust_discount
+params:
+  hold = 63d range 42d..84d step 21d
+universe: price > 5 and avg_dollar_volume(20) > 500k
+entry:
+  when: sic == 6770 and price > 9.50 and price < 9.90 and highest(close, 42) < 10.50 and lowest(close, 42) > 9.40 and not filed("8-K", within=42d, items=["2.01"])
+  rank: price asc
+exit:
+  when: close > 10.10 or filed("PREM14A", within=5d) or filed("DEFM14A", within=5d) or sic != 6770
+  stop: 5%
+  max_hold: hold
+size: 4% of equity
+portfolio:
+  max_positions: 25

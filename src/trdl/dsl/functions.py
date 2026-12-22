@@ -385,6 +385,15 @@ def _spec_list() -> list[FunctionSpec]:
     # G11 diluted EPS: always restated into t's units, a raw-space price (M7 §8.3).
     add(name="eps", category="event", result=PRICE, args=(basis, ago),
         doc="as-of-t diluted EPS (ttm | q | fy), split-restated into t's units")  # fmt: skip
+    # -- FINRA short interest (D-097; `trdl.data.short_interest`): newest report usable at t.
+    add(name="short_interest", category="event", result=SHARES,
+        doc="shares sold short, 10 sessions after settlement, split-restated to t")  # fmt: skip
+    add(
+        name="days_to_cover",
+        category="event",
+        result=NUMBER,
+        doc="short interest / average daily volume of the same report (FINRA floors it at 1)",
+    )
     # -- SIC (M7 spec §2.1-§2.2): bare identifiers backed by the event provider
     # (`values("sic", {"level", "hindsight_ok"})`); point-in-time, hindsight → null unless
     # `universe: sic_hindsight: yes` (D-069 M-6).

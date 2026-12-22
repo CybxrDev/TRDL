@@ -359,9 +359,9 @@ def test_cli_screen_fail_fast(
     monkeypatch.setattr("trdl.engine.engine.code_git_sha", lambda _root: clean())
     rule = Path(settings.data_dir).parent / "r.trdl"
     rule.write_text(SMA_DIP)
-    rc = cli.main(["eval", "screen", str(rule), "--seeds", "20", "--fail-fast"])
+    rc = cli.main(["eval", "screen", str(rule), "--seeds", "20"])  # the default (D-091)
     assert rc in (cli.EXIT_VERDICT, cli.EXIT_OK) and seen["fail_fast"] is True
     seen.clear()
-    cli.main(["eval", "screen", str(rule), "--seeds", "20"])
+    cli.main(["eval", "screen", str(rule), "--seeds", "20", "--no-fail-fast"])
     assert seen["fail_fast"] is False
     capsys.readouterr()

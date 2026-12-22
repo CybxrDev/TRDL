@@ -1,0 +1,13 @@
+name: a06_sales_acceleration
+params:
+  hold = 63d range 42d..84d step 21d
+universe: price > 10 and median_dollar_volume(20) > 10M
+entry:
+  when: filed("10-Q", within=1d) and fundamental("revenue", "q", years_ago=1) > 10M and fundamental("revenue", "ttm", years_ago=1) > 40M and fundamental("revenue", "q") / fundamental("revenue", "q", years_ago=1) > 1.20 + fundamental("revenue") / fundamental("revenue", "ttm", years_ago=1) and fundamental("operating_cash_flow") > 0
+  rank: fundamental("revenue", "q") / fundamental("revenue", "q", years_ago=1) desc
+exit:
+  max_hold: hold
+size: 3% of equity
+portfolio:
+  max_positions: 30
+  max_per_sector: 5

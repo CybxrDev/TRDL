@@ -64,6 +64,7 @@ from trdl.eval.ensemble import (
     oos_folds,
     yearly_folds,
 )
+from trdl.eval.factors import FactorResult, attribution
 from trdl.eval.metrics import read_equity_csv
 from trdl.eval.regimes import (
     BenchmarkStore,
@@ -76,7 +77,7 @@ from trdl.eval.regimes import (
 from trdl.eval.runner import RESEARCH, Evaluator, PeriodArg, RunOutcome
 from trdl.eval.screen import find_screen
 from trdl.eval.stability import StabilityResult, stability
-from trdl.eval.trials import TrialStatus, trial_status
+from trdl.eval.trials import TrialStatus, external_hashes, trial_status
 from trdl.eval.verdict import Evidence, MinuteEvidence, Verdict, VerdictCriteria, judge
 from trdl.eval.walkforward import WFConfig, WFResult, walk_forward
 from trdl.safeguards.periods import effective_periods
@@ -160,6 +161,7 @@ class FullEval:
     timings: Mapping[str, float]
     screen: Mapping[str, Any] | None = None  # D-065 stage-1 screen record, if one exists
     ensemble: Mapping[str, Any] | None = None  # D-070 C7 folds / C8 member stability
+    factors: FactorResult | None = None  # D-098, informational
 
 
 def new_eval_id(now: dt.datetime | None = None) -> str:
@@ -414,7 +416,8 @@ def run_full(
     # Trials last: this evaluation's sweeps / WF summaries are counted (D-023/D-037).
     paths_runs = ev.runlog.path.parent
     t_sessions = max(main.daily.height, 2)
-    trials = trial_status(ev.runlog.list_runs(), paths_runs, spec.start, r_end, t_sessions)
+    trials = trial_status(ev.runlog.list_runs(), paths_runs, spec.start, r_end, t_sessions,
+                          external_hashes(paths_runs))  # fmt: skip
     dsr = dsr_neff = dsr_raw = None
     if m.sharpe_daily is not None and m.skew is not None and m.kurt is not None:
         try:
@@ -498,6 +501,7 @@ def run_full(
         timings=timings,
         screen=screen,
         ensemble=ens_info,
+        factors=attribution(settings, main.daily),
     )
 
 

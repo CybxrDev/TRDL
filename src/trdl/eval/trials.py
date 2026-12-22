@@ -25,6 +25,9 @@ Invariants:
   `(Σλ)²/Σλ²` of the correlation matrix of trials' daily returns, read from each trial's
   `equity.csv`, restricted to R sessions and aligned on their common sessions. Missing files
   are skipped and counted. Nothing here reads holdout-period data: returns outside R are dropped.
+- *External trials* (D-090) were run on the same data by another installation. Their hashes live
+  in `external_trials.json` beside the run log and join `N_raw` as a set union, so a rule run in
+  both places counts once. They have no local equity, so they never enter `V[SR]` or `N_eff`.
 """
 
 from __future__ import annotations
@@ -32,7 +35,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+import re
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +64,49 @@ class Trial:
     sharpe_daily: float | None  # per-session SR of the representative run (None = unknown)
 
 
+EXTERNAL_FILE = "external_trials.json"
+
+
+def read_external(path: Path) -> dict[str, dict[str, object]]:
+    """`{strategy_hash: entry}` of an external-trials ledger. A missing file is an empty ledger;
+    a malformed one raises, because skipping entries would lower the bar."""
+    if not path.is_file():
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for e in json.loads(path.read_text(encoding="utf-8"))["trials"]:
+        h = e["strategy_hash"]
+        if not isinstance(h, str) or not re.fullmatch("[0-9a-f]{64}", h):
+            raise ValueError(f"{path}: invalid strategy_hash {h!r}")
+        if h in out:
+            raise ValueError(f"{path}: duplicate strategy_hash {h}")
+        out[h] = e
+    return out
+
+
+def external_hashes(runs_dir: Path) -> frozenset[str]:
+    """Hashes in the ledger beside the run log (`<runs_dir>/external_trials.json`)."""
+    return frozenset(read_external(runs_dir / EXTERNAL_FILE))
+
+
+def merge_external(src: Path, runs_dir: Path) -> tuple[int, int]:
+    """Add `src`'s trials to the ledger in `runs_dir`; `(n_added, n_total)`. Never removes or
+    changes an entry, so the bar cannot fall."""
+    new, cur = read_external(src), read_external(runs_dir / EXTERNAL_FILE)
+    if not new:
+        raise ValueError(f"no external trials in {src}")
+    merged = new | cur
+    path = runs_dir / EXTERNAL_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"trials": list(merged.values())}, indent=1) + "\n")
+    tmp.replace(path)
+    return len(merged) - len(cur), len(merged)
+
+
+def count_raw(trials: Sequence[Trial], external: Collection[str] = ()) -> int:
+    """Global `N_raw`: distinct hashes across the local log and the external ledger."""
+    return len({t.strategy_hash for t in trials} | set(external))
+
+
 @dataclass(frozen=True)
 class NEff:
     value: float | None  # None when fewer than 1 trial is usable
@@ -85,6 +132,7 @@ class TrialStatus:
     sr0_raw: float = 0.0
     sr0_raw_ann: float = 0.0
     var_n_period: int = 0  # trials with a counted run on exactly the judged sample (M-7)
+    n_external: int = 0  # part of n_raw that only the external ledger holds (D-090)
     var_fallback: bool = True  # V[SR] used trials from any period (< MIN_PERIOD_TRIALS)
 
 
@@ -270,10 +318,12 @@ def trial_status(
     r_start: dt.date,
     r_end: dt.date,
     t_sessions: int,
+    external: Collection[str] = (),
 ) -> TrialStatus:
     """Everything `trdl trials status` prints. `t_sessions` = sessions of R."""
     runs = list(runs)
     trials = counted_trials(runs)
+    n_raw = count_raw(trials, external)
     by_family: dict[str, int] = {}
     for t in trials:
         by_family[t.research_family] = by_family.get(t.research_family, 0) + 1
@@ -281,11 +331,12 @@ def trial_status(
     sharpes, n_period, fallback = var_sharpes(runs, trials, r_start, r_end)
     v, floor, floored = var_sr_robust(sharpes, t_sessions)
     v_raw, _, raw_floored = var_sr(sharpes, t_sessions)
-    sr0_raw = expected_max_sr(max(len(trials), 1), v_raw)
+    sr0_raw = expected_max_sr(max(n_raw, 1), v_raw)
     rets, missing = load_trial_returns(trials, runs_dir, r_start, r_end)
-    sr0 = expected_max_sr(max(len(trials), 1), v)
+    sr0 = expected_max_sr(max(n_raw, 1), v)
     return TrialStatus(
-        n_raw=len(trials),
+        n_raw=n_raw,
+        n_external=n_raw - len(trials),
         by_family=dict(sorted(by_family.items())),
         t_sessions=t_sessions,
         var_sr=v,
@@ -325,6 +376,7 @@ def current_dsr(
     r_start: dt.date,
     r_end: dt.date,
     t_sessions: int,
+    external: Collection[str] = (),
 ) -> CurrentDSR:
     """DSR of `metrics` (`sharpe_daily, T, skew, kurt` of a research report) with the current
     GLOBAL `N_raw` and robust, same-sample `V[SR]` (D-063, D-069 M-7). `dsr` is None when a
@@ -333,6 +385,7 @@ def current_dsr(
 
     runs = list(runs)
     trials = counted_trials(runs)
+    n_raw = count_raw(trials, external)
     sharpes, n_period, fallback = var_sharpes(runs, trials, r_start, r_end)
     v, _, _ = var_sr_robust(sharpes, max(int(t_sessions), 1))
     sr, t, sk, ku = (metrics.get(k) for k in ("sharpe_daily", "T", "skew", "kurt"))
@@ -344,10 +397,10 @@ def current_dsr(
     ):
         try:
             value = st.dsr(float(sr), int(t), float(sk), float(ku),  # type: ignore[arg-type]
-                           max(len(trials), 1), v)  # fmt: skip
+                           max(n_raw, 1), v)  # fmt: skip
         except ValueError:
             value = None
-    return CurrentDSR(value, len(trials), v, n_period, fallback)
+    return CurrentDSR(value, n_raw, v, n_period, fallback)
 
 
 def sharpe_hurdle_for_dsr(

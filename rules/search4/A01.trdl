@@ -1,0 +1,14 @@
+name: a01_failed_gap
+direction: short
+params:
+  hold = 5d range 3d..7d step 2d
+universe: price > 5 and median_dollar_volume(20) > 2M
+entry:
+  when: gap > 20% and close < open * 0.90 and volume > 3 * avg_volume(20)[1]
+  rank: gap desc
+exit:
+  stop: 30%
+  max_hold: hold
+size: 3% of equity
+portfolio:
+  max_positions: 15

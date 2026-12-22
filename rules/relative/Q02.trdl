@@ -1,0 +1,20 @@
+name: q02_oil_cost_shock
+direction: long_short
+params:
+  window = 5 range 3..7 step 2
+universe:
+  types: ETF
+  tickers: XOP, IYT
+  where: of("XOP", close) != of("IYT", close)
+entry:
+  when: universe_count() == 2 and ((of("USO", return(window)) > 4% and close == of("XOP", close)) or (of("USO", return(window)) < -4% and close == of("IYT", close)))
+  rank: price desc top 1
+entry_short:
+  when: universe_count() == 2 and ((of("USO", return(window)) > 4% and close == of("IYT", close)) or (of("USO", return(window)) < -4% and close == of("XOP", close)))
+  rank: price asc top 1
+exit:
+  max_hold: 5d
+size: 25% of equity
+portfolio:
+  max_positions: 1
+  max_short_positions: 1

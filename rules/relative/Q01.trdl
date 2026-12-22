@@ -1,0 +1,21 @@
+name: q01_share_class_spread
+direction: long_short
+params:
+  window = 20 range 15..25 step 5
+universe:
+  types: CS
+  tickers: GOOG, GOOGL
+  where: true
+entry:
+  when: universe_count() == 2 and (zscore(close / (of("GOOG", close) + of("GOOGL", close)), window) < -1.5)
+  rank: price asc top 1
+entry_short:
+  when: universe_count() == 2 and (zscore(close / (of("GOOG", close) + of("GOOGL", close)), window) > 1.5)
+  rank: price desc top 1
+exit:
+  when: abs(zscore(close / (of("GOOG", close) + of("GOOGL", close)), window)) < 0.5 or zscore(close / (of("GOOG", close) + of("GOOGL", close)), window) * zscore(close / (of("GOOG", close) + of("GOOGL", close)), window)[1] <= 0
+  max_hold: 10d
+size: 25% of equity
+portfolio:
+  max_positions: 1
+  max_short_positions: 1
