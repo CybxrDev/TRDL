@@ -1,0 +1,15 @@
+name = "shortint-1"
+seeds = 50
+cap = 149
+
+[[rule]]
+file = "rules/shortint/K01.trdl"
+strategy_hash = "492f15b0061cab6e656735eca60916fdceaf5b5a990a6e72b2f2298595bfc95b"
+
+[[rule]]
+file = "rules/shortint/K02.trdl"
+strategy_hash = "f61f90c26aaffd36462fd915d9d89f29100e5abaa3b0f1961ee1d143c7ae8c49"
+
+[[rule]]
+file = "rules/shortint/K03.trdl"
+strategy_hash = "4160ed8892c6805e2824de3f7ca5011a956265ce45ec1d4f4aefd0fe3e8cea76"

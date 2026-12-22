@@ -1,0 +1,24 @@
+name: k02_days_to_cover_ls
+direction: long_short
+params:
+  n = 40 range 30..50 step 10
+universe: price > 10 and median_dollar_volume(20) > 25M
+entry:
+  when: true
+  rank: short_interest() / avg_volume(63) asc top n
+entry_short:
+  when: true
+  rank: short_interest() / avg_volume(63) desc top n
+exit:
+  stop: 60%
+size: equal weight
+portfolio:
+  max_positions: n
+  max_short_positions: n
+  rebalance: monthly
+  hold_rank: 80
+  hold_rank_short: 80
+  reweight: yes
+  max_per_sector: 6
+  hedge: SPY
+  hedge_ratio: beta(126)
