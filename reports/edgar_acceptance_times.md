@@ -13,6 +13,6 @@ Method: the files were fetched through `trdl.edgar.client.SecClient`, which allo
 
 Full sha256 values are in `data/raw_api/sec/manifest.jsonl`. The submissions files came from the mirror: `CIK0000109177.json` sha256 659bcfa2… and `CIK0000713095.json` sha256 a4184f44…, plus their `-submissions-001` continuation files.
 
-**Result:** The header-to-submissions offset is −4 h on the EDT dates and −5 h on the January dates. `acceptanceDateTime` is genuine UTC, and converting it with the tz database (`America/New_York`) reproduces the header ET wall time in both seasons. The submissions ingest ingest may trust `acceptance_utc` (spec §3.1).
+**Result:** The header-to-submissions offset is −4 h on the EDT dates and −5 h on the January dates. `acceptanceDateTime` is genuine UTC, and converting it with the tz database (`America/New_York`) reproduces the header ET wall time in both seasons. The submissions ingest may trust `acceptance_utc` (spec §3.1).
 
 Limits: the check covers 4 filings from 2 filers. All four agree, and a fixed-offset or wall-time-as-UTC bug would have broken at least one of the two seasons.

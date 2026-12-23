@@ -94,9 +94,11 @@ def main() -> None:
                     todo.append(o)
                 elif d < from_:
                     continue
-                elif a.mode == "changed" and (
-                    not rawf.exists() or rawf.stat().st_size != o["Size"]
-                ) or a.mode == "all":
+                elif (
+                    a.mode == "changed"
+                    and (not rawf.exists() or rawf.stat().st_size != o["Size"])
+                    or a.mode == "all"
+                ):
                     todo.append(o)
         total = sum(o["Size"] for o in todo)
         free = shutil.disk_usage(ROOT).free

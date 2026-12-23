@@ -1001,8 +1001,8 @@ class _Checker:
         if r.entry.rank is None and rebalance in (None, "daily"):
             self.err(W102, r.entry.span)
         if self.event_spans and not self.events_available:
-            self.err(W104, self.event_spans[0], "event functions need SEC EDGAR data (M4); "
-                     "backtests exit 2 until then")  # fmt: skip
+            self.err(W104, self.event_spans[0], "these functions need SEC EDGAR data; "
+                     "run `trdl edgar sync` and `trdl edgar ingest` before a backtest")  # fmt: skip
         if self.known is not None:
             for ticker, span in self.of_tickers:
                 if ticker not in self.known:

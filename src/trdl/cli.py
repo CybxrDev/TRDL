@@ -492,7 +492,7 @@ def _period_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--family")
     p.add_argument("--no-costs", action="store_true")
     p.add_argument("--fill-model", choices=["daily", "minute"], default="daily",
-                   help="intraday fill model (M5 §6; minute reads the minute cache)")  # fmt: skip
+                   help="intraday fill model (minute reads the minute cache)")  # fmt: skip
 
 
 def _register_trials(top: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -673,9 +673,7 @@ def _register_baselines(top: argparse._SubParsersAction) -> None:  # type: ignor
     if group is not None:
         sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
     if sub is None:
-        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
-            dest="sub", required=True
-        )
+        sub = top.add_parser("eval", help="evaluation").add_subparsers(dest="sub", required=True)
     p = _add(sub, "baselines", "eval baselines", run, "SPY / EW / random-entry baselines")
     p.add_argument("file")
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
@@ -886,7 +884,7 @@ def _register_rule(top: argparse._SubParsersAction) -> None:  # type: ignore[typ
         if name == "backtest":
             _period_args(p)
     p = _add(top, "compare-fills", "compare-fills", compare_fills,
-             "run a rule in daily and minute fill mode and compare (M5 §7)")  # fmt: skip
+             "run a rule in daily and minute fill mode and compare")  # fmt: skip
     p.add_argument("file")
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
     p.add_argument("--off-grid", action="store_true",
@@ -1145,7 +1143,7 @@ def _register_walkforward(top: argparse._SubParsersAction) -> None:  # type: ign
         return EXIT_OK
 
     for group, path in ((top, "walkforward"), (_eval_group(top), "eval walkforward")):
-        p = _add(group, "walkforward", path, run, "walk-forward inside R (M3 §8.2)")
+        p = _add(group, "walkforward", path, run, "walk-forward on development + validation")
         p.add_argument("file")
         p.add_argument("--mode", choices=("rolling", "anchored"), default="rolling")
         p.add_argument("--min-is-trades", type=int, default=30)
@@ -1218,9 +1216,7 @@ def _register_stability_regimes(top: argparse._SubParsersAction) -> None:  # typ
     if group is not None:
         sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
     if sub is None:
-        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
-            dest="sub", required=True
-        )
+        sub = top.add_parser("eval", help="evaluation").add_subparsers(dest="sub", required=True)
     p = _add(sub, "stability", "eval stability", guarded(stability_cmd),
              "parameter-neighbourhood stability on R")  # fmt: skip
     p.add_argument("file")
@@ -1307,9 +1303,7 @@ def _register_eval_full(top: argparse._SubParsersAction) -> None:  # type: ignor
     if group is not None:
         sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
     if sub is None:
-        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
-            dest="sub", required=True
-        )
+        sub = top.add_parser("eval", help="evaluation").add_subparsers(dest="sub", required=True)
     for name in ("full", "run"):  # `eval run` = spec §11 name, same command
         p = _add(sub, name, f"eval {name}", run, "full research evaluation + verdict (C1..C13)")
         p.add_argument("file")
@@ -1329,9 +1323,7 @@ def _eval_group(top: argparse._SubParsersAction) -> argparse._SubParsersAction: 
     if group is not None:
         sub = next((a for a in group._actions if isinstance(a, argparse._SubParsersAction)), None)
     if sub is None:
-        sub = top.add_parser("eval", help="evaluation (M3)").add_subparsers(
-            dest="sub", required=True
-        )
+        sub = top.add_parser("eval", help="evaluation").add_subparsers(dest="sub", required=True)
     return sub
 
 
@@ -1424,7 +1416,7 @@ def _register_freeze_holdout_eval(top: argparse._SubParsersAction) -> None:  # t
     rule_group = top.choices["rule"]
     rule = next(a for a in rule_group._actions if isinstance(a, argparse._SubParsersAction))
     p = _add(rule, "freeze", "rule freeze", guarded(freeze_cmd),
-             "freeze a rule evaluated PROMISING (M3 §10)")  # fmt: skip
+             "freeze a rule evaluated PROMISING")  # fmt: skip
     p.add_argument("file")
     p.add_argument("--param", action="append", metavar="K=V", help="param override")
     p.add_argument("--off-grid", action="store_true", help="allow off-grid overrides")
@@ -1564,7 +1556,7 @@ def _register_minutes(top: argparse._SubParsersAction) -> None:  # type: ignore[
 
         return rth_main(["--force"] if args.force else [])
 
-    minutes = top.add_parser("minutes", help="minute bars (M5)").add_subparsers(
+    minutes = top.add_parser("minutes", help="minute bars").add_subparsers(
         dest="sub", required=True
     )
     p = _add(minutes, "cache", "minutes cache", cache, "prefill / status / prune the cache")

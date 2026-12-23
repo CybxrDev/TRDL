@@ -631,7 +631,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 def register(top: Any, add: Callable[..., argparse.ArgumentParser]) -> None:
     """Add `trdl edgar ...` to the top-level subparsers; `add` is `trdl.cli._add`."""
-    edgar = top.add_parser("edgar", help="SEC EDGAR filings (M4)").add_subparsers(
+    edgar = top.add_parser("edgar", help="SEC EDGAR filings").add_subparsers(
         dest="sub", required=True
     )
     p = add(edgar, "sync", "edgar sync", cmd_sync, "download SEC sources (plan printed first)")

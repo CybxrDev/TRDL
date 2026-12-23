@@ -12,7 +12,7 @@ Out of scope (v2): intraday *signals* (rules that look at today's minutes before
 
 - Files: `us_stocks_sip/minute_aggs_v1/YYYY/MM/YYYY-MM-DD.csv.gz`. Roots in order: `data/flatfiles` (current vintage; 7 files 2026-12-08..16 at time of writing), then `$TRDL_RAW_ROOT` (2016-12-08..2026-12-07, 44 GB total, ~20 MB/day gz, ~2M rows/day; no sidecars in the raw minute tree — sha256 is computed on first use and recorded in the cache index). Minute files had **0 size differences** vs S3 (no re-issue), so no vintage choice is needed.
 - Columns `ticker,volume,open,close,high,low,window_start,transactions`; `window_start` = Unix epoch **ns UTC**, start of the minute. Minutes with no trades are absent. Files span 04:00–19:59 ET until 2026-12-04; **from 2026-12-07 they also contain an overnight session from 21:00 ET of the previous evening**.
-- Day-file volume ≠ sum of minute volumes (minute bars exclude some trade conditions); never reconcile volume from minutes without the minute verification rule.
+- Day-file volume ≠ sum of minute volumes (minute bars exclude some trade conditions); never reconcile volume from minutes without the rule verified in §3.
 
 ## 2. Session and time handling (normative)
 

@@ -56,7 +56,7 @@ Rules for all modules: no module-level I/O; paths come from `Settings`; every pu
 - `Secret(str-like)`: `__repr__`/`__str__` return `"Secret(***)"`; `.reveal()` returns the value. Never logged, never in run log, never in exceptions.
 - `Settings` (frozen dataclass), built by `load_settings(env_file: Path | None = None)`:
   - precedence: process env > `.env` (project root, parsed with `python-dotenv` `dotenv_values`, not loaded into `os.environ`) > defaults.
-  - `raw_root: Path` ← `TRDL_RAW_ROOT` (required; must exist; opened read-only only).
+  - `raw_root: Path` ← `TRDL_RAW_ROOT` (required; must exist; opened read-only).
   - `project_root: Path` (dir containing `pyproject.toml`), `data_dir = project_root/"data"` ← overridable by `TRDL_DATA_DIR` (tests use tmp dirs).
   - `api_sources: tuple[Path, ...]` ← `TRDL_API_SOURCES` (os.pathsep-separated); default `(data_dir/"raw_api", raw_root/"legacy/massive-api")`, in precedence order (first wins).
   - `massive_api_key: Secret | None`, `massive_s3_access_key`, `massive_s3_secret_key: Secret | None`, `sec_user_agent: str` (not secret; default `"TRDL-research-bot example@example.com"`).

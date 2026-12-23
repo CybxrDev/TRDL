@@ -25,7 +25,7 @@ Authoritative inputs: `docs/DECISIONS.md` (esp. D-023, D-025, D-031, D-034, D-03
 
 ### 1.2 Engine-config hash
 - `strategy_hash` currently hashes `asdict(engine_cfg)`.
-- Replaces this with `engine_cfg_for_hash(cfg)`, which equals `asdict(cfg)` minus every field listed in `config.HASH_OMIT_IF_DEFAULT` whose value equals the dataclass default.
+- M7 replaces this with `engine_cfg_for_hash(cfg)`, which equals `asdict(cfg)` minus every field listed in `config.HASH_OMIT_IF_DEFAULT` whose value equals the dataclass default.
 - Every field M7 adds to `EngineConfig` must be listed there; an import-time check raises if one is missing.
 - Fields that existed before M7 are never listed there.
 
