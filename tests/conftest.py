@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,16 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempP
     empty = tmp_path_factory.mktemp("envfile") / ".env"
     empty.write_text("")
     monkeypatch.setenv("TRDL_ENV_FILE", str(empty))
+
+
+_DiskUsage = namedtuple("_DiskUsage", "total used free")
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report 100 GiB free, so the free-disk floor does not depend on the machine running this."""
+    usage = _DiskUsage(200 * 2**30, 100 * 2**30, 100 * 2**30)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage)
 
 
 @pytest.fixture

@@ -290,8 +290,12 @@ def test_lazy_scan_memory_1m_events(tmp_path: Path) -> None:
         f = prov.flags("insider_buy", {{"within": 20, "min_insiders": 2}}, keys)
         v = prov.flags("insider_sell", {{"within": 20}}, keys)
         assert f.len() == keys.height and v.sum() > 0
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        print(peak * (1 if sys.platform == "darwin" else 1024) / 1e6)
+        if sys.platform == "linux":  # ru_maxrss would include the parent process there
+            status = open("/proc/self/status").read()
+            peak = int(status.split("VmHWM:")[1].split()[0]) * 1024
+        else:
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print(peak / 1e6)
         """
     )
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)

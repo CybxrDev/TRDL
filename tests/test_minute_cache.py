@@ -7,6 +7,7 @@ import gzip
 import json
 import multiprocessing as mp
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -202,6 +203,7 @@ def test_concurrent_writers_leave_valid_index(settings: Settings, raw_root: Path
 def test_prefill_two_workers(settings: Settings, raw_root: Path) -> None:
     for s in (S1, S2):
         write_day(raw_root, s)
+    settings = replace(settings, min_free_gib=0.0)  # worker processes see the real disk
     res = prefill(settings, [S1, S2, S3], workers=8)  # capped at 2; S3 has no file
     assert res == {S1.isoformat(): "ok", S2.isoformat(): "ok", S3.isoformat(): "missing"}
     assert sorted(cache(settings).entries()) == [S1.isoformat(), S2.isoformat()]
