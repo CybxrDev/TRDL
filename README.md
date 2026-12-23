@@ -1,12 +1,46 @@
-# TRDL
+<p align="center">
+  <img src="docs/images/banner.png" alt="TRDL: write a trading rule in a few lines, find out if it survives an honest test">
+</p>
 
-A small language for writing stock trading rules, and a backtester that tries hard to prove them
-wrong.
+<p align="center">
+  <a href="https://github.com/CybxrDev/TRDL/actions/workflows/ci.yml"><img src="https://github.com/CybxrDev/TRDL/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12+">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#dashboard">Dashboard</a> ·
+  <a href="docs/LANGUAGE.md">Language</a> ·
+  <a href="docs/RESEARCH.md">Results</a> ·
+  <a href="docs/DATA.md">Data</a>
+</p>
+
+TRDL is a small language for writing stock trading rules, and a backtester that tries hard to prove
+them wrong.
 
 Most backtests look good because of lookahead, missing delisted stocks, fees that are too low, or
 trying a hundred ideas and showing the best one. TRDL is built around those four problems. It has
-been used on 64 ideas from the academic literature and common trading lore. **None of them
-passed.** The write-up is in [docs/RESEARCH.md](docs/RESEARCH.md).
+been used on 64 ideas, many from published research. **None of them passed**, and
+[every result is written up](docs/RESEARCH.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/editor-dark.png">
+  <img src="docs/images/editor-light.png" alt="Rule editor with live checking">
+</picture>
+
+## Highlights
+
+| | |
+|---|---|
+| **Readable rules** | Price, volume, ranking, SEC filing, insider, fundamental and short-interest functions. Long, short, hedged and volatility-targeted books. |
+| **No lookahead** | A signal at today's close trades at tomorrow's open. Filings count only from the time the SEC accepted them. |
+| **Realistic trading** | Spread, slippage, impact, fees and borrow are on by default. If stop and target are both hit in one bar, the stop wins. Orders are capped at 1% of average daily volume. |
+| **Dead companies included** | Delisted stocks stay in the data. Tickers are followed through renames and reuse. |
+| **Every attempt counts** | Runs go into an append-only, hash-chained log. The more ideas you try, the higher the Sharpe ratio a new one needs. |
+| **Locked holdout** | Data from 2025 onward is refused until a rule has passed everything else. Each rule gets one look. It has never been opened. |
+
+## A rule
 
 ```
 name: insider_cluster
@@ -17,22 +51,8 @@ exit: held >= 60d or loss > 15%
 size: 10% of equity
 ```
 
-## What it does
-
-- **Rule language** with price, volume, cross-sectional, calendar, SEC filing, insider,
-  fundamental and short-interest functions; long, short, long/short, hedged and volatility-targeted
-  books. The checker reports errors with line and column. Reference: [docs/LANGUAGE.md](docs/LANGUAGE.md).
-- **Backtest engine.** A signal at the close of day t fills at the open of t+1. Spread, slippage,
-  impact, fees and borrow are on by default. If stop and target are both hit in one bar, the stop
-  wins; a gap through a stop fills at the open. Orders are capped at 1% of average daily volume.
-  Fills can also be simulated on minute bars.
-- **Point-in-time data.** Delisted stocks are included, tickers are followed through renames and
-  reuse, and SEC filings count only from the time they were accepted.
-- **Trial counting.** Every run goes into an append-only, hash-chained log. The Sharpe ratio a rule
-  needs to pass rises with the number of things already tried (deflated Sharpe ratio).
-- **Locked holdout.** Data from 2025 onward is refused by the engine until a rule has passed
-  everything else and is frozen. Each frozen rule gets one look. So far it has never been opened.
-- **Local dashboard** for editing rules, running tests and reading results.
+Buy when two or more officers or directors bought at least $100,000 of their own company's stock in
+the last ten sessions. More in the [language reference](docs/LANGUAGE.md) and `rules/examples/`.
 
 ## Install
 
@@ -94,8 +114,29 @@ Exit codes: `0` ok, `1` error, `2` usage or period error, `3` holdout refused, `
 uv run trdl dashboard         # http://127.0.0.1:8765
 ```
 
-Single user, bound to 127.0.0.1 only. The trial count and the current Sharpe hurdle are shown on
-every page, and a run page shows the verdict before any chart.
+Write rules, run tests and read results in the browser. It runs locally, for one user, and is bound to
+127.0.0.1 only.
+
+**The verdict comes first.** This is an example RSI rule, with the reasons it was rejected:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/verdict-dark.png">
+  <img src="docs/images/verdict-light.png" alt="Verdict page listing each failed criterion">
+</picture>
+
+**Then the chart**, always against buying and holding SPY:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/equity-dark.png">
+  <img src="docs/images/equity-light.png" alt="Equity curve of the rejected rule against SPY">
+</picture>
+
+**Every trial is counted**, and the hurdle for the next idea is on every page:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/trials-dark.png">
+  <img src="docs/images/trials-light.png" alt="Trial history with the current Sharpe hurdle">
+</picture>
 
 ## Repository layout
 
@@ -115,6 +156,17 @@ Docs: [language](docs/LANGUAGE.md), [data](docs/DATA.md), [research](docs/RESEAR
 [intraday](docs/INTRADAY.md), [design decisions](docs/DECISIONS.md). Code comments cite decisions
 as `D-NNN` and specs as `M2 spec §4`; those are the files in `docs/DECISIONS.md` and `specs/`.
 
+## How it was built
+
+The work was split into seven milestones: data, language, evaluation, SEC filings, minute bars,
+dashboard, and long/short portfolios. Each one started with a written spec in [`specs/`](specs/), which
+was then broken into small tickets with their own acceptance criteria and tests, about 100 in total.
+Reviews of the finished code led to fixes that are recorded, with the reasons, in the
+[decisions log](docs/DECISIONS.md).
+
+Research followed the same order. The rules, pass criteria and stopping conditions of each round were
+written down before it was run, and the results were logged whether they were good or not.
+
 ## Limitations
 
 - US stocks and ETFs only, from December 2016. No quotes, so spreads are estimated.
@@ -132,3 +184,7 @@ uv run ruff check && uv run ruff format --check
 ```
 
 This is a research tool, not investment advice. Nothing here connects to a broker.
+
+## License
+
+[MIT](LICENSE). Market data is not included and has its own terms.

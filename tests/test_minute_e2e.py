@@ -76,7 +76,7 @@ def test_t_e2e_m5_cache_minute_backtest_and_compare_fills(
 ) -> None:
     s = e2e.sessions
     lo, hi = s[FIRST].isoformat(), s[N_SESSIONS - 1].isoformat()
-    rc, out, err = _run(capsys, "minutes", "cache", "--from", lo, "--to", lo)
+    rc, out, err = _run(capsys, "minutes", "cache", "--from", lo, "--to", lo, "--workers", "1")
     assert rc == 0, err
     rc, out, err = _run(capsys, "minutes", "cache", "--status")
     assert rc == 0 and "sessions=1 " in out, out
